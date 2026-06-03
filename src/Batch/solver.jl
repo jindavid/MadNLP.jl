@@ -10,6 +10,31 @@
 # regularization bumps (no separate restoration phase yet — non-convergent instances are
 # reported with their status).
 
+# Preallocated per-instance line-search scratch (reused every IPM iteration).
+struct LSWork{T}
+    alpha::Vector{T}; alpha_z::Vector{T}; theta::Vector{T}; varphi::Vector{T}
+    varphi_d::Vector{T}; alpha_min::Vector{T}; theta_tr::Vector{T}; varphi_tr::Vector{T}
+    switching::Vector{Bool}; accepted::Vector{Bool}; active::Vector{Bool}
+    resto::Vector{Bool}; fail::Vector{Bool}; arm::Vector{Bool}
+end
+LSWork{T}(bs::Int) where T = LSWork{T}(
+    zeros(T,bs), zeros(T,bs), zeros(T,bs), zeros(T,bs), zeros(T,bs), zeros(T,bs), zeros(T,bs), zeros(T,bs),
+    falses(bs), falses(bs), falses(bs), falses(bs), falses(bs), falses(bs))
+
+# Per-instance feasibility-restoration (robust restorer) state. Same KKT sparsity as the
+# regular phase; only the diagonal/rhs differ + the p/n feasibility slacks.
+mutable struct BatchRR{T, MT, VT}
+    pp::MT; nn::MT; zp::MT; zn::MT                 # (m × bs)
+    dpp::MT; dnn::MT; dzp::MT; dzn::MT
+    pp_trial::MT; nn_trial::MT
+    f_R::MT; x_ref::MT; D_R::MT                    # (n_tot × bs)
+    mu_R::VT; tau_R::VT; zeta::VT; theta_ref::VT
+    obj_val_R::VT; obj_val_R_trial::VT
+    inf_pr_R::VT; inf_du_R::VT; inf_compl_R::VT
+    inresto::Vector{Bool}
+    filters_R::Vector{Vector{Tuple{T, T}}}
+end
+
 mutable struct UniformBatchMadNLPSolver{T, MT, VT, BCB, KKT, BVS}
     bcb::BCB
     kkt::KKT
@@ -44,6 +69,9 @@ mutable struct UniformBatchMadNLPSolver{T, MT, VT, BCB, KKT, BVS}
     bf::VT          # bs
     bv::MT          # m × bs (hessian eval scratch)
     obj_weight::VT  # bs
+
+    rr::BatchRR{T, MT, VT}   # feasibility-restoration state
+    ls::LSWork{T}            # preallocated line-search scratch
 end
 
 # --- column-view helpers -----------------------------------------------------------
@@ -102,6 +130,14 @@ function UniformBatchMadNLPSolver(
     obj_weight = similar(bcb.con_buffer, bs); fill!(obj_weight, one(T))
 
     z(n) = zeros(T, n)
+    rr = BatchRR{T, MT, VT}(
+        zeros_m(), zeros_m(), zeros_m(), zeros_m(),
+        zeros_m(), zeros_m(), zeros_m(), zeros_m(),
+        zeros_m(), zeros_m(),
+        zeros_nt(), zeros_nt(), zeros_nt(),
+        z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs),
+        fill(false, bs), [Tuple{T,T}[] for _ in 1:bs],
+    )
     return UniformBatchMadNLPSolver{T, MT, VT, typeof(bcb), typeof(kkt), typeof(batch_views)}(
         bcb, kkt, batch_views, opt, logger,
         bs, nx, ns, n_tot, m, nlb, nub, ind_lb, ind_ub,
@@ -111,7 +147,7 @@ function UniformBatchMadNLPSolver(
         z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs),
         fill(INITIAL, bs), zeros(Int, bs), zeros(Int, bs),
         [Tuple{T,T}[] for _ in 1:bs],
-        bx, bf, bv, obj_weight,
+        bx, bf, bv, obj_weight, rr, LSWork{T}(bs),
     )
 end
 
@@ -142,9 +178,11 @@ function batch_eval_cons!(s::UniformBatchMadNLPSolver)
 end
 
 # Assemble Hessian-of-Lagrangian + Jacobian into the KKT nzVals at the current iterate.
-function batch_assemble!(s::UniformBatchMadNLPSolver)
+function batch_assemble!(s::UniformBatchMadNLPSolver{T}) where T
     @inbounds for j in 1:s.bs
-        s.obj_weight[j] = s.bcb.obj_sign[1, j] * s.bcb.obj_scale[1, j]
+        # restoration uses obj_weight = 0 (Lagrangian Hessian = yᵀ∇²c only); the ζD²
+        # primal term is added in rr_set_diag_col!.
+        s.obj_weight[j] = s.rr.inresto[j] ? zero(T) : s.bcb.obj_sign[1, j] * s.bcb.obj_scale[1, j]
     end
     assemble_kkt!(s.kkt, s.bcb, s.bx, s.y, s.obj_weight, s.bv)
     return
@@ -286,6 +324,12 @@ function batch_set_diag_rhs!(s::UniformBatchMadNLPSolver{T}) where T
     if !isempty(s.ind_uub)
         view(px, s.ind_uub, :) .+= mu_row .* opt.kappa_d
     end
+    # overwrite restoration instances' diagonal + rhs (reusing l_diag/l_lower set above)
+    @inbounds for j in 1:s.bs
+        (s.status[j] == REGULAR && s.rr.inresto[j]) || continue
+        rr_set_diag_col!(s, j)
+        rr_set_rhs_col!(s, j)
+    end
     return
 end
 
@@ -296,9 +340,10 @@ function batch_factorize_solve!(s::UniformBatchMadNLPSolver{T}) where T
     del_w = zero(T); del_w_prev = zero(T)
     build_kkt!(bkkt); factorize_kkt!(bkkt)
     ls = bkkt.batch_solver
+    na = local_batch_size(active_view(s.batch_views))
     ntrial = 0
     while true
-        nfailed = batch_num_failed(ls, bkkt.batch_size)
+        nfailed = batch_num_failed(ls, na)
         nfailed == 0 && break
         del_w = del_w == zero(T) ? opt.first_hessian_perturbation : del_w * opt.perturb_inc_fact
         if del_w > opt.max_hessian_perturbation
@@ -311,6 +356,10 @@ function batch_factorize_solve!(s::UniformBatchMadNLPSolver{T}) where T
     end
     copyto!(full(s.d), full(s.p))
     solve_kkt!(bkkt, s.d)
+    # recover restoration p/n steps
+    @inbounds for j in 1:s.bs
+        (s.status[j] == REGULAR && s.rr.inresto[j]) && rr_finish_col!(s, j)
+    end
     return true
 end
 
@@ -319,6 +368,9 @@ function batch_update_termination!(s::UniformBatchMadNLPSolver{T}) where T
     opt = s.opt
     @inbounds for j in 1:s.bs
         s.status[j] == REGULAR || continue
+        if s.rr.inresto[j]
+            rr_update_termination!(s, j); continue
+        end
         y_j   = _col(s.y, j)
         zl_r  = _rows(s.zl, s.ind_lb, j); zu_r = _rows(s.zu, s.ind_ub, j)
         sd = get_sd(y_j, zl_r, zu_r, opt.s_max)
@@ -339,6 +391,9 @@ function batch_update_termination!(s::UniformBatchMadNLPSolver{T}) where T
         else
             s.acceptable_cnt[j] = 0
         end
+        if s.status[j] == REGULAR && inf_tot >= opt.diverging_iterates_tol
+            s.status[j] = DIVERGING_ITERATES
+        end
         s.iter[j] >= opt.max_iter && s.status[j] == REGULAR && (s.status[j] = MAXIMUM_ITERATIONS_EXCEEDED)
     end
     return
@@ -348,6 +403,9 @@ function batch_update_barrier!(s::UniformBatchMadNLPSolver{T}) where T
     opt = s.opt; bar = opt.barrier
     @inbounds for j in 1:s.bs
         s.status[j] == REGULAR || continue
+        if s.rr.inresto[j]
+            rr_update_barrier!(s, j); continue
+        end
         zl_r = _rows(s.zl, s.ind_lb, j); zu_r = _rows(s.zu, s.ind_ub, j)
         sc = get_sc(zl_r, zu_r, opt.s_max)
         x_lr = _rows(s.x, s.ind_lb, j); xl_r = _rows(s.xl, s.ind_lb, j)
@@ -383,85 +441,145 @@ function _eval_at!(s::UniformBatchMadNLPSolver, Xmat, objout, cout)
 end
 
 # --- per-instance filter line search with batched trial evaluations ----------------
+# Handles both phases: REGULAR instances use the standard filter line search; instances
+# in restoration (rr.inresto) use the feasibility-restoration line search. Trial points
+# are evaluated in one batched call per backtracking round.
 function batch_line_search!(s::UniformBatchMadNLPSolver{T}) where T
-    opt = s.opt; has_con = s.m > 0
-    dx = primal(s.d)
-    alpha = fill(zero(T), s.bs); alpha_z = fill(zero(T), s.bs)
-    theta = fill(zero(T), s.bs); varphi = fill(zero(T), s.bs); varphi_d = fill(zero(T), s.bs)
-    alpha_min = fill(zero(T), s.bs); switching = falses(s.bs)
-    accepted = trues(s.bs); active = falses(s.bs)
+    opt = s.opt; has_con = s.m > 0; rr = s.rr; rho = opt.rho
+    dx = primal(s.d); dy = has_con ? dual(s.d) : s.d.values
+    w = s.ls
+    alpha = w.alpha; alpha_z = w.alpha_z; theta = w.theta; varphi = w.varphi
+    varphi_d = w.varphi_d; alpha_min = w.alpha_min; switching = w.switching
+    accepted = w.accepted; active = w.active; resto = w.resto
+    fill!(alpha, zero(T)); fill!(alpha_z, zero(T)); fill!(switching, false)
+    fill!(accepted, true); fill!(active, false); fill!(resto, false)
     @inbounds for j in 1:s.bs
         s.status[j] == REGULAR || continue
-        active[j] = true; accepted[j] = false
+        active[j] = true; accepted[j] = false; resto[j] = rr.inresto[j]
         x_j = view(s.x, 1:s.n_tot, j); xl_j = view(s.xl, 1:s.n_tot, j); xu_j = view(s.xu, 1:s.n_tot, j)
         dx_j = view(dx, :, j)
         x_lr = _rows(s.x, s.ind_lb, j); xl_r = _rows(s.xl, s.ind_lb, j)
         x_ur = _rows(s.x, s.ind_ub, j); xu_r = _rows(s.xu, s.ind_ub, j)
-        f_var = view(s.f, 1:s.n_tot, j)
-        theta[j]  = has_con ? get_theta(_col(s.c, j)) : zero(T)
-        varphi[j] = get_varphi(s.obj_val[j], x_lr, xl_r, xu_r, x_ur, s.mu[j])
-        varphi_d[j] = get_varphi_d(f_var, x_j, xl_j, xu_j, dx_j, s.mu[j])
-        alpha[j] = get_alpha_max(x_j, xl_j, xu_j, dx_j, s.tau[j])
         zl_r = _rows(s.zl, s.ind_lb, j); zu_r = _rows(s.zu, s.ind_ub, j)
-        alpha_z[j] = get_alpha_z(zl_r, zu_r, _col(dual_lb(s.d), j), _col(dual_ub(s.d), j), s.tau[j])
+        dzl = _col(dual_lb(s.d), j); dzu = _col(dual_ub(s.d), j)
+        if resto[j]
+            pp = _col(rr.pp, j); nn = _col(rr.nn, j); dpp = _col(rr.dpp, j); dnn = _col(rr.dnn, j)
+            theta[j] = get_theta_R(_col(s.c, j), pp, nn)
+            varphi[j] = get_varphi_R(rr.obj_val_R[j], x_lr, xl_r, xu_r, x_ur, pp, nn, rr.mu_R[j])
+            varphi_d[j] = get_varphi_d_R(_col(rr.f_R, j), x_j, xl_j, xu_j, dx_j, pp, nn, dpp, dnn, rr.mu_R[j], rho)
+            alpha[j] = get_alpha_max_R(x_j, xl_j, xu_j, dx_j, pp, dpp, nn, dnn, rr.tau_R[j])
+            alpha_z[j] = get_alpha_z_R(zl_r, zu_r, dzl, dzu, _col(rr.zp,j), _col(rr.dzp,j), _col(rr.zn,j), _col(rr.dzn,j), rr.tau_R[j])
+            switching[j] = is_switching(varphi_d[j], alpha[j], opt.s_phi, opt.delta, theta[j], opt.s_theta)
+        else
+            theta[j] = has_con ? get_theta(_col(s.c, j)) : zero(T)
+            varphi[j] = get_varphi(s.obj_val[j], x_lr, xl_r, xu_r, x_ur, s.mu[j])
+            varphi_d[j] = get_varphi_d(view(s.f,1:s.n_tot,j), x_j, xl_j, xu_j, dx_j, s.mu[j])
+            alpha[j] = get_alpha_max(x_j, xl_j, xu_j, dx_j, s.tau[j])
+            alpha_z[j] = get_alpha_z(zl_r, zu_r, dzl, dzu, s.tau[j])
+            switching[j] = is_switching(varphi_d[j], alpha[j], opt.s_phi, opt.delta, T(2), opt.s_theta)
+        end
+        mu_l = resto[j] ? rr.mu_R[j] : s.mu[j]
         alpha_min[j] = get_alpha_min(theta[j], varphi_d[j], s.theta_min[j], opt.gamma_theta, opt.gamma_phi,
                                      opt.alpha_min_frac, opt.delta, opt.s_theta, opt.s_phi)
-        switching[j] = is_switching(varphi_d[j], alpha[j], opt.s_phi, opt.delta, T(2), opt.s_theta)
     end
-    fail_restore = falses(s.bs)
-    final_sw = copy(switching); final_arm = falses(s.bs)
-    theta_tr = fill(zero(T), s.bs); varphi_tr = fill(zero(T), s.bs)
+    fail_restore = w.fail; final_arm = w.arm; theta_tr = w.theta_tr; varphi_tr = w.varphi_tr
+    fill!(fail_restore, false); fill!(final_arm, false)
     for _round in 1:60
         all(accepted) && break
         @inbounds for j in 1:s.bs
             accepted[j] && continue
             view(s.x_trial, :, j) .= view(s.x, :, j) .+ alpha[j] .* view(dx, :, j)
+            if resto[j]
+                view(rr.pp_trial, :, j) .= view(rr.pp, :, j) .+ alpha[j] .* view(rr.dpp, :, j)
+                view(rr.nn_trial, :, j) .= view(rr.nn, :, j) .+ alpha[j] .* view(rr.dnn, :, j)
+            end
         end
         _eval_at!(s, s.x_trial, s.obj_val_trial, s.c_trial)
         @inbounds for j in 1:s.bs
             accepted[j] && continue
             x_tlr = _rows(s.x_trial, s.ind_lb, j); x_tur = _rows(s.x_trial, s.ind_ub, j)
             xl_r = _rows(s.xl, s.ind_lb, j); xu_r = _rows(s.xu, s.ind_ub, j)
-            tht = has_con ? get_theta(_col(s.c_trial, j)) : zero(T)
-            vpt = get_varphi(s.obj_val_trial[j], x_tlr, xl_r, xu_r, x_tur, s.mu[j])
-            arm = is_armijo(vpt, varphi[j], opt.eta_phi, alpha[j], varphi_d[j])
-            ft = get_ftype(s.filters[j], theta[j], tht, varphi[j], vpt, switching[j], arm,
-                           s.theta_min[j], opt.obj_max_inc, opt.gamma_theta, opt.gamma_phi, has_con)
-            if ft == "f" || ft == "h"
-                accepted[j] = true; theta_tr[j] = tht; varphi_tr[j] = vpt; final_arm[j] = arm
+            if resto[j]
+                ppt = _col(rr.pp_trial, j); nnt = _col(rr.nn_trial, j)
+                ovr = get_obj_val_R(ppt, nnt, _col(rr.D_R,j), view(s.x_trial,1:s.n_tot,j), _col(rr.x_ref,j), rho, rr.zeta[j])
+                tht = get_theta_R(_col(s.c_trial, j), ppt, nnt)
+                vpt = get_varphi_R(ovr, x_tlr, xl_r, xu_r, x_tur, ppt, nnt, rr.mu_R[j])
+                arm = is_armijo(vpt, varphi[j], opt.eta_phi, alpha[j], varphi_d[j])
+                ft = get_ftype(rr.filters_R[j], theta[j], tht, varphi[j], vpt, switching[j], arm,
+                               s.theta_min[j], opt.obj_max_inc, opt.gamma_theta, opt.gamma_phi, has_con)
+                if ft == "f" || ft == "h"
+                    accepted[j] = true; theta_tr[j] = tht; varphi_tr[j] = vpt; final_arm[j] = arm
+                    rr.obj_val_R_trial[j] = ovr
+                else
+                    alpha[j] /= 2
+                    alpha[j] < alpha_min[j] && (accepted[j] = true; fail_restore[j] = true)
+                end
             else
-                alpha[j] /= 2
-                if alpha[j] < alpha_min[j]
-                    accepted[j] = true; fail_restore[j] = true
+                tht = has_con ? get_theta(_col(s.c_trial, j)) : zero(T)
+                vpt = get_varphi(s.obj_val_trial[j], x_tlr, xl_r, xu_r, x_tur, s.mu[j])
+                arm = is_armijo(vpt, varphi[j], opt.eta_phi, alpha[j], varphi_d[j])
+                ft = get_ftype(s.filters[j], theta[j], tht, varphi[j], vpt, switching[j], arm,
+                               s.theta_min[j], opt.obj_max_inc, opt.gamma_theta, opt.gamma_phi, has_con)
+                if ft == "f" || ft == "h"
+                    accepted[j] = true; theta_tr[j] = tht; varphi_tr[j] = vpt; final_arm[j] = arm
+                else
+                    alpha[j] /= 2
+                    alpha[j] < alpha_min[j] && (accepted[j] = true; fail_restore[j] = true)
                 end
             end
         end
     end
-    # apply accepted steps; augment filters
+    # apply
     @inbounds for j in 1:s.bs
         active[j] || continue
         if fail_restore[j]
-            s.status[j] = RESTORATION   # would enter restoration phase (not implemented)
+            if resto[j]
+                s.status[j] = RESTORATION_FAILED                 # restoration itself stalled
+            elseif has_con
+                enter_restoration!(s, j)                          # regular → restoration (next iter)
+            else
+                s.status[j] = SEARCH_DIRECTION_BECOMES_TOO_SMALL
+            end
             s.iter[j] += 1
             continue
         end
         a = alpha[j]; az = alpha_z[j]
         view(s.x, :, j) .+= a .* view(dx, :, j)
-        if s.m > 0
-            view(s.y, :, j) .+= a .* _col(dual(s.d), j)
-        end
+        has_con && (view(s.y, :, j) .+= a .* _col(dy, j))
         zl_r = _rows(s.zl, s.ind_lb, j); zu_r = _rows(s.zu, s.ind_ub, j)
-        zl_r .+= az .* _col(dual_lb(s.d), j)
-        zu_r .+= az .* _col(dual_ub(s.d), j)
+        zl_r .+= az .* _col(dual_lb(s.d), j); zu_r .+= az .* _col(dual_ub(s.d), j)
         x_lr = _rows(s.x, s.ind_lb, j); xl_r = _rows(s.xl, s.ind_lb, j)
         x_ur = _rows(s.x, s.ind_ub, j); xu_r = _rows(s.xu, s.ind_ub, j)
-        reset_bound_dual!(zl_r, x_lr, xl_r, s.mu[j], opt.kappa_sigma)
-        reset_bound_dual!(zu_r, xu_r, x_ur, s.mu[j], opt.kappa_sigma)
-        adjust_boundary!(x_lr, xl_r, x_ur, xu_r, s.mu[j])
+        mu_l = resto[j] ? rr.mu_R[j] : s.mu[j]
+        if resto[j]
+            view(rr.pp, :, j) .+= a .* view(rr.dpp, :, j)
+            view(rr.nn, :, j) .+= a .* view(rr.dnn, :, j)
+            view(rr.zp, :, j) .+= az .* view(rr.dzp, :, j)
+            view(rr.zn, :, j) .+= az .* view(rr.dzn, :, j)
+        end
+        reset_bound_dual!(zl_r, x_lr, xl_r, mu_l, opt.kappa_sigma)
+        reset_bound_dual!(zu_r, xu_r, x_ur, mu_l, opt.kappa_sigma)
+        if resto[j]
+            reset_bound_dual!(_col(rr.zp,j), _col(rr.pp,j), mu_l, opt.kappa_sigma)
+            reset_bound_dual!(_col(rr.zn,j), _col(rr.nn,j), mu_l, opt.kappa_sigma)
+        end
+        adjust_boundary!(x_lr, xl_r, x_ur, xu_r, mu_l)
         s.obj_val[j] = s.obj_val_trial[j]
         s.m > 0 && (view(s.c, :, j) .= view(s.c_trial, :, j))
-        if !switching[j] || !final_arm[j]
-            augment_filter!(s.filters[j], theta_tr[j], varphi_tr[j], opt.gamma_theta)
+        if resto[j]
+            rr.obj_val_R[j] = rr.obj_val_R_trial[j]
+            set_f_RR_col!(s, j)
+            (!switching[j] || !final_arm[j]) && augment_filter!(rr.filters_R[j], theta_tr[j], varphi_tr[j], opt.gamma_theta)
+            # return-to-regular test: regular filter acceptable and infeasibility reduced
+            tht_reg = has_con ? get_theta(_col(s.c, j)) : zero(T)
+            vph_reg = get_varphi(s.obj_val[j], x_lr, xl_r, xu_r, x_ur, s.mu[j])
+            if is_filter_acceptable(s.filters[j], tht_reg, vph_reg) &&
+               tht_reg <= opt.required_infeasibility_reduction * rr.theta_ref[j]
+                rr.inresto[j] = false
+                fill!(_col(s.y, j), zero(T))
+            end
+        else
+            (!switching[j] || !final_arm[j]) && augment_filter!(s.filters[j], theta_tr[j], varphi_tr[j], opt.gamma_theta)
         end
         s.iter[j] += 1
     end
@@ -478,6 +596,9 @@ function batch_solve!(s::UniformBatchMadNLPSolver{T}) where T
         batch_jtprod!(s)
         batch_update_termination!(s)
         any(==(REGULAR), s.status) || break
+        # active-set dropout: converged / failed / infeasible instances leave the
+        # factorization; only REGULAR (incl. restoration) instances stay active.
+        update_active_set!(s.batch_views, s.status)
         batch_update_barrier!(s)
         batch_set_diag_rhs!(s)
         ok = batch_factorize_solve!(s)

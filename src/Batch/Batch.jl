@@ -15,4 +15,5 @@ include("eval.jl")
 include("linear_solver.jl")
 include("kkt.jl")
 include("solver.jl")
+include("restoration.jl")
 # cuDSS GPU backend lives in lib/MadNLPGPU/ext/MadNLPGPUCUDAExt/batch_cudss.jl.

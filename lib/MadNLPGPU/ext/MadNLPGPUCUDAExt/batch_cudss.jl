@@ -73,7 +73,12 @@ end
 MadNLP.is_factorized(::CuDSSOffloadBatchSolver) = true
 
 function MadNLP.factorize_active!(s::CuDSSOffloadBatchSolver, factor_view::MadNLP.BatchView)
-    copyto!(s.d_nzvals, s.host_nzvals)          # upload current KKT values
+    # Upload only the active (front-compacted) leading na columns via a bulk linear copy
+    # (column-major ⇒ leading na columns are the first na·nnz elements; avoids scalar
+    # SubArray copies and shrinks the transfer as instances drop out of the active set).
+    na = MadNLP.local_batch_size(factor_view)
+    nnz = size(s.host_nzvals, 1)
+    copyto!(s.d_nzvals, 1, s.host_nzvals, 1, na * nnz)
     MadNLP.factorize_active!(s.inner, factor_view)
     return s
 end
@@ -81,10 +86,9 @@ end
 function MadNLP.solve_active!(s::CuDSSOffloadBatchSolver{T}, rhs::AbstractMatrix{T}, active::MadNLP.BatchView) where {T}
     na = MadNLP.local_batch_size(active)
     na == 0 && return rhs
-    # Bulk H2D/D2H of the full buffers (avoids scalar-indexing cross-device SubArray copies);
-    # the inner cuDSS solve only touches the leading `na` (active, front-compacted) columns.
-    copyto!(s.d_rhs, rhs)
+    n = size(rhs, 1)
+    copyto!(s.d_rhs, 1, rhs, 1, na * n)             # H2D, active block only
     MadNLP.solve_active!(s.inner, s.d_rhs, active)
-    copyto!(rhs, s.d_rhs)
+    copyto!(rhs, 1, s.d_rhs, 1, na * n)             # D2H, active block only
     return rhs
 end
