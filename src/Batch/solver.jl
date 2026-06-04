@@ -72,18 +72,26 @@ mutable struct UniformBatchMadNLPSolver{T, MT, VT, BCB, KKT, BVS}
 
     rr::BatchRR{T, MT, VT}   # feasibility-restoration state
     ls::LSWork{T}            # preallocated line-search scratch
+    del_w::Vector{T}         # per-instance primal (Hessian) regularization
+    del_c::Vector{T}         # per-instance dual (Jacobian) regularization
 end
 
 # --- column-view helpers -----------------------------------------------------------
 @inline _col(M, j) = view(M, :, j)
 @inline _rows(M, idx, j) = view(M, idx, j)
 
+# Accepts any batch model providing the batched eval API + a `meta` with per-instance dims,
+# matrix bounds, and `nbatch` — both the forked `NLPModels.AbstractBatchNLPModel` and an
+# `AbstractNLPModel`-with-matrix-storage model (lib/BatchNLPModels). `T`/`MT` are derived
+# from `get_x0(bnlp)` (a `(nvar × nbatch)` matrix) rather than the model's type parameters.
 function UniformBatchMadNLPSolver(
-    bnlp::NLPModels.AbstractBatchNLPModel{T, MT};
+    bnlp;
     uniformbatch_linear_solver = LoopedBatchLinearSolver,
     opt_linear_solver = default_options(uniformbatch_linear_solver),
     kwargs...,
-) where {T, MT}
+)
+    MT = typeof(NLPModels.get_x0(bnlp))
+    T = eltype(MT)
     VT = typeof(similar(NLPModels.get_x0(bnlp), T, 0))
     VI = Vector{Int}
     opt = MadNLPOptions{T}(;
@@ -147,7 +155,7 @@ function UniformBatchMadNLPSolver(
         z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs),
         fill(INITIAL, bs), zeros(Int, bs), zeros(Int, bs),
         [Tuple{T,T}[] for _ in 1:bs],
-        bx, bf, bv, obj_weight, rr, LSWork{T}(bs),
+        bx, bf, bv, obj_weight, rr, LSWork{T}(bs), z(bs), z(bs),
     )
 end
 
@@ -336,23 +344,34 @@ end
 # --- factorize + solve with primal regularization bumps (InertiaIgnore-style) -------
 function batch_factorize_solve!(s::UniformBatchMadNLPSolver{T}) where T
     bkkt = s.kkt; opt = s.opt
-    prd = pr_diag(bkkt)
-    del_w = zero(T); del_w_prev = zero(T)
-    build_kkt!(bkkt); factorize_kkt!(bkkt)
+    prd = pr_diag(bkkt); dud = du_diag(bkkt)
     ls = bkkt.batch_solver
-    na = local_batch_size(active_view(s.batch_views))
-    ntrial = 0
-    while true
-        nfailed = batch_num_failed(ls, na)
-        nfailed == 0 && break
-        del_w = del_w == zero(T) ? opt.first_hessian_perturbation : del_w * opt.perturb_inc_fact
-        if del_w > opt.max_hessian_perturbation
-            return false
+    av = active_view(s.batch_views); na = local_batch_size(av); roots = av.local_to_root
+    # per-(root)-instance accumulated regularization
+    dw = s.del_w; dc = s.del_c
+    fill!(dw, zero(T)); fill!(dc, zero(T))
+    build_kkt!(bkkt); factorize_kkt!(bkkt)
+    # inertia correction: bump primal (Hessian) and, when the KKT is singular, dual
+    # (Jacobian) regularization per instance until the inertia is correct
+    # (n_pos == n_tot, n_zero == 0) — required for indefinite KKTs such as OPF.
+    for _trial in 1:40
+        nbad = 0
+        @inbounds for lj in 1:na
+            r = Int(roots[lj])
+            ine = batch_inertia(ls, lj)
+            ine === nothing && continue                      # backend without per-instance inertia
+            np, nz, nn = ine
+            (nz == 0 && np == s.n_tot) && continue           # inertia correct
+            nbad += 1
+            dw_new = dw[r] == zero(T) ? opt.first_hessian_perturbation : dw[r] * opt.perturb_inc_fact
+            dw_new = min(dw_new, opt.max_hessian_perturbation)
+            dc_new = nz != 0 ? opt.jacobian_regularization_value * s.mu[r]^opt.jacobian_regularization_exponent : dc[r]
+            view(prd, :, r) .+= (dw_new - dw[r])             # primal: pr_diag += Δδw
+            view(dud, :, r) .-= (dc_new - dc[r])             # dual:   du_diag -= Δδc
+            dw[r] = dw_new; dc[r] = dc_new
         end
-        prd .+= (del_w - del_w_prev)
-        del_w_prev = del_w
+        nbad == 0 && break
         build_kkt!(bkkt); factorize_kkt!(bkkt)
-        ntrial += 1
     end
     copyto!(full(s.d), full(s.p))
     solve_kkt!(bkkt, s.d)
@@ -601,13 +620,7 @@ function batch_solve!(s::UniformBatchMadNLPSolver{T}) where T
         update_active_set!(s.batch_views, s.status)
         batch_update_barrier!(s)
         batch_set_diag_rhs!(s)
-        ok = batch_factorize_solve!(s)
-        if !ok
-            @inbounds for j in 1:s.bs
-                s.status[j] == REGULAR && (s.status[j] = RESTORATION)
-            end
-            break
-        end
+        batch_factorize_solve!(s)
         batch_line_search!(s)
     end
     return
@@ -629,10 +642,21 @@ end
 Solve a batch of NLPs (sharing one sparsity pattern) with a single batched
 interior-point solver. Returns a `BatchNLPSolution` with per-instance results.
 """
-function madnlp_batch(bnlp::NLPModels.AbstractBatchNLPModel{T}; kwargs...) where T
+# Single entry point: a model whose storage is a MATRIX is a batch (columns = instances) and
+# routes to the batched solver; a vector-storage model is the ordinary single problem handled
+# by the unconstrained `madnlp` in IPM/solver.jl. So one `madnlp` call serves both — there is
+# no separate batch-mode entry point. (`madnlp_batch` remains as an explicit alias.)
+madnlp(model::AbstractNLPModel{T, <:AbstractMatrix}; kwargs...) where {T} = madnlp_batch(model; kwargs...)
+
+function madnlp_batch(bnlp; kwargs...)
+    T = eltype(NLPModels.get_x0(bnlp))
     s = UniformBatchMadNLPSolver(bnlp; kwargs...)
     batch_solve!(s)
-    sol = copy(view(s.x, 1:s.nx, :))
+    # Return the solution in the MODEL variable space (nvar_nlp × bs): unpack_x! scatters
+    # the free variables and fills in any fixed variables (MakeParameter), so fixed-variable
+    # problems get their full solution, not just the reduced free coordinates.
+    unpack_x!(s.bx, s.bcb, _as_primal(s))
+    sol = copy(s.bx)
     return BatchNLPSolution{T, typeof(sol), Vector{T}}(
         copy(s.status), sol, copy(s.obj_val), copy(s.iter),
         copy(s.inf_pr), copy(s.inf_du),

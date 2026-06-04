@@ -2,8 +2,14 @@
 # variable space and call the batched `NLPModels` evaluators, applying per-instance
 # objective/constraint/jacobian scaling. Columns are batch instances throughout.
 # Ported from MadIPM.jl `src/batch/madnlp/nlpmodels.jl` (`_eval_*` + unpack helpers).
+#
+# Fixed variables: methods that differ between "no fixed vars" and `MakeParameter` dispatch
+# on DISJOINT handler types — `NoFixBatchCallback` (no-fixed) vs the `FH<:MakeParameter`
+# variant — to avoid a Julia method-specificity pitfall where a constrained-parameter
+# method is not preferred over the unconstrained `UniformBatchCallback` one.
+const NoFixBatchCallback = UniformBatchCallback{T,VT,MT,VI,BM,NoFixedVariables,EH} where {T,VT,MT,VI,BM,EH}
 
-function _update_x!(bcb::UniformBatchCallback, x)
+function _update_x!(bcb::NoFixBatchCallback, x)
     return x
 end
 
@@ -19,7 +25,7 @@ function _update_x!(
     return BX
 end
 
-unpack_x!(X_full::AbstractMatrix, bcb::UniformBatchCallback, x::BatchPrimalVector) =
+unpack_x!(X_full::AbstractMatrix, bcb::NoFixBatchCallback, x::BatchPrimalVector) =
     (X_full .= variable(x); X_full)
 
 function unpack_x!(
@@ -31,7 +37,7 @@ function unpack_x!(
     X_full
 end
 
-unpack_z!(Z_full::AbstractMatrix, bcb::UniformBatchCallback, z_free) =
+unpack_z!(Z_full::AbstractMatrix, bcb::NoFixBatchCallback, z_free) =
     (Z_full .= z_free ./ bcb.obj_scale; Z_full)
 
 function unpack_z!(
@@ -42,17 +48,17 @@ function unpack_z!(
     Z_full
 end
 
-get_x0(bcb::UniformBatchCallback) = bcb.nlp.meta.x0
+get_x0(bcb::NoFixBatchCallback) = bcb.nlp.meta.x0
 get_x0(bcb::UniformBatchCallback{T,VT,MT,VI,BM,FH,EH}) where {T,VT,MT,VI,BM,FH<:MakeParameter,EH} =
     view(bcb.nlp.meta.x0, bcb.fixed_handler.free, :)
 
 get_y0(bcb::UniformBatchCallback) = bcb.nlp.meta.y0
 
-get_lvar(bcb::UniformBatchCallback) = bcb.nlp.meta.lvar
+get_lvar(bcb::NoFixBatchCallback) = bcb.nlp.meta.lvar
 get_lvar(bcb::UniformBatchCallback{T,VT,MT,VI,BM,FH,EH}) where {T,VT,MT,VI,BM,FH<:MakeParameter,EH} =
     view(bcb.nlp.meta.lvar, bcb.fixed_handler.free, :)
 
-get_uvar(bcb::UniformBatchCallback) = bcb.nlp.meta.uvar
+get_uvar(bcb::NoFixBatchCallback) = bcb.nlp.meta.uvar
 get_uvar(bcb::UniformBatchCallback{T,VT,MT,VI,BM,FH,EH}) where {T,VT,MT,VI,BM,FH<:MakeParameter,EH} =
     view(bcb.nlp.meta.uvar, bcb.fixed_handler.free, :)
 
@@ -88,7 +94,7 @@ function _eval_cons_wrapper!(bcb::UniformBatchCallback, bx::AbstractMatrix, bc_m
     return bc_mat
 end
 
-function _eval_grad_f_wrapper!(bcb::UniformBatchCallback, bx::AbstractMatrix, bg::AbstractMatrix)
+function _eval_grad_f_wrapper!(bcb::NoFixBatchCallback, bx::AbstractMatrix, bg::AbstractMatrix)
     NLPModels.grad!(bcb.nlp, bx, bg)
     bg .*= bcb.obj_scale
     return bg
@@ -106,7 +112,7 @@ function _eval_grad_f_wrapper!(
     return bg
 end
 
-function _eval_jac_wrapper!(bcb::UniformBatchCallback, bx::AbstractMatrix, jac_buffer::AbstractMatrix)
+function _eval_jac_wrapper!(bcb::NoFixBatchCallback, bx::AbstractMatrix, jac_buffer::AbstractMatrix)
     NLPModels.jac_coord!(bcb.nlp, bx, jac_buffer)
     jac_buffer .*= bcb.jac_scale
     return jac_buffer
@@ -122,7 +128,7 @@ function _eval_jac_wrapper!(
 end
 
 function _eval_lag_hess_wrapper!(
-    bcb::UniformBatchCallback,
+    bcb::NoFixBatchCallback,
     bx::AbstractMatrix,
     y_mat::AbstractMatrix,
     bv::AbstractMatrix,

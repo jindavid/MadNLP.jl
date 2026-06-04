@@ -65,6 +65,13 @@ function batch_num_failed(s::LoopedBatchLinearSolver, n::Int)
     return nf
 end
 
+# Inertia (num_pos, num_zero, num_neg) of the `local`-th active instance's factorization,
+# or `nothing` if the backend can't report per-instance inertia (then inertia correction
+# is skipped and the solver relies on `is_factorized`). LDL reports inertia per instance.
+batch_inertia(::AbstractLinearSolver, ::Int) = nothing
+batch_inertia(s::LoopedBatchLinearSolver, local_j::Int) =
+    is_factorized(s.solvers[local_j]) ? inertia(s.solvers[local_j]) : (0, 1, 0)
+
 function factorize_active!(s::LoopedBatchLinearSolver, factor_view::BatchView)
     @inbounds for j in 1:factor_view.n
         factorize!(s.solvers[j])

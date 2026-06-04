@@ -1,6 +1,11 @@
 # Batched callback: the uniform-batch analogue of `SparseCallback`. Holds one shared
 # sparsity pattern (jac_I/J, hess_I/J) plus per-instance `(dim, batch_size)` evaluation
-# and scaling buffers. Wraps a `NLPModels.AbstractBatchNLPModel`.
+# and scaling buffers. The wrapped model `BM` only needs to provide the batched evaluation
+# API (`obj!`/`grad!`/`cons!`/`jac_*`/`hess_*` on `(dim × nbatch)` matrices) and a `meta`
+# with the per-instance dimensions + matrix bounds + `nbatch`. This is satisfied both by the
+# forked `NLPModels.AbstractBatchNLPModel` and by an `AbstractNLPModel`-with-matrix-storage
+# batch model (see lib/BatchNLPModels) — so the same solver serves both, with no constraint
+# tying it to one model hierarchy.
 # Ported from MadIPM.jl `src/batch/madnlp/callback.jl`.
 
 struct UniformBatchCallback{
@@ -8,7 +13,7 @@ struct UniformBatchCallback{
     VT<:AbstractVector{T},
     MT<:AbstractMatrix{T},
     VI<:AbstractVector{Int},
-    BM<:NLPModels.AbstractBatchNLPModel,
+    BM,
     FH<:AbstractFixedVariableTreatment,
     EH<:AbstractEqualityTreatment,
 } <: AbstractCallback{T, VT, FH}
@@ -50,11 +55,21 @@ struct UniformBatchCallback{
     ind_uub::VI
 end
 
-function create_sparse_fixed_handler(
+# Batch-specific fixed-variable handler (distinct name from MadNLP's single-solver
+# `create_sparse_fixed_handler` to avoid a method collision now that the model arg is
+# duck-typed). Operates on the shared (column-1) bounds of the batch.
+function batch_create_sparse_fixed_handler(
+    ::Type{NoFixedVariables}, bnlp, jac_I, jac_J, hess_I, hess_J, hess_buffer,
+)
+    return NoFixedVariables(), NLPModels.get_nvar(bnlp), NLPModels.get_nnzj(bnlp), NLPModels.get_nnzh(bnlp)
+end
+
+function batch_create_sparse_fixed_handler(
     ::Type{MakeParameter},
-    bnlp::NLPModels.AbstractBatchNLPModel{T},
+    bnlp,
     jac_I, jac_J, hess_I, hess_J, hess_buffer,
-) where T
+)
+    T = eltype(NLPModels.get_x0(bnlp))
     n = NLPModels.get_nvar(bnlp)
     lvar = view(bnlp.meta.lvar, :, 1)
     uvar = view(bnlp.meta.uvar, :, 1)
@@ -116,7 +131,7 @@ end
 
 function create_callback(
     ::Type{UniformBatchCallback{T,VT,MT,VI}},
-    bnlp::NLPModels.AbstractBatchNLPModel{T};
+    bnlp;
     fixed_variable_treatment=MakeParameter,
     equality_treatment=EnforceEquality,
     check_batch_structure::Bool=true,
@@ -166,7 +181,7 @@ function create_callback(
     lcon = view(bmeta.lcon, :, 1)
     ucon = view(bmeta.ucon, :, 1)
 
-    fixed_handler, nvar, nnzj, nnzh = create_sparse_fixed_handler(
+    fixed_handler, nvar, nnzj, nnzh = batch_create_sparse_fixed_handler(
         fixed_variable_treatment,
         bnlp,
         jac_I,
