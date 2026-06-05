@@ -16,10 +16,14 @@ struct LSWork{T}
     varphi_d::Vector{T}; alpha_min::Vector{T}; theta_tr::Vector{T}; varphi_tr::Vector{T}
     switching::Vector{Bool}; accepted::Vector{Bool}; active::Vector{Bool}
     resto::Vector{Bool}; fail::Vector{Bool}; arm::Vector{Bool}
+    # second-order-correction scratch (per-instance)
+    soc_on::Vector{Bool}; soc_theta_old::Vector{T}; alpha_soc::Vector{T}; alpha_max::Vector{T}
+    lcnt::Vector{Int}; arm0::Vector{Bool}   # round-1 trial counter + round-1 armijo flag
 end
 LSWork{T}(bs::Int) where T = LSWork{T}(
     zeros(T,bs), zeros(T,bs), zeros(T,bs), zeros(T,bs), zeros(T,bs), zeros(T,bs), zeros(T,bs), zeros(T,bs),
-    falses(bs), falses(bs), falses(bs), falses(bs), falses(bs), falses(bs))
+    falses(bs), falses(bs), falses(bs), falses(bs), falses(bs), falses(bs),
+    falses(bs), zeros(T,bs), zeros(T,bs), zeros(T,bs), ones(Int,bs), falses(bs))
 
 # Per-instance feasibility-restoration (robust restorer) state. Same KKT sparsity as the
 # regular phase; only the diagonal/rhs differ + the p/n feasibility slacks.
@@ -74,6 +78,19 @@ mutable struct UniformBatchMadNLPSolver{T, MT, VT, BCB, KKT, BVS}
     ls::LSWork{T}            # preallocated line-search scratch
     del_w::Vector{T}         # per-instance primal (Hessian) regularization
     del_c::Vector{T}         # per-instance dual (Jacobian) regularization
+    psoc::BatchUnreducedKKTVector{T, MT}   # second-order-correction rhs scratch
+    dsoc::BatchUnreducedKKTVector{T, MT}   # second-order-correction direction scratch
+    # soft feasibility restoration (the single solver's `restore!`): damped Newton steps with
+    # no filter, monitoring the primal-dual error F; recovers to regular or escalates to robust.
+    insoft::Vector{Bool}     # per-instance soft-restore flag
+    soft_stepped::Vector{Bool}  # has a damped soft step been taken since entry?
+    F_soft::Vector{T}        # per-instance primal-dual error at the last soft step
+    soft_bx::MT              # backup of x   (n_tot × bs)
+    soft_by::MT              # backup of y   (m × bs)
+    soft_bc::MT              # backup of c   (m × bs)
+    soft_bzl::MT             # backup of zl  (n_tot × bs)
+    soft_bzu::MT             # backup of zu  (n_tot × bs)
+    n_soft_entries::Base.RefValue{Int}   # diagnostics: total soft-restore entries
 end
 
 # --- column-view helpers -----------------------------------------------------------
@@ -100,6 +117,7 @@ function UniformBatchMadNLPSolver(
         kkt_system = SparseKKTSystem,
         linear_solver = LoopedBatchLinearSolver,
         nlp_scaling = false,
+        dual_initialization_method = DualInitializeSetZero,
     )
     set_options!(opt, kwargs)
     logger = MadNLPLogger(; print_level=opt.print_level)
@@ -115,7 +133,7 @@ function UniformBatchMadNLPSolver(
     nlb = length(ind_lb); nub = length(ind_ub)
 
     batch_views = BatchViewState(bcb, bs)
-    kkt = create_kkt_system(SparseKKTSystem, bcb, uniformbatch_linear_solver;
+    kkt = create_kkt_system(opt.kkt_system, bcb, uniformbatch_linear_solver;   # SparseKKTSystem (default) or SparseCondensedKKTSystem
                             opt_linear_solver = opt_linear_solver,
                             batch_views = batch_views)
 
@@ -130,6 +148,8 @@ function UniformBatchMadNLPSolver(
 
     d = BatchUnreducedKKTVector(MT, VT, n_tot, m, nlb, nub, bs, ind_lb, ind_ub)
     p = BatchUnreducedKKTVector(MT, VT, n_tot, m, nlb, nub, bs, ind_lb, ind_ub)
+    psoc = BatchUnreducedKKTVector(MT, VT, n_tot, m, nlb, nub, bs, ind_lb, ind_ub)
+    dsoc = BatchUnreducedKKTVector(MT, VT, n_tot, m, nlb, nub, bs, ind_lb, ind_ub)
 
     nvar_nlp = bnlp.meta.nvar
     bx = fill!(similar(bcb.con_buffer, nvar_nlp, bs), zero(T))
@@ -155,7 +175,9 @@ function UniformBatchMadNLPSolver(
         z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs), z(bs),
         fill(INITIAL, bs), zeros(Int, bs), zeros(Int, bs),
         [Tuple{T,T}[] for _ in 1:bs],
-        bx, bf, bv, obj_weight, rr, LSWork{T}(bs), z(bs), z(bs),
+        bx, bf, bv, obj_weight, rr, LSWork{T}(bs), z(bs), z(bs), psoc, dsoc,
+        fill(false, bs), fill(false, bs), z(bs), zeros_nt(), zeros_m(), zeros_m(),
+        zeros_nt(), zeros_nt(), Ref(0),
     )
 end
 
@@ -202,8 +224,7 @@ function batch_jtprod!(s::UniformBatchMadNLPSolver)
     s.m == 0 && return
     bkkt = s.kkt
     nnzj = bkkt.nnzj
-    joff = bkkt.n_tot + bkkt.nnzh
-    jacvals = view(bkkt.nzVals, joff+1:joff+nnzj, :)
+    jacvals = jac_coo_values(bkkt)        # KKT-layout-agnostic (augmented nzVals vs condensed jac_vals)
     jI = s.bcb.jac_I; jJ = s.bcb.jac_J
     @inbounds for j in 1:s.bs, k in 1:nnzj
         s.jacl[jJ[k], j] += jacvals[k, j] * s.y[jI[k], j]
@@ -213,6 +234,93 @@ function batch_jtprod!(s::UniformBatchMadNLPSolver)
         @inbounds for j in 1:s.bs, (si, row) in enumerate(s.ind_ineq)
             s.jacl[s.nx + si, j] += -s.y[row, j]
         end
+    end
+    return
+end
+
+# --- nlp scaling (per-instance gradient-norm scaling) ------------------------------
+# Mirror of the single-solver `set_scaling!`: fill the callback's obj_scale (1×bs),
+# con_scale (m×bs) and jac_scale (nnzj×bs) from the unscaled gradient / Jacobian at the
+# initial point, then rescale rhs, slack bounds+values and y by con_scale. Each column
+# (instance) gets its own factors. Must run while the scale buffers are still 1 (so the
+# eval wrappers return unscaled values) and after the slacks have been initialized.
+function batch_set_scaling!(s::UniformBatchMadNLPSolver{T}) where T
+    bcb = s.bcb; mg = s.opt.nlp_scaling_max_gradient
+    cs = bcb.con_scale; js = bcb.jac_scale; os = bcb.obj_scale
+    if s.m > 0 && bcb.nnzj > 0
+        jfree = _eval_jac_wrapper!(bcb, s.bx, bcb.jac_buffer)   # unscaled (jac_scale==1)
+        jI = bcb.jac_I
+        fill!(cs, one(T))
+        @inbounds for j in 1:s.bs, k in 1:bcb.nnzj
+            row = jI[k]; v = abs(jfree[k, j])
+            v > cs[row, j] && (cs[row, j] = v)
+        end
+        @inbounds for idx in eachindex(cs)
+            cs[idx] = min(one(T), mg / cs[idx])
+        end
+        @inbounds for j in 1:s.bs, k in 1:bcb.nnzj
+            js[k, j] = cs[jI[k], j]
+        end
+    end
+    # objective scale from the unscaled gradient (obj_scale==1 here)
+    bg = view(s.f, 1:s.nx, :)
+    _eval_grad_f_wrapper!(bcb, s.bx, bg)
+    @inbounds for j in 1:s.bs
+        nrm = zero(T)
+        for i in 1:s.nx
+            a = abs(bg[i, j]); a > nrm && (nrm = a)
+        end
+        os[1, j] = min(one(T), mg / nrm)
+    end
+    # rescale rhs / slack bounds+values / y by con_scale (matches set_scaling!)
+    if s.m > 0
+        s.rhs .*= cs
+        if s.ns > 0
+            cs_slk = view(cs, s.ind_ineq, :)
+            view(s.x,  s.nx+1:s.n_tot, :) .*= cs_slk
+            view(s.xl, s.nx+1:s.n_tot, :) .*= cs_slk
+            view(s.xu, s.nx+1:s.n_tot, :) .*= cs_slk
+        end
+        s.y ./= cs
+    end
+    return
+end
+
+# --- least-squares initial constraint duals (parity with single) -------------------
+# Port of single `DualInitializeLeastSquares`: solve the KKT system with Hessian = 0 and
+# pr_diag = I (du_diag = 0) for the dual block, i.e. the reduced system [I Jᵀ; J 0], and
+# take y = (dual solution). In the batch's UNREDUCED framework, decouple the bound-dual rows
+# (l_lower = u_lower = 0, l_diag = u_diag = 1) so the reduced primal diagonal is exactly I.
+# Per instance, accept the estimate only if ‖y‖∞ ≤ constr_mult_init_max, else leave y = 0.
+function batch_initialize_dual!(s::UniformBatchMadNLPSolver{T}) where T
+    bkkt = s.kkt
+    fill!(s.obj_weight, zero(T))                       # Hessian-of-Lagrangian = 0 (ow=0, y=0)
+    assemble_kkt!(bkkt, s.bcb, s.bx, s.y, s.obj_weight, s.bv)
+    # reduced system ≈ [I Jᵀ; J -δI]: pr_diag = I, a small dual regularization δ keeps the
+    # saddle-point system quasi-definite so the LDL/cuDSS factorization is stable. Bound-dual
+    # rows decoupled (l_lower=u_lower=0, l_diag=u_diag=1) ⇒ reduced primal diagonal is exactly I.
+    fill!(bkkt.reg, one(T)); fill!(pr_diag(bkkt), one(T))
+    fill!(du_diag(bkkt), -s.opt.default_dual_regularization)
+    fill!(bkkt.l_diag, one(T)); fill!(bkkt.u_diag, one(T))
+    fill!(bkkt.l_lower, zero(T)); fill!(bkkt.u_lower, zero(T))
+    px = primal(s.p)
+    px .= .-view(s.f, 1:s.n_tot, :) .+ view(s.zl, 1:s.n_tot, :) .- view(s.zu, 1:s.n_tot, :)
+    fill!(dual(s.p), zero(T)); fill!(dual_lb(s.p), zero(T)); fill!(dual_ub(s.p), zero(T))
+    # solve; on any factorization/solve failure, fall back to y = 0 (matches single)
+    try
+        build_kkt!(bkkt); factorize_kkt!(bkkt)
+        copyto!(full(s.d), full(s.p)); solve_kkt!(bkkt, s.d)
+    catch
+        return
+    end
+    ydir = dual(s.d)
+    @inbounds for j in 1:s.bs
+        nrm = zero(T); ok = true
+        for k in 1:s.m
+            v = ydir[k, j]; isfinite(v) || (ok = false; break)
+            a = abs(v); a > nrm && (nrm = a)
+        end
+        (ok && nrm <= s.opt.constr_mult_init_max) && (view(s.y, :, j) .= view(ydir, :, j))
     end
     return
 end
@@ -266,6 +374,13 @@ function batch_initialize!(s::UniformBatchMadNLPSolver{T}) where T
         batch_eval_cons!(s)   # recompute with slacks
     end
 
+    # nlp scaling: compute per-instance scales (buffers still 1) + rescale rhs/slacks/y,
+    # then recompute the (now scaled) constraints.
+    if opt.nlp_scaling
+        batch_set_scaling!(s)
+        s.m > 0 && batch_eval_cons!(s)
+    end
+
     fill!(s.jacl, zero(T))
     fill!(view(s.zl, s.ind_lb, :), one(T))
     fill!(view(s.zu, s.ind_ub, :), one(T))
@@ -276,6 +391,12 @@ function batch_initialize!(s::UniformBatchMadNLPSolver{T}) where T
     batch_eval_obj!(s)
     batch_eval_grad!(s)
     batch_assemble!(s)
+
+    # initial constraint duals: least-squares estimate (parity with single, the default for
+    # SparseKKTSystem) or zero. Done after grad/jac are available.
+    if s.m > 0 && opt.dual_initialization_method == DualInitializeLeastSquares
+        batch_initialize_dual!(s)
+    end
 
     @inbounds for j in 1:s.bs
         theta = s.m == 0 ? zero(T) : norm(_col(s.c, j), 1)
@@ -351,9 +472,10 @@ function batch_factorize_solve!(s::UniformBatchMadNLPSolver{T}) where T
     dw = s.del_w; dc = s.del_c
     fill!(dw, zero(T)); fill!(dc, zero(T))
     build_kkt!(bkkt); factorize_kkt!(bkkt)
+    np_target = num_pos_target(bkkt)   # n_tot (augmented) or n (condensed)
     # inertia correction: bump primal (Hessian) and, when the KKT is singular, dual
     # (Jacobian) regularization per instance until the inertia is correct
-    # (n_pos == n_tot, n_zero == 0) — required for indefinite KKTs such as OPF.
+    # (n_pos == target, n_zero == 0) — required for indefinite KKTs such as OPF.
     for _trial in 1:40
         nbad = 0
         @inbounds for lj in 1:na
@@ -361,7 +483,7 @@ function batch_factorize_solve!(s::UniformBatchMadNLPSolver{T}) where T
             ine = batch_inertia(ls, lj)
             ine === nothing && continue                      # backend without per-instance inertia
             np, nz, nn = ine
-            (nz == 0 && np == s.n_tot) && continue           # inertia correct
+            (nz == 0 && np == np_target) && continue         # inertia correct
             nbad += 1
             dw_new = dw[r] == zero(T) ? opt.first_hessian_perturbation : dw[r] * opt.perturb_inc_fact
             dw_new = min(dw_new, opt.max_hessian_perturbation)
@@ -389,6 +511,10 @@ function batch_update_termination!(s::UniformBatchMadNLPSolver{T}) where T
         s.status[j] == REGULAR || continue
         if s.rr.inresto[j]
             rr_update_termination!(s, j); continue
+        end
+        if s.insoft[j]   # soft restore is governed by batch_soft_decide!; only enforce max_iter here
+            s.iter[j] >= opt.max_iter && (s.status[j] = MAXIMUM_ITERATIONS_EXCEEDED)
+            continue
         end
         y_j   = _col(s.y, j)
         zl_r  = _rows(s.zl, s.ind_lb, j); zu_r = _rows(s.zu, s.ind_ub, j)
@@ -425,6 +551,7 @@ function batch_update_barrier!(s::UniformBatchMadNLPSolver{T}) where T
         if s.rr.inresto[j]
             rr_update_barrier!(s, j); continue
         end
+        s.insoft[j] && continue   # soft restore keeps the regular mu fixed (port of restore!)
         zl_r = _rows(s.zl, s.ind_lb, j); zu_r = _rows(s.zu, s.ind_ub, j)
         sc = get_sc(zl_r, zu_r, opt.s_max)
         x_lr = _rows(s.x, s.ind_lb, j); xl_r = _rows(s.xl, s.ind_lb, j)
@@ -459,6 +586,78 @@ function _eval_at!(s::UniformBatchMadNLPSolver, Xmat, objout, cout)
     return
 end
 
+# --- batched second-order correction ------------------------------------------------
+# Port of single `second_order_correction`, batched over the `soc_on` instances. Triggered
+# on the first full step when it increased infeasibility (theta_trial >= theta). Reuses the
+# current factorization (only the dual rhs changes: py = -(c_trial + alpha_max*c), then
+# py = -dual(prev soc solve) on later iters), shared across the batch. Like the single
+# solver, SOC corrects ONLY the primal x (via the SOC primal direction); the dual/bound-dual
+# updates still use the regular Newton direction (scaled by alpha_soc / alpha_z). Candidates
+# that fail SOC resume ordinary backtracking from alpha_max/2.
+function batch_soc!(s::UniformBatchMadNLPSolver{T}) where T
+    opt = s.opt; bkkt = s.kkt; w = s.ls
+    soc_on = w.soc_on; accepted = w.accepted; alpha = w.alpha; alpha_soc = w.alpha_soc
+    soc_theta_old = w.soc_theta_old; alpha_max = w.alpha_max; theta = w.theta; varphi = w.varphi
+    varphi_d = w.varphi_d; switching = w.switching; theta_tr = w.theta_tr; varphi_tr = w.varphi_tr
+    final_arm = w.arm; arm0 = w.arm0; lcnt = w.lcnt; alpha_min = w.alpha_min; fail_restore = w.fail
+
+    # give up SOC for instance j → resume ordinary backtracking from alpha_max/2
+    @inline function giveup!(j)
+        soc_on[j] = false; alpha[j] = alpha_max[j] / 2; lcnt[j] = 2
+        alpha[j] < alpha_min[j] && (accepted[j] = true; fail_restore[j] = true)
+    end
+
+    # SOC rhs: regular rhs with the dual block replaced by -(c_trial + alpha_max*c)
+    copyto!(full(s.psoc), full(s.p))
+    pyS = dual(s.psoc); cc = s.c; ct = s.c_trial
+    @inbounds for j in 1:s.bs
+        soc_on[j] || continue
+        view(pyS, :, j) .= .-(view(ct, :, j) .+ alpha_max[j] .* view(cc, :, j))
+    end
+    wx = primal(s.dsoc); wy = dual(s.dsoc)
+    for _p in 1:opt.max_soc
+        any(soc_on) || break
+        copyto!(full(s.dsoc), full(s.psoc)); solve_kkt!(bkkt, s.dsoc)
+        @inbounds for j in 1:s.bs
+            soc_on[j] || continue
+            x_j = view(s.x, 1:s.n_tot, j); xl_j = view(s.xl, 1:s.n_tot, j); xu_j = view(s.xu, 1:s.n_tot, j)
+            alpha_soc[j] = get_alpha_max(x_j, xl_j, xu_j, view(wx, :, j), s.tau[j])
+            view(s.x_trial, :, j) .= view(s.x, :, j) .+ alpha_soc[j] .* view(wx, :, j)
+        end
+        _eval_at!(s, s.x_trial, s.obj_val_trial, s.c_trial)
+        @inbounds for j in 1:s.bs
+            soc_on[j] || continue
+            x_tlr = _rows(s.x_trial, s.ind_lb, j); x_tur = _rows(s.x_trial, s.ind_ub, j)
+            xl_r = _rows(s.xl, s.ind_lb, j); xu_r = _rows(s.xu, s.ind_ub, j)
+            theta_soc = get_theta(_col(s.c_trial, j))
+            varphi_soc = get_varphi(s.obj_val_trial[j], x_tlr, xl_r, xu_r, x_tur, s.mu[j])
+            if !is_filter_acceptable(s.filters[j], theta_soc, varphi_soc)
+                giveup!(j); continue
+            end
+            acc = if theta[j] <= s.theta_min[j] && switching[j]
+                is_armijo(varphi_soc, varphi[j], opt.eta_phi, alpha_soc[j], varphi_d[j])           # Case I
+            else
+                is_sufficient_progress(theta_soc, theta[j], opt.gamma_theta, varphi_soc, varphi[j], opt.gamma_phi, true)  # Case II
+            end
+            if acc
+                accepted[j] = true; alpha[j] = alpha_soc[j]
+                view(primal(s.d), :, j) .= view(wx, :, j)   # primal correction only (dual stays regular)
+                theta_tr[j] = theta_soc; varphi_tr[j] = varphi_soc; final_arm[j] = arm0[j]
+                soc_on[j] = false
+            elseif theta_soc > opt.kappa_soc * soc_theta_old[j]
+                giveup!(j)
+            else
+                soc_theta_old[j] = theta_soc
+                view(pyS, :, j) .= .-view(wy, :, j)         # next SOC iter: py = -dual(prev solve)
+            end
+        end
+    end
+    @inbounds for j in 1:s.bs            # exhausted max_soc without accept → resume backtracking
+        soc_on[j] && giveup!(j)
+    end
+    return
+end
+
 # --- per-instance filter line search with batched trial evaluations ----------------
 # Handles both phases: REGULAR instances use the standard filter line search; instances
 # in restoration (rr.inresto) use the feasibility-restoration line search. Trial points
@@ -470,10 +669,11 @@ function batch_line_search!(s::UniformBatchMadNLPSolver{T}) where T
     alpha = w.alpha; alpha_z = w.alpha_z; theta = w.theta; varphi = w.varphi
     varphi_d = w.varphi_d; alpha_min = w.alpha_min; switching = w.switching
     accepted = w.accepted; active = w.active; resto = w.resto
+    ssn = falses(s.bs)   # per-instance small_search_norm flag
     fill!(alpha, zero(T)); fill!(alpha_z, zero(T)); fill!(switching, false)
     fill!(accepted, true); fill!(active, false); fill!(resto, false)
     @inbounds for j in 1:s.bs
-        s.status[j] == REGULAR || continue
+        (s.status[j] == REGULAR && !s.insoft[j]) || continue   # soft-restore handled separately
         active[j] = true; accepted[j] = false; resto[j] = rr.inresto[j]
         x_j = view(s.x, 1:s.n_tot, j); xl_j = view(s.xl, 1:s.n_tot, j); xu_j = view(s.xu, 1:s.n_tot, j)
         dx_j = view(dx, :, j)
@@ -496,13 +696,19 @@ function batch_line_search!(s::UniformBatchMadNLPSolver{T}) where T
             alpha[j] = get_alpha_max(x_j, xl_j, xu_j, dx_j, s.tau[j])
             alpha_z[j] = get_alpha_z(zl_r, zu_r, dzl, dzu, s.tau[j])
             switching[j] = is_switching(varphi_d[j], alpha[j], opt.s_phi, opt.delta, T(2), opt.s_theta)
+            ssn[j] = get_rel_search_norm(x_j, dx_j) < 10 * eps(T)   # near-zero step ⇒ accept (avoid spurious restoration)
         end
         mu_l = resto[j] ? rr.mu_R[j] : s.mu[j]
         alpha_min[j] = get_alpha_min(theta[j], varphi_d[j], s.theta_min[j], opt.gamma_theta, opt.gamma_phi,
                                      opt.alpha_min_frac, opt.delta, opt.s_theta, opt.s_phi)
     end
     fail_restore = w.fail; final_arm = w.arm; theta_tr = w.theta_tr; varphi_tr = w.varphi_tr
-    fill!(fail_restore, false); fill!(final_arm, false)
+    soc_on = w.soc_on; alpha_max = w.alpha_max; alpha_soc = w.alpha_soc
+    soc_theta_old = w.soc_theta_old; lcnt = w.lcnt; arm0 = w.arm0
+    fill!(fail_restore, false); fill!(final_arm, false); fill!(soc_on, false); fill!(arm0, false)
+    @inbounds for j in 1:s.bs
+        lcnt[j] = 1; alpha_max[j] = alpha[j]
+    end
     for _round in 1:60
         all(accepted) && break
         @inbounds for j in 1:s.bs
@@ -539,14 +745,19 @@ function batch_line_search!(s::UniformBatchMadNLPSolver{T}) where T
                 arm = is_armijo(vpt, varphi[j], opt.eta_phi, alpha[j], varphi_d[j])
                 ft = get_ftype(s.filters[j], theta[j], tht, varphi[j], vpt, switching[j], arm,
                                s.theta_min[j], opt.obj_max_inc, opt.gamma_theta, opt.gamma_phi, has_con)
-                if ft == "f" || ft == "h"
+                if ssn[j] || ft == "f" || ft == "h"
+                    # accept on filter type OR when the search step is essentially zero
                     accepted[j] = true; theta_tr[j] = tht; varphi_tr[j] = vpt; final_arm[j] = arm
+                elseif opt.max_soc > 0 && lcnt[j] == 1 && has_con && tht >= theta[j]
+                    # first full step increased infeasibility → defer to second-order correction
+                    soc_on[j] = true; soc_theta_old[j] = tht; arm0[j] = arm
                 else
-                    alpha[j] /= 2
+                    alpha[j] /= 2; lcnt[j] += 1
                     alpha[j] < alpha_min[j] && (accepted[j] = true; fail_restore[j] = true)
                 end
             end
         end
+        any(soc_on) && batch_soc!(s)
     end
     # apply
     @inbounds for j in 1:s.bs
@@ -555,7 +766,7 @@ function batch_line_search!(s::UniformBatchMadNLPSolver{T}) where T
             if resto[j]
                 s.status[j] = RESTORATION_FAILED                 # restoration itself stalled
             elseif has_con
-                enter_restoration!(s, j)                          # regular → restoration (next iter)
+                enter_soft_restore!(s, j)                         # regular → soft restoration (then robust if it fails)
             else
                 s.status[j] = SEARCH_DIRECTION_BECOMES_TOO_SMALL
             end
@@ -605,15 +816,115 @@ function batch_line_search!(s::UniformBatchMadNLPSolver{T}) where T
     return
 end
 
+# --- soft feasibility restoration (port of single `restore!`) -----------------------
+# Primal-dual error metric F (port of get_F): ‖c‖₁ + dual-infeasibility + complementarity.
+function batch_get_F(s::UniformBatchMadNLPSolver{T}, j::Int) where T
+    F = s.m == 0 ? zero(T) : sum(abs, _col(s.c, j))
+    f_j = view(s.f, 1:s.n_tot, j); zl_j = view(s.zl, 1:s.n_tot, j)
+    zu_j = view(s.zu, 1:s.n_tot, j); jacl_j = view(s.jacl, 1:s.n_tot, j)
+    @inbounds for i in 1:s.n_tot
+        F += abs(f_j[i] - zl_j[i] + zu_j[i] + jacl_j[i])
+    end
+    mu = s.mu[j]
+    x_lr = _rows(s.x, s.ind_lb, j); xl_r = _rows(s.xl, s.ind_lb, j); zl_r = _rows(s.zl, s.ind_lb, j)
+    x_ur = _rows(s.x, s.ind_ub, j); xu_r = _rows(s.xu, s.ind_ub, j); zu_r = _rows(s.zu, s.ind_ub, j)
+    @inbounds for i in eachindex(x_lr)
+        F += (x_lr[i] >= xl_r[i] && zl_r[i] >= 0) ? abs((x_lr[i]-xl_r[i])*zl_r[i]-mu) : T(Inf)
+    end
+    @inbounds for i in eachindex(xu_r)
+        F += (xu_r[i] >= x_ur[i] && zu_r[i] >= 0) ? abs((xu_r[i]-x_ur[i])*zu_r[i]-mu) : T(Inf)
+    end
+    return F
+end
+
+# Enter soft restoration for instance j: back up x/y/c, record the current error F.
+function enter_soft_restore!(s::UniformBatchMadNLPSolver, j::Int)
+    s.insoft[j] = true; s.soft_stepped[j] = false; s.n_soft_entries[] += 1
+    copyto!(_col(s.soft_bx, j), view(s.x, 1:s.n_tot, j))
+    copyto!(_col(s.soft_by, j), _col(s.y, j))
+    copyto!(_col(s.soft_bzl, j), view(s.zl, 1:s.n_tot, j))
+    copyto!(_col(s.soft_bzu, j), view(s.zu, 1:s.n_tot, j))
+    s.m > 0 && copyto!(_col(s.soft_bc, j), _col(s.c, j))
+    s.F_soft[j] = batch_get_F(s, j)
+    return
+end
+
+# One damped Newton step (no filter) for each soft-restore instance, then refresh obj/cons.
+function batch_soft_step!(s::UniformBatchMadNLPSolver{T}) where T
+    opt = s.opt; any_soft = false
+    @inbounds for j in 1:s.bs
+        (s.status[j] == REGULAR && s.insoft[j]) || continue
+        any_soft = true
+        x_j = view(s.x, 1:s.n_tot, j); xl_j = view(s.xl, 1:s.n_tot, j); xu_j = view(s.xu, 1:s.n_tot, j)
+        dx_j = view(primal(s.d), :, j)
+        zl_r = _rows(s.zl, s.ind_lb, j); zu_r = _rows(s.zu, s.ind_ub, j)
+        dzl = _col(dual_lb(s.d), j); dzu = _col(dual_ub(s.d), j)
+        a = min(get_alpha_max(x_j, xl_j, xu_j, dx_j, s.tau[j]),
+                get_alpha_z(zl_r, zu_r, dzl, dzu, s.tau[j]))
+        view(s.x, :, j) .+= a .* view(primal(s.d), :, j)
+        view(s.y, :, j) .+= a .* _col(dual(s.d), j)
+        zl_r .+= a .* dzl; zu_r .+= a .* dzu
+        x_lr = _rows(s.x, s.ind_lb, j); xl_r = _rows(s.xl, s.ind_lb, j)
+        x_ur = _rows(s.x, s.ind_ub, j); xu_r = _rows(s.xu, s.ind_ub, j)
+        adjust_boundary!(x_lr, xl_r, x_ur, xu_r, s.mu[j])
+        s.soft_stepped[j] = true
+        s.iter[j] += 1
+    end
+    if any_soft
+        unpack_x!(s.bx, s.bcb, _as_primal(s)); batch_eval_obj!(s); batch_eval_cons!(s)
+    end
+    return
+end
+
+# Decide each soft instance's fate (called at the loop top after grad/jac/jtprod are refreshed):
+# F increased ⇒ restore backup and escalate to robust; filter acceptable ⇒ back to regular.
+function batch_soft_decide!(s::UniformBatchMadNLPSolver{T}) where T
+    opt = s.opt; escalated = false
+    @inbounds for j in 1:s.bs
+        (s.status[j] == REGULAR && s.insoft[j] && s.soft_stepped[j]) || continue
+        F_trial = batch_get_F(s, j)
+        if F_trial > opt.soft_resto_pderror_reduction_factor * s.F_soft[j]
+            # restore the FULL entry state so robust restoration starts exactly where the
+            # regular phase failed (soft restore is transparent on escalation)
+            copyto!(view(s.x, 1:s.n_tot, j), _col(s.soft_bx, j))
+            copyto!(_col(s.y, j), _col(s.soft_by, j))
+            copyto!(view(s.zl, 1:s.n_tot, j), _col(s.soft_bzl, j))
+            copyto!(view(s.zu, 1:s.n_tot, j), _col(s.soft_bzu, j))
+            s.m > 0 && copyto!(_col(s.c, j), _col(s.soft_bc, j))
+            s.insoft[j] = false
+            enter_restoration!(s, j)
+            escalated = true
+        else
+            s.F_soft[j] = F_trial
+            x_lr = _rows(s.x, s.ind_lb, j); xl_r = _rows(s.xl, s.ind_lb, j)
+            x_ur = _rows(s.x, s.ind_ub, j); xu_r = _rows(s.xu, s.ind_ub, j)
+            theta = s.m == 0 ? zero(T) : get_theta(_col(s.c, j))
+            varphi = get_varphi(s.obj_val[j], x_lr, xl_r, xu_r, x_ur, s.mu[j])
+            is_filter_acceptable(s.filters[j], theta, varphi) && (s.insoft[j] = false)  # recovered
+        end
+    end
+    return escalated
+end
+
 # --- main regular-phase loop -------------------------------------------------------
-function batch_solve!(s::UniformBatchMadNLPSolver{T}) where T
+function batch_solve!(s::UniformBatchMadNLPSolver{T}; start_time::Float64 = time()) where T
     batch_initialize!(s)
     while any(==(REGULAR), s.status)
         unpack_x!(s.bx, s.bcb, _as_primal(s))
         batch_eval_grad!(s)
         batch_assemble!(s)
         batch_jtprod!(s)
+        if batch_soft_decide!(s)     # soft-restore instances: F-decrease test (uses refreshed grad/jacl)
+            # an instance escalated soft→robust and had its state restored ⇒ refresh grad/jac/jacl
+            # at the restored point so the robust rhs this iteration is consistent
+            unpack_x!(s.bx, s.bcb, _as_primal(s)); batch_eval_grad!(s); batch_assemble!(s); batch_jtprod!(s)
+        end
         batch_update_termination!(s)
+        if time() - start_time >= s.opt.max_wall_time   # global wall-time limit (parity w/ single)
+            @inbounds for j in 1:s.bs
+                s.status[j] == REGULAR && (s.status[j] = MAXIMUM_WALLTIME_EXCEEDED)
+            end
+        end
         any(==(REGULAR), s.status) || break
         # active-set dropout: converged / failed / infeasible instances leave the
         # factorization; only REGULAR (incl. restoration) instances stay active.
@@ -621,16 +932,26 @@ function batch_solve!(s::UniformBatchMadNLPSolver{T}) where T
         batch_update_barrier!(s)
         batch_set_diag_rhs!(s)
         batch_factorize_solve!(s)
+        batch_soft_step!(s)          # soft-restore instances: damped step (uses d), before the filter LS
         batch_line_search!(s)
     end
     return
 end
 
+# Batched analogue of `update_z!`: recover the fixed-variable bound multipliers. No-op
+# unless variables are fixed (MakeParameter). Full recovery needs ∇cᵀy per column (a batched
+# jtprod the model contract does not require), so for fixed-variable problems the fixed
+# coordinates' bound duals are left at the unpack_z! value (0) — a deferred parity item.
+batch_update_z!(s::UniformBatchMadNLPSolver, sol, mult, mult_L, mult_U) = nothing
+
 # --- entry point + results ---------------------------------------------------------
 struct BatchNLPSolution{T, MT, VT}
     status::Vector{Status}
-    solution::MT        # (nx × bs) model variables
-    objective::VT       # (bs)
+    solution::MT          # (nvar × bs) model variables
+    objective::VT         # (bs)        unscaled objective
+    multipliers::MT       # (ncon × bs) constraint duals (model space)
+    multipliers_L::MT     # (nvar × bs) lower-bound duals (model space)
+    multipliers_U::MT     # (nvar × bs) upper-bound duals (model space)
     iter::Vector{Int}
     inf_pr::VT
     inf_du::VT
@@ -657,8 +978,17 @@ function madnlp_batch(bnlp; kwargs...)
     # problems get their full solution, not just the reduced free coordinates.
     unpack_x!(s.bx, s.bcb, _as_primal(s))
     sol = copy(s.bx)
+    # report the UNSCALED objective: internally obj_val carries the nlp_scaling factor
+    # (obj_scale); divide it back out (obj_scale==1 when scaling is off).
+    obj = [s.obj_val[j] / s.bcb.obj_scale[1, j] for j in 1:s.bs]
+    # multipliers, unscaled to model space (mirror of single update!: unpack_y!/unpack_z!,
+    # then the MakeParameter fixed-variable bound-dual recovery via update_z!).
+    mult   = fill!(similar(s.c, s.m, s.bs), zero(T)); s.m > 0 && unpack_y!(mult, s.bcb, s.y)
+    mult_L = similar(sol); unpack_z!(mult_L, s.bcb, view(s.zl, 1:s.nx, :))
+    mult_U = similar(sol); unpack_z!(mult_U, s.bcb, view(s.zu, 1:s.nx, :))
+    batch_update_z!(s, sol, mult, mult_L, mult_U)
     return BatchNLPSolution{T, typeof(sol), Vector{T}}(
-        copy(s.status), sol, copy(s.obj_val), copy(s.iter),
+        copy(s.status), sol, obj, mult, mult_L, mult_U, copy(s.iter),
         copy(s.inf_pr), copy(s.inf_du),
     )
 end

@@ -30,6 +30,11 @@ struct SparseUniformBatchKKTSystem{T, LS, MT, VI, VI32, BVS} <: AbstractBatchKKT
     u_diag::MT              # (nub × batch_size) upper bound slacks (xu - x)
     l_lower::MT             # (nlb × batch_size) lower bound multipliers zl
     u_lower::MT             # (nub × batch_size) upper bound multipliers zu
+    # iterative-refinement scratch ((n_tot+m) × batch_size)
+    refine_b::MT            # saved reduced rhs
+    refine_r::MT            # residual / correction
+    refine_max::Base.RefValue{Int}    # max refinement iterations (0 ⇒ off)
+    refine_tol::Base.RefValue{T}      # relative residual tolerance to stop
 end
 
 pr_diag(bkkt::SparseUniformBatchKKTSystem) = view(bkkt.nzVals, 1:bkkt.n_tot, :)
@@ -38,6 +43,10 @@ function du_diag(bkkt::SparseUniformBatchKKTSystem)
     return view(bkkt.nzVals, du_off+1:du_off+bkkt.m, :)
 end
 hess_values(bkkt::SparseUniformBatchKKTSystem) = view(bkkt.nzVals, bkkt.n_tot+1:bkkt.n_tot+bkkt.nnzh, :)
+jac_coo_values(bkkt::SparseUniformBatchKKTSystem) =
+    view(bkkt.nzVals, bkkt.n_tot+bkkt.nnzh+1:bkkt.n_tot+bkkt.nnzh+bkkt.nnzj, :)
+# inertia target: the factorized augmented matrix has n_tot positive eigenvalues when correct
+num_pos_target(bkkt::SparseUniformBatchKKTSystem) = bkkt.n_tot
 
 function create_kkt_system(
     ::Type{SparseKKTSystem},
@@ -115,11 +124,14 @@ function create_kkt_system(
     u_diag  = similar(nzVals, nub, batch_size)
     l_lower = similar(nzVals, nlb, batch_size)
     u_lower = similar(nzVals, nub, batch_size)
+    refine_b = similar(nzVals, aug_vec_length, batch_size)
+    refine_r = similar(nzVals, aug_vec_length, batch_size)
 
     return SparseUniformBatchKKTSystem{T, typeof(batch_ls), MT, typeof(batch_csc_map), typeof(I), typeof(batch_views)}(
         nzVals, I, J, batch_ls, rhs_buffer, compact_buffer, batch_size, batch_views,
         aug_com_nzvals, batch_csc_map, n_tot, m, n_hess, n_jac, n_slack,
         reg, l_diag, u_diag, l_lower, u_lower,
+        refine_b, refine_r, Ref(5), Ref(get_tolerance(T, SparseKKTSystem)^(T(5)/4)),
     )
 end
 
@@ -218,18 +230,66 @@ function finish_aug_solve!(bkkt::SparseUniformBatchKKTSystem, d::BatchUnreducedK
     return d
 end
 
+# Symmetric (lower-triangular-stored) mat-vec of the REDUCED augmented KKT with a per-column
+# vector: Y = K_red * X over all columns, from the COO (aug_I, aug_J, nzVals). Each stored
+# (i,l,v) contributes v·x[l]→y[i] and, off-diagonal, v·x[i]→y[l] (symmetry). Used to form the
+# iterative-refinement residual; needs no SpMV operator package.
+function batch_aug_mul!(Y::AbstractMatrix{T}, bkkt::SparseUniformBatchKKTSystem, X::AbstractMatrix{T}) where T
+    fill!(Y, zero(T))
+    aI = bkkt.aug_I; aJ = bkkt.aug_J; V = bkkt.nzVals
+    nnz = length(aI)
+    @inbounds for j in 1:size(X, 2), k in 1:nnz
+        i = Int(aI[k]); l = Int(aJ[k]); v = V[k, j]
+        Y[i, j] += v * X[l, j]
+        i != l && (Y[l, j] += v * X[i, j])
+    end
+    return Y
+end
+
+# Solve the reduced augmented system K_red * x = rhs in place (rhs overwritten with x), in the
+# ORIGINAL column layout (handles active-set compaction + scatter).
+function _solve_reduced!(bkkt::SparseUniformBatchKKTSystem, rhs::AbstractMatrix)
+    active = active_view(bkkt.batch_views)
+    solve_linear_system!(bkkt, rhs)            # compacts active in place + solves
+    if !is_identity_view(active)
+        scatter_batch_view_columns!(rhs, copy(rhs), active)
+    end
+    return rhs
+end
+
 # Full batched Newton solve: d holds the unreduced rhs on input, the step on output.
-function solve_kkt!(bkkt::SparseUniformBatchKKTSystem, d::BatchUnreducedKKTVector)
+# After the (approximate) factorization solve, run reduced-system iterative refinement —
+# Richardson iteration with the factorization as preconditioner and `batch_aug_mul!` as the
+# true operator — to recover accuracy lost to factorization error. Early-exits per the
+# residual ratio, so it is ~free on well-conditioned systems.
+function solve_kkt!(bkkt::SparseUniformBatchKKTSystem{T}, d::BatchUnreducedKKTVector) where T
     reduce_rhs!(bkkt, d)
-    rhs = bkkt.rhs_buffer
     pd = primal_dual(d)
     active = active_view(bkkt.batch_views)
+    # save the reduced rhs BEFORE the solve overwrites pd with the solution
+    b = bkkt.refine_b
+    copyto!(b, pd)
+    rhs = bkkt.rhs_buffer
     copyto!(rhs, pd)
     solve_linear_system!(bkkt, rhs)
     if is_identity_view(active)
         copyto!(pd, rhs)
     else
         scatter_batch_view_columns!(pd, rhs, active)
+    end
+    # iterative refinement on the reduced system: x ← x + K_red⁻¹ (b - K_red x)
+    if bkkt.refine_max[] > 0
+        r = bkkt.refine_r
+        nb = norm(b, Inf)
+        if nb > zero(T)
+            for _it in 1:bkkt.refine_max[]
+                batch_aug_mul!(r, bkkt, pd)              # r = K_red * x
+                @. r = b - r                             # residual
+                (norm(r, Inf) / nb < bkkt.refine_tol[]) && break
+                _solve_reduced!(bkkt, r)                 # r ← K_red⁻¹ residual (correction)
+                @. pd = pd + r
+            end
+        end
     end
     finish_aug_solve!(bkkt, d)
     return d
