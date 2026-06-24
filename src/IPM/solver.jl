@@ -6,7 +6,12 @@ the interior-point method. Return the solution
 as a [`MadNLPExecutionStats`](@ref).
 
 """
-function madnlp(model::AbstractNLPModel; kwargs...)
+function madnlp(model::AbstractNLPModel; backend::Symbol = :single, kwargs...)
+    if backend === :batch
+        # single unification: route the single NLP through the batched interior-point solver
+        # (nbatch=1) and return a MadNLPExecutionStats — same result type as the native solver.
+        return madnlp_via_batch(model; kwargs...)
+    end
     solver = MadNLPSolver(model; kwargs...)
     return solve!(solver)
 end
