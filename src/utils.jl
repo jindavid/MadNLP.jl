@@ -134,6 +134,7 @@ const SubVector{Tv,VT, VI} = SubArray{Tv, 1, VT, Tuple{VI}, false}
     lag_hess_cnt::Int = 0
 
     factorization_cnt::Int = 0
+    regularization_refactorization_cnt::Int = 0
     backsolve_cnt::Int = 0
 
     t1::Float64 = 0.

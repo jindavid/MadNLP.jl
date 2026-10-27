@@ -8,7 +8,17 @@ function MadNLP.transfer!(
     src::MadNLP.SparseMatrixCOO,
     map,
 )
-    return copyto!(view(dest.nzVal, map), src.V)
+    fill!(dest.nzVal, zero(eltype(dest.nzVal)))
+    if !isempty(map)
+        backend = get_backend(dest.nzVal)
+        MadNLPGPU._transfer_to_csc_atomic_kernel!(backend)(
+            dest.nzVal,
+            map,
+            src.V;
+            ndrange = length(map),
+        )
+    end
+    return dest
 end
 
 MadNLP.nzval(H::rocSPARSE.ROCSparseMatrixCSC) = H.nzVal

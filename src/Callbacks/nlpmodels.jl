@@ -222,8 +222,27 @@ create_array(cb::AbstractCallback, args...) = similar(get_x0(cb.nlp), args...)
 #=
     Scaling
 =#
+# NLP_SCALING_MODE=unit: knobless equilibration — scale objective and every
+# constraint so its initial gradient infinity-norm is EXACTLY max_gradient
+# (scaling up as well as down). A deterministic rule computed from problem
+# data; removes the per-problem-family sensitivity of the one-sided
+# min(1, g/max) heuristic (measured: maxgrad=1 solves pegase but breaks rte;
+# maxgrad=100 vice versa).
+_unit_scaling() = get(ENV, "NLP_SCALING_MODE", "default") in ("unit", "unit_con")
+_unit_obj_scaling() = get(ENV, "NLP_SCALING_MODE", "default") == "unit"
+
 function set_obj_scale!(obj_scale, f::VT, max_gradient) where {T,VT<:AbstractVector{T}}
-    return obj_scale[] = min(one(T), max_gradient / norm(f, Inf))
+    g = norm(f, Inf)
+    if _unit_obj_scaling()
+        return obj_scale[] = max_gradient / max(g, sqrt(eps(T)))
+    end
+    if get(ENV, "NLP_SCALING_MODE", "default") == "unit_con"
+        # unit_con: objective keeps the classical one-sided heuristic with its
+        # own ceiling (constraint rows get the unit rule)
+        og = parse(T, get(ENV, "OBJ_MAX_GRADIENT", "100"))
+        return obj_scale[] = min(one(T), og / g)
+    end
+    return obj_scale[] = min(one(T), max_gradient / g)
 end
 
 function set_con_scale_sparse!(
@@ -234,6 +253,9 @@ function set_con_scale_sparse!(
 ) where {T,VT<:AbstractVector{T}}
     fill!(con_scale, one(T))
     _set_con_scale_sparse!(con_scale, jac_I, jac_buffer)
+    if _unit_scaling()
+        return map!(x -> max_gradient / max(x, sqrt(eps(T))), con_scale, con_scale)
+    end
     return map!(x -> min(one(T), max_gradient / x), con_scale, con_scale)
 end
 function _set_con_scale_sparse!(con_scale, jac_I, jac_buffer)
@@ -256,6 +278,12 @@ function set_con_scale_dense!(
     jac_buffer,
     max_gradient,
 ) where {T,VT<:AbstractVector{T}}
+    if _unit_scaling()
+        return con_scale .= max_gradient ./ max.(
+            mapreduce(abs, max, jac_buffer, dims = 2, init = zero(T)),
+            sqrt(eps(T)),
+        )
+    end
     return con_scale .=
         min.(
             one(T),

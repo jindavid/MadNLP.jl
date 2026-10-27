@@ -66,7 +66,7 @@ end
 
 function MadNLP.mul_hess_blk!(
         wx::VT,
-        kkt::Union{MadNLP.SparseKKTSystem, MadNLP.SparseCondensedKKTSystem},
+        kkt::MadNLP.SparseCondensedKKTSystem,
         t,
     ) where {T, VT <: AbstractGPUVector{T}}
     n = size(kkt.hess_com, 1)
@@ -344,7 +344,7 @@ end
 =#
 
 function MadNLP.compress_hessian!(
-        kkt::MadNLP.AbstractSparseKKTSystem{T, VT},
+        kkt::MadNLP.SparseCondensedKKTSystem{T, VT},
     ) where {T, VT <: AbstractGPUVector{T}}
     fill!(MadNLP.nzval(kkt.hess_com), zero(T))
     backend = get_backend(kkt.pr_diag)

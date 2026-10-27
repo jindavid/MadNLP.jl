@@ -166,6 +166,16 @@ end
     end
 end
 
+@kernel function _transfer_to_csc_atomic_kernel!(y, @Const(map), @Const(x))
+    index = @index(Global)
+    @inbounds @atomic y[map[index]] += x[index]
+end
+
+@kernel function _scatter_add_abs_kernel!(r, @Const(idx), @Const(v))
+    index = @index(Global)
+    @inbounds @atomic r[idx[index]] += abs(v[index])
+end
+
 #=
     MadNLP._set_con_scale_sparse!
 =#

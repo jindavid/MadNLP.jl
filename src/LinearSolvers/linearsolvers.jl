@@ -128,6 +128,7 @@ has been factorized previously.
 
 """
 function solve_refine! end
+last_linear_residual(::AbstractIterator) = NaN
 
 # LinearSolverExceptions
 struct SymbolicException <: Exception end

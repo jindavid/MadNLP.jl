@@ -61,6 +61,7 @@ hessian\\_constant             | false                | set to true if the probl
 hessian\\_approximation        | `ExactHessian` | method used to approximate the Hessian
 quasi\\_newton\\_options       | QuasiNewtonOptions() | options for quasi-Newton algorithm
 inertia\\_correction\\_method  | InertiaAuto          | inertia correction mechanism
+inertia\\_corrector\\_options | `Dict{Symbol, Any}()` | options passed to the inertia corrector constructor
 inertia\\_free\\_tol           | 0.0                  | tolerance for inertia free method
 default\\_primal\\_regularization | 0.0 | default regularization for primal variable blocks in the KKT system
 default\\_dual\\_regularization   | 0.0 | default regularization for dual variable blocks in the KKT system
@@ -151,6 +152,7 @@ tau\\_min                      | 0.99                 | lower bound on fraction-
     hessian_approximation::Type = ExactHessian
     quasi_newton_options::QuasiNewtonOptions{T} = QuasiNewtonOptions{T}()
     inertia_correction_method::Type = InertiaAuto
+    inertia_corrector_options::AbstractDict{Symbol} = Dict{Symbol, Any}()
     inertia_free_tol::T = 0.
     default_primal_regularization::T = 0.
     default_dual_regularization::T = 0.

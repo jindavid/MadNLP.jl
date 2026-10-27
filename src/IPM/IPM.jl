@@ -208,8 +208,10 @@ function MadNLPSolver(nlp::AbstractNLPModel{T,VT}; kwargs...) where {T, VT}
 
     inertia_corrector = build_inertia_corrector(
         inertia_correction_method,
+        kkt,
         VT,
-        n, m, nlb, nub, ind_lb, ind_ub
+        n, m, nlb, nub, ind_lb, ind_ub;
+        options=ipm_opt.inertia_corrector_options,
     )
 
     cnt.init_time = time() - cnt.start_time

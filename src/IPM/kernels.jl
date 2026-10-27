@@ -1,6 +1,15 @@
 
 # KKT system updates -------------------------------------------------------
 # Set diagonal
+# Barrier-parameter stash for KKT systems that adapt inner-solver forcing
+# terms to mu (inexact-IPM). No-op by default; specialized by extensions.
+stash_mu!(kkt::AbstractKKTSystem, mu) = nothing
+# Step-size stash for solvers that trigger safeguards on line-search
+# collapse. No-op by default; specialized by extensions.
+stash_alpha!(kkt::AbstractKKTSystem, alpha) = nothing
+# Set by extensions' collapse detectors; read in set_aug_diagonal!.
+const SIGMA_MU_FACTOR = Ref(0.0)
+
 function set_aug_diagonal!(kkt::AbstractKKTSystem{T}, solver::AbstractMadNLPSolver{T}) where T
     x = full(get_x(solver))
     xl = full(get_xl(solver))
@@ -9,7 +18,27 @@ function set_aug_diagonal!(kkt::AbstractKKTSystem{T}, solver::AbstractMadNLPSolv
     zu = full(get_zu(solver))
 
     fill!(kkt.reg, get_opt(solver).default_primal_regularization)
-    fill!(kkt.du_diag, -get_opt(solver).default_dual_regularization)
+    # Experimental: DUAL_REG_MU_FACTOR=c adds an always-on dual regularization
+    # delta_c = c * mu. It caps the condensed slack stiffness at 1/(c mu) while
+    # the induced constraint perturbation |g| = delta_c |y| vanishes with mu
+    # (central-path-consistent smoothing for relaxed equalities).
+    _dc_mu = parse(Float64, get(ENV, "DUAL_REG_MU_FACTOR", "0"))
+    # Adaptive trigger (set by solver extensions on measured line-search
+    # collapse): engages the same central-path-consistent dual smoothing
+    # PROBLEM-side - collapse cases need the regularized STEP, not merely a
+    # stabilized factorization (measured: factor-only sigma fires but does
+    # not rescue case240).
+    _dc_mu = max(_dc_mu, SIGMA_MU_FACTOR[])
+    stash_mu!(kkt, get_mu(solver))
+    stash_alpha!(kkt, get_alpha(solver))
+    # QD-IPM primal prox damping: rho = c * mu on the (1,1) block, applied to
+    # the base regularization so downstream pr_diag assembly and MadNLP's own
+    # shifts compose with it.
+    _pw_mu = parse(Float64, get(ENV, "PRIMAL_REG_MU_FACTOR", "0"))
+    if _pw_mu > 0
+        kkt.reg .+= _pw_mu * get_mu(solver)
+    end
+    fill!(kkt.du_diag, -(get_opt(solver).default_dual_regularization + _dc_mu * get_mu(solver)))
     kkt.l_diag .= get_xl_r(solver) .- get_x_lr(solver)   # (Xˡ - X)
     kkt.u_diag .= get_x_ur(solver) .- get_xu_r(solver)   # (X - Xᵘ)
     copyto!(kkt.l_lower, get_zl_r(solver))
@@ -35,7 +64,21 @@ end
 
 function set_aug_diagonal!(kkt::ScaledSparseKKTSystem{T}, solver::AbstractMadNLPSolver{T}) where T
     fill!(kkt.reg, get_opt(solver).default_primal_regularization)
-    fill!(kkt.du_diag, -get_opt(solver).default_dual_regularization)
+    # Experimental: DUAL_REG_MU_FACTOR=c adds an always-on dual regularization
+    # delta_c = c * mu. It caps the condensed slack stiffness at 1/(c mu) while
+    # the induced constraint perturbation |g| = delta_c |y| vanishes with mu
+    # (central-path-consistent smoothing for relaxed equalities).
+    _dc_mu = parse(Float64, get(ENV, "DUAL_REG_MU_FACTOR", "0"))
+    stash_mu!(kkt, get_mu(solver))
+    stash_alpha!(kkt, get_alpha(solver))
+    # QD-IPM primal prox damping: rho = c * mu on the (1,1) block, applied to
+    # the base regularization so downstream pr_diag assembly and MadNLP's own
+    # shifts compose with it.
+    _pw_mu = parse(Float64, get(ENV, "PRIMAL_REG_MU_FACTOR", "0"))
+    if _pw_mu > 0
+        kkt.reg .+= _pw_mu * get_mu(solver)
+    end
+    fill!(kkt.du_diag, -(get_opt(solver).default_dual_regularization + _dc_mu * get_mu(solver)))
     # Ensure l_diag and u_diag have only non negative entries
     kkt.l_diag .= get_x_lr(solver) .- get_xl_r(solver)   # (X - Xˡ)
     kkt.u_diag .= get_xu_r(solver) .- get_x_ur(solver)   # (Xᵘ - X)

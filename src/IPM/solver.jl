@@ -50,6 +50,9 @@ function initialize!(solver::AbstractMadNLPSolver{T}) where T
 
     # Initializing KKT system
     initialize!(get_kkt(solver))
+    # Let solver extensions see this problem's KKT layout before the first factorization
+    # (the least-squares dual initialization below factors before set_aug_diagonal! runs).
+    stash_mu!(get_kkt(solver), get_opt(solver).barrier.mu_init)
 
     # Initializing jacobian and gradient
     eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
@@ -516,6 +519,7 @@ function robust!(solver::AbstractMadNLPSolver{T}) where T
             theta <= get_opt(solver).required_infeasibility_reduction * RR.theta_ref
 
             @trace(get_logger(solver),"Going back to the regular phase.")
+            _resto_bound_mult_update!(solver)
             set_initial_rhs!(solver, get_kkt(solver))
             initialize!(get_kkt(solver))
 
@@ -608,6 +612,17 @@ function second_order_correction(solver::AbstractMadNLPSolver,alpha_max,theta,va
 end
 
 
+function _initial_primal_shift(solver::AbstractMadNLPSolver{T}) where {T}
+    return get_del_w_last(solver) == zero(T) ?
+        get_opt(solver).first_hessian_perturbation :
+        max(
+            get_opt(solver).min_hessian_perturbation,
+            get_opt(solver).perturb_dec_fact * get_del_w_last(solver),
+        )
+end
+
+initial_primal_shift(solver::AbstractMadNLPSolver) = _initial_primal_shift(solver)
+
 function inertia_correction!(
     inertia_corrector::InertiaBased,
     solver::AbstractMadNLPSolver{T}
@@ -621,42 +636,184 @@ function inertia_correction!(
 
     @trace(get_logger(solver),"Inertia-based regularization started.")
 
-    factorize_wrapper!(solver)
+    predictor = inertia_corrector.predictor
+    pre_prediction_requested = predict_before_factorization(predictor)
+    prediction_applied = false
+    matrix_built = false
+    if pre_prediction_requested
+        dual_prediction_requested =
+            regularize_dual_before_prediction(predictor, solver)
+        if dual_prediction_requested
+            matrix_dimension = size(get_kkt(get_kkt(solver)), 1)
+            set_del_c!(
+                solver,
+                should_regularize_dual(
+                    get_kkt(solver),
+                    0,
+                    matrix_dimension,
+                    0,
+                ) ? get_opt(solver).jacobian_regularization_value *
+                    get_mu(solver)^(
+                        get_opt(solver).jacobian_regularization_exponent
+                    ) : zero(T),
+            )
+            regularize_diagonal!(
+                get_kkt(solver),
+                zero(T),
+                get_del_c(solver),
+            )
+            del_c_prev = get_del_c(solver)
+        end
+
+        # Predict on either C(0, 0) or the numerically stabilized C(0, delta_c).
+        build_kkt!(get_kkt(solver))
+        matrix_built = true
+        predicted_shift = max(
+            zero(T),
+            T(predict_initial_shift!(predictor, solver, zero(T))),
+        )
+
+        if predicted_shift > zero(T) || get_del_c(solver) > zero(T)
+            if !dual_prediction_requested
+                matrix_dimension = size(get_kkt(get_kkt(solver)), 1)
+                set_del_c!(
+                    solver,
+                    should_regularize_dual(
+                        get_kkt(solver),
+                        0,
+                        matrix_dimension,
+                        0,
+                    ) ? get_opt(solver).jacobian_regularization_value *
+                        get_mu(solver)^(
+                            get_opt(solver).jacobian_regularization_exponent
+                        ) : zero(T),
+                )
+                regularize_diagonal!(
+                    get_kkt(solver),
+                    zero(T),
+                    get_del_c(solver),
+                )
+                del_c_prev = get_del_c(solver)
+                build_kkt!(get_kkt(solver))
+                if refine_prediction_after_dual_regularization(predictor)
+                    predicted_shift = max(
+                        predicted_shift,
+                        T(predict_initial_shift!(
+                            predictor,
+                            solver,
+                            zero(T),
+                        )),
+                    )
+                end
+            end
+
+            if predicted_shift > zero(T)
+                set_del_w!(solver, predicted_shift)
+                regularize_diagonal!(
+                    get_kkt(solver),
+                    get_del_w(solver),
+                    zero(T),
+                )
+                del_w_prev = get_del_w(solver)
+                build_kkt!(get_kkt(solver))
+            end
+            prediction_applied =
+                predicted_shift > zero(T) || get_del_c(solver) > zero(T)
+        end
+    end
+
+    factorize_wrapper!(solver; build_matrix=!matrix_built)
 
     num_pos,num_zero,num_neg = inertia(get_kkt(solver).linear_solver)
 
 
-    solve_status = if is_inertia_correct(get_kkt(solver), num_pos, num_zero, num_neg)
+    factorization_status = regularization_factorization_status(
+        predictor,
+        solver,
+        is_inertia_correct(get_kkt(solver), num_pos, num_zero, num_neg),
+    )
+    solve_status = if factorization_status
         # Try a backsolve. If the factorization has failed, solve_refine_wrapper returns false.
         solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver))
     else
         false
     end
+    initial_factorization_result!(
+        predictor,
+        solver,
+        prediction_applied,
+        factorization_status,
+        solve_status,
+    )
 
     while !solve_status
         @debug(get_logger(solver),"Primal-dual perturbed.")
 
-        if n_trial == 0
-            set_del_w!(solver, get_del_w_last(solver)==zero(T) ? get_opt(solver).first_hessian_perturbation :
-                max(get_opt(solver).min_hessian_perturbation,get_opt(solver).perturb_dec_fact*get_del_w_last(solver))
-                    )
+        dual_shift = should_regularize_dual(
+            get_kkt(solver),
+            num_pos,
+            num_zero,
+            num_neg,
+        ) ? get_opt(solver).jacobian_regularization_value *
+            get_mu(solver)^(
+                get_opt(solver).jacobian_regularization_exponent
+            ) : zero(T)
+
+        if n_trial == 0 && !prediction_applied
+            base_shift = _initial_primal_shift(solver)
+            if predict_after_dual_regularization(predictor)
+                set_del_c!(solver, dual_shift)
+                regularize_diagonal!(
+                    get_kkt(solver),
+                    zero(T),
+                    get_del_c(solver) - del_c_prev,
+                )
+                del_c_prev = get_del_c(solver)
+                build_kkt!(get_kkt(solver))
+            end
+            predicted_shift = predict_initial_shift!(
+                predictor,
+                solver,
+                base_shift,
+            )
+            set_del_w!(solver, max(zero(T), base_shift, T(predicted_shift)))
         else
-            set_del_w!(solver, get_del_w(solver) * (get_del_w_last(solver)==zero(T) ? get_opt(solver).perturb_inc_fact_first : get_opt(solver).perturb_inc_fact))
+            regularization_trial_failed!(predictor)
+            growth = prediction_applied ?
+                get_opt(solver).perturb_inc_fact :
+                (get_del_w_last(solver) == zero(T) ?
+                    get_opt(solver).perturb_inc_fact_first :
+                    get_opt(solver).perturb_inc_fact)
+            fallback_floor = prediction_applied && n_trial == 0 ?
+                max(
+                    _initial_primal_shift(solver),
+                    get_opt(solver).first_hessian_perturbation,
+                ) : _initial_primal_shift(solver)
+            set_del_w!(solver, max(
+                fallback_floor,
+                get_del_w(solver) * growth,
+            ))
             if get_del_w(solver)>get_opt(solver).max_hessian_perturbation
                 get_cnt(solver).k+=1
                 @debug(get_logger(solver),"Primal regularization is too big. Switching to restoration phase.")
                 return false
             end
         end
-        set_del_c!(solver, should_regularize_dual(get_kkt(solver), num_pos, num_zero, num_neg) ? get_opt(solver).jacobian_regularization_value * get_mu(solver)^(get_opt(solver).jacobian_regularization_exponent) : zero(T))
+        set_del_c!(solver, dual_shift)
         regularize_diagonal!(get_kkt(solver), get_del_w(solver) - del_w_prev, get_del_c(solver) - del_c_prev)
         del_w_prev = get_del_w(solver)
         del_c_prev = get_del_c(solver)
 
+        get_cnt(solver).regularization_refactorization_cnt += 1
         factorize_wrapper!(solver)
         num_pos,num_zero,num_neg = inertia(get_kkt(solver).linear_solver)
 
-        solve_status = if is_inertia_correct(get_kkt(solver), num_pos, num_zero, num_neg)
+        factorization_status = regularization_factorization_status(
+            predictor,
+            solver,
+            is_inertia_correct(get_kkt(solver), num_pos, num_zero, num_neg),
+        )
+        solve_status = if factorization_status
             solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver))
         else
             false
@@ -666,6 +823,7 @@ function inertia_correction!(
     end
 
     get_del_w(solver) != 0 && (set_del_w_last!(solver, get_del_w(solver)))
+    regularization_succeeded!(predictor, solver)
     return true
 end
 
@@ -720,6 +878,7 @@ function inertia_correction!(
         del_w_prev = get_del_w(solver)
         del_c_prev = get_del_c(solver)
 
+        get_cnt(solver).regularization_refactorization_cnt += 1
         factorize_wrapper!(solver)
         solve_status = solve_refine_wrapper!(
             d0, solver, p0, get__w3(solver)
@@ -772,6 +931,7 @@ function inertia_correction!(
         del_w_prev = get_del_w(solver)
         del_c_prev = get_del_c(solver)
 
+        get_cnt(solver).regularization_refactorization_cnt += 1
         factorize_wrapper!(solver)
         solve_status = solve_refine_wrapper!(
             get_d(solver), solver, get_p(solver), get__w4(solver)

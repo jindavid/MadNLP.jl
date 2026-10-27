@@ -32,14 +32,21 @@ mutable struct RobustRestorer{T, VT}
 end
 
 abstract type AbstractInertiaCorrector end
+abstract type AbstractRegularizationPredictor end
+
+struct NoRegularizationPredictor <: AbstractRegularizationPredictor end
+
 struct InertiaAuto <: AbstractInertiaCorrector end
-struct InertiaBased <: AbstractInertiaCorrector end
+struct InertiaBased{P <: AbstractRegularizationPredictor} <: AbstractInertiaCorrector
+    predictor::P
+end
+InertiaBased() = InertiaBased(NoRegularizationPredictor())
 struct InertiaIgnore <: AbstractInertiaCorrector end
 struct InertiaFree{
     T,
     VT <: AbstractVector{T},
     KKTVec <: AbstractKKTVector{T, VT}
-} <: AbstractInertiaCorrector
+} <: AbstractInertiaCorrector 
     p0::KKTVec
     d0::KKTVec
     t::VT
@@ -122,7 +129,7 @@ end
     LOQOUpdate{T} <: AbstractAdaptiveUpdate{T}
 
 Find the barrier parameter using the rule used in the LOQO solver.
-The rule is explicit in [Nocedal2009, Eq (3.6)].
+The rule is explicited in [Nocedal2009, Eq (3.6)].
 
 If no sufficient progress is made, the barrier fallbacks to a monotone rule.
 

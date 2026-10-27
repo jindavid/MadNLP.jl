@@ -18,9 +18,9 @@ function solve_refine_wrapper!(d, solver, p, w)
     return result
 end
 
-function factorize_wrapper!(solver::AbstractMadNLPSolver)
+function factorize_wrapper!(solver::AbstractMadNLPSolver; build_matrix::Bool=true)
     @trace(get_logger(solver),"Factorization started.")
-    build_kkt!(get_kkt(solver))
+    build_matrix && build_kkt!(get_kkt(solver))
     get_cnt(solver).linear_solver_time += @elapsed factorize!(get_kkt(solver).linear_solver)
     get_cnt(solver).factorization_cnt += 1
     return

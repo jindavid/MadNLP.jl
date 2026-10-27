@@ -36,6 +36,36 @@ function RobustRestorer(solver::AbstractMadNLPSolver{T}) where {T}
     )
 end
 
+const RESTO_Z0 = IdDict{Any, Any}()
+
+# IPOPT's bound-multiplier update after a successful restoration phase (MinC_1NrmRestorationPhase,
+# ComputeBoundMultiplierStep): the primal change over the whole restoration phase is taken as the Newton step for
+# the complementarity z s = mu of the original problem, dz = mu/s0 - z0 s/s0 (s0, z0 at the start of the restoration
+# phase, s now), cut by the fraction to the boundary; all bound multipliers reset to 1 if the largest exceeds 1000
+# (bound_mult_reset_threshold). Without it the multipliers left by the restoration iterations (barrier mu_R) go
+# back into the original problem (case6468_rte: 541 boundary-limited iterations at mu = 0.1, IPOPT 109).
+function _resto_bound_mult_update!(solver::AbstractMadNLPSolver{T}) where {T}
+    haskey(RESTO_Z0, solver) || return nothing
+    xl0, xu0, zl0, zu0, mu = RESTO_Z0[solver]
+    delete!(RESTO_Z0, solver)
+    tau = get_tau(solver)
+    sl0 = xl0 .- get_xl_r(solver); sl = get_x_lr(solver) .- get_xl_r(solver)
+    su0 = get_xu_r(solver) .- xu0;  su = get_xu_r(solver) .- get_x_ur(solver)
+    dzl = mu ./ sl0 .- zl0 .* sl ./ sl0
+    dzu = mu ./ su0 .- zu0 .* su ./ su0
+    alpha = one(T)
+    isempty(dzl) || (alpha = min(alpha, mapreduce((z, d) -> d < 0 ? tau * z / (-d) : one(T), min, zl0, dzl; init = one(T))))
+    isempty(dzu) || (alpha = min(alpha, mapreduce((z, d) -> d < 0 ? tau * z / (-d) : one(T), min, zu0, dzu; init = one(T))))
+    get_zl_r(solver) .= zl0 .+ alpha .* dzl
+    get_zu_r(solver) .= zu0 .+ alpha .* dzu
+    zmax = max(isempty(zl0) ? zero(T) : maximum(get_zl_r(solver)), isempty(zu0) ? zero(T) : maximum(get_zu_r(solver)))
+    if zmax > 1000   # bound_mult_reset_threshold
+        fill!(get_zl_r(solver), one(T))
+        fill!(get_zu_r(solver), one(T))
+    end
+    return nothing
+end
+
 function initialize_robust_restorer!(solver::AbstractMadNLPSolver{T}) where {T}
     @trace(get_logger(solver),"Initializing restoration phase variables.")
     get_RR(solver) == nothing && (set_RR!(solver, RobustRestorer(solver)))
@@ -44,6 +74,10 @@ function initialize_robust_restorer!(solver::AbstractMadNLPSolver{T}) where {T}
 
     copyto!(RR.x_ref, full(get_x(solver)))
     RR.theta_ref = get_theta(get_c(solver))
+    # keep the bound slacks and multipliers at the start of the restoration phase for IPOPT's bound-multiplier update
+    # when it returns (_resto_bound_mult_update!)
+    RESTO_Z0[solver] = (copy(get_x_lr(solver)), copy(get_x_ur(solver)), copy(get_zl_r(solver)),
+                        copy(get_zu_r(solver)), get_mu(solver))
     RR.D_R .= min.(one(T), one(T) ./ abs.(RR.x_ref))
 
     RR.mu_R = max(get_mu(solver), norm(get_c(solver), Inf))

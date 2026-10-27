@@ -9,18 +9,21 @@ struct RichardsonIterator{T, KKT <: AbstractKKTSystem{T}} <: AbstractIterator{T}
     opt::RichardsonOptions
     cnt::MadNLPCounters
     logger::MadNLPLogger
+    last_residual_ratio::Base.RefValue{T}
 end
 
 function RichardsonIterator(
-    kkt;
+    kkt::AbstractKKTSystem{T};
     opt = RichardsonOptions(),
     logger = MadNLPLogger(),
     cnt = MadNLPCounters()
-)
+) where {T}
     return RichardsonIterator(
-        kkt, opt, cnt, logger
+        kkt, opt, cnt, logger, Ref(T(NaN))
     )
 end
+
+last_linear_residual(iterator::RichardsonIterator) = iterator.last_residual_ratio[]
 
 default_options(::Type{RichardsonIterator}, tol) = RichardsonOptions(richardson_tol=tol^(5/4), richardson_acceptable_tol=tol^(5/8))
 
@@ -64,6 +67,7 @@ function solve_refine!(
         end
     end
 
+    iterator.last_residual_ratio[] = residual_ratio
     @debug(
         iterator.logger,
         @sprintf(
