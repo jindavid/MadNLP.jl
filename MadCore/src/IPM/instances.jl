@@ -1,0 +1,21 @@
+# The problem instances of a solver.
+#
+# A solver holds one problem instance, or a batch of instances that are solved together. The
+# solve loop sweeps over the instances: each takes one step in its phase per sweep, until every
+# instance has a final status. A solver of one problem is its own instance, so a single solve
+# runs the same steps, in the same order, as a loop over one instance.
+
+"""
+    instances(solver)
+
+The solvers of the problem instances that `solver` holds, each with the state of one instance.
+A solver holds one instance, itself, unless its type defines otherwise.
+"""
+instances(solver::AbstractMadNLPSolver) = (solver,)
+
+"""
+    batch_size(solver)
+
+The number of problem instances that `solver` holds.
+"""
+batch_size(solver::AbstractMadNLPSolver) = length(instances(solver))

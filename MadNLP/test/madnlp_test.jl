@@ -760,3 +760,30 @@ end
     MadNLP.augment_filter!(filter, 2.0, 3.0, 0.1, 0.25)
     @test filter[1] == (1.8, 2.5)
 end
+
+@testset "Instances of a solver" begin
+    solver = MadNLPSolver(MadNLPTests.HS15Model(); print_level = MadNLP.ERROR)
+    # a solver of one problem is its own instance
+    @test MadNLP.instances(solver) === (solver,)
+    @test MadNLP.batch_size(solver) == 1
+    # the solve loop steps an instance until it leaves the running phases; one step of the
+    # regular phase is one iteration
+    MadNLP.set_status!(solver, MadNLP.initialize!(solver))
+    @test MadNLP.is_running(solver)
+    MadNLP.step!(solver)
+    @test solver.cnt.k == 1
+    while MadNLP.is_running(solver)
+        MadNLP.step!(solver)
+    end
+    stats = MadNLP.MadNLPExecutionStats(solver)
+    MadNLP.update!(stats, solver)
+    reference = madnlp(MadNLPTests.HS15Model(); print_level = MadNLP.ERROR)
+    @test stats.status == reference.status
+    @test stats.iter == reference.iter
+    @test stats.solution == reference.solution
+    @test stats.objective == reference.objective
+    # checking the instances of a single solver does not allocate
+    running(s) = any(MadNLP.is_running, MadNLP.instances(s))
+    running(solver)
+    @test (@allocated running(solver)) == 0
+end

@@ -182,22 +182,10 @@ function solve!(
             set_status!(solver, reinitialize!(solver))
         end
 
-        while get_status(solver) >= REGULAR
-            if get_status(solver) == REGULAR
-                set_status!(solver, regular!(solver))
-                # A failed regular phase gets the rescue from where it stopped.
-                if get_status(solver) in (SEARCH_DIRECTION_BECOMES_TOO_SMALL, DIVERGING_ITERATES) && get_opt(solver).feasibility_fallback
-                    get_cnt(solver).restoration_cnt += 1
-                    set_status!(solver, @phase_region get_cnt(solver) :restoration_time feasibility_rescue!(solver, get_status(solver); from_entry = false))
-                end
-            end
-            if get_status(solver) == RESTORE
-                get_cnt(solver).restoration_cnt += 1
-                set_status!(solver, @phase_region get_cnt(solver) :restoration_time restore!(solver))
-            end
-            if get_status(solver) == ROBUST
-                get_cnt(solver).restoration_cnt += 1
-                set_status!(solver, @phase_region get_cnt(solver) :restoration_time robust!(solver))
+        # Sweeps over the instances, one step of each running instance per sweep.
+        while any(is_running, instances(solver))
+            for instance in instances(solver)
+                is_running(instance) && step!(instance)
             end
         end
     catch e
@@ -245,55 +233,92 @@ function solve!(
     return stats
 end
 
+# An instance runs while it is in the regular, restoration or robust phase.
+is_running(solver::AbstractMadNLPSolver) = get_status(solver) >= REGULAR
+
+# One step of an instance in its phase: an iteration of the regular phase, followed by the
+# feasibility rescue when that iteration ends the phase with a failure, or the restoration or
+# robust phase.
+function step!(solver::AbstractMadNLPSolver)
+    if get_status(solver) == REGULAR
+        status = regular_iteration!(solver)
+        status === nothing && return
+        set_status!(solver, status)
+        # A failed regular phase gets the rescue from where it stopped.
+        if status in (SEARCH_DIRECTION_BECOMES_TOO_SMALL, DIVERGING_ITERATES) && get_opt(solver).feasibility_fallback
+            get_cnt(solver).restoration_cnt += 1
+            set_status!(solver, @phase_region get_cnt(solver) :restoration_time feasibility_rescue!(solver, status; from_entry = false))
+        end
+    elseif get_status(solver) == RESTORE
+        get_cnt(solver).restoration_cnt += 1
+        set_status!(solver, @phase_region get_cnt(solver) :restoration_time restore!(solver))
+    elseif get_status(solver) == ROBUST
+        get_cnt(solver).restoration_cnt += 1
+        set_status!(solver, @phase_region get_cnt(solver) :restoration_time robust!(solver))
+    end
+    return
+end
+
 color_status(status::Status) =
     status <= SOLVE_SUCCEEDED ? :green :
     status <= SOLVED_TO_ACCEPTABLE_LEVEL ? :blue : :red
 
 
-function regular!(solver::AbstractMadNLPSolver{T}) where T
+# The regular phase of one instance: iterations until it leaves the phase. Returns the status
+# that ends it.
+function regular!(solver::AbstractMadNLPSolver)
     while true
-        if (get_cnt(solver).k!=0 && !get_opt(solver).jacobian_constant)
-            eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
-        end
-
-        cnt = get_cnt(solver)
-        status, sc = @phase_region cnt :convergence_time _check_convergence!(solver)
+        status = regular_iteration!(solver)
         status === nothing || return status
-
-        # evaluate Hessian
-        if (get_cnt(solver).k!=0 && !get_opt(solver).hessian_constant)
-            eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
-        end
-
-        @phase_region cnt :barrier_time _update_barrier_parameter!(solver, sc)
-
-        # factorize the KKT system and solve Newton step
-        @trace(get_logger(solver),"Computing the Newton step.")
-        @phase_region cnt :step_setup_time begin
-            set_aug_diagonal!(get_kkt(solver), solver)
-            set_aug_rhs!(solver, get_kkt(solver), get_c(solver), get_mu(solver))
-            dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), get_mu(solver), get_opt(solver).kappa_d)
-        end
-        (@phase_region cnt :inertia_time inertia_correction!(get_inertia_corrector(solver), solver)) || return ROBUST
-
-        status = @phase_region cnt :line_search_time _line_search_step!(solver)
-        status != LINESEARCH_SUCCEEDED && return status
-
-        @phase_region cnt :update_time _update_iterate!(solver)
-
-        eval_grad_f_wrapper!(solver, get_f(solver),get_x(solver))
-
-        # count consecutive shortened steps outside a watchdog
-        if get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && !wd.in_watchdog
-            wd.shortened_iter = get_cnt(solver).l == 1 ? 0 : wd.shortened_iter + 1
-        end
-
-        get_cnt(solver).k+=1
-        @trace(get_logger(solver),"Proceeding to the next interior point iteration.")
     end
+    return
 end
 
-# The phases of an iteration of regular!, each timed in its own field of the counters.
+# One iteration of the regular phase of one instance. Returns `nothing` when the instance goes
+# on to its next iteration, and otherwise the status that ends its regular phase.
+function regular_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
+    if (get_cnt(solver).k != 0 && !get_opt(solver).jacobian_constant)
+        eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
+    end
+
+    cnt = get_cnt(solver)
+    status, sc = @phase_region cnt :convergence_time _check_convergence!(solver)
+    status === nothing || return status
+
+    # evaluate Hessian
+    if (get_cnt(solver).k != 0 && !get_opt(solver).hessian_constant)
+        eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
+    end
+
+    @phase_region cnt :barrier_time _update_barrier_parameter!(solver, sc)
+
+    # factorize the KKT system and solve Newton step
+    @trace(get_logger(solver), "Computing the Newton step.")
+    @phase_region cnt :step_setup_time begin
+        set_aug_diagonal!(get_kkt(solver), solver)
+        set_aug_rhs!(solver, get_kkt(solver), get_c(solver), get_mu(solver))
+        dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), get_mu(solver), get_opt(solver).kappa_d)
+    end
+    (@phase_region cnt :inertia_time inertia_correction!(get_inertia_corrector(solver), solver)) || return ROBUST
+
+    status = @phase_region cnt :line_search_time _line_search_step!(solver)
+    status != LINESEARCH_SUCCEEDED && return status
+
+    @phase_region cnt :update_time _update_iterate!(solver)
+
+    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
+
+    # count consecutive shortened steps outside a watchdog
+    if get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && !wd.in_watchdog
+        wd.shortened_iter = get_cnt(solver).l == 1 ? 0 : wd.shortened_iter + 1
+    end
+
+    get_cnt(solver).k += 1
+    @trace(get_logger(solver), "Proceeding to the next interior point iteration.")
+    return nothing
+end
+
+# The phases of regular_iteration!, each timed in its own field of the counters.
 
 # residuals, printing and termination tests; a status to stop with (or nothing) and sc
 function _check_convergence!(solver::AbstractMadNLPSolver{T}) where {T}
