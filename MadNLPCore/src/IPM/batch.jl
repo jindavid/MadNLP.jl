@@ -45,11 +45,8 @@ function solve!(batch::MadNLPBatchSolver)
             _reset_regions!(get_cnt(instance))
             guarded!(start!, instance)
         end
-        # Sweeps over the instances, one step of each running instance per sweep.
         while any(is_running, instances(batch))
-            for instance in instances(batch)
-                is_running(instance) && guarded!(step!, instance)
-            end
+            sweep!(batch)
         end
     finally
         for (instance, stats, start) in zip(instances(batch), all_stats, started)
@@ -57,15 +54,4 @@ function solve!(batch::MadNLPBatchSolver)
         end
     end
     return all_stats
-end
-
-# Run `f(instance)`. An exception sets the status of that instance only, and is rethrown when
-# the options ask for it.
-function guarded!(f, instance::AbstractMadNLPSolver)
-    try
-        f(instance)
-    catch e
-        set_exception_status!(instance, e) && rethrow()
-    end
-    return
 end

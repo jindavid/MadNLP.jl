@@ -766,14 +766,14 @@ end
     # a solver of one problem is its own instance
     @test MadNLP.instances(solver) === (solver,)
     @test MadNLP.batch_size(solver) == 1
-    # the solve loop steps an instance until it leaves the running phases; one step of the
-    # regular phase is one iteration
+    # the solve loop sweeps over the instances until none is running; a sweep of a solver in
+    # the regular phase is one iteration
     MadNLP.set_status!(solver, MadNLP.initialize!(solver))
     @test MadNLP.is_running(solver)
-    MadNLP.step!(solver)
+    MadNLP.sweep!(solver)
     @test solver.cnt.k == 1
     while MadNLP.is_running(solver)
-        MadNLP.step!(solver)
+        MadNLP.sweep!(solver)
     end
     stats = MadNLP.MadNLPExecutionStats(solver)
     MadNLP.update!(stats, solver)

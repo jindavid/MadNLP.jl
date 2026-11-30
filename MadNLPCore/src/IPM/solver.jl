@@ -175,11 +175,8 @@ function solve!(
     _reset_regions!(get_cnt(solver))
     try
         start!(solver)
-        # Sweeps over the instances, one step of each running instance per sweep.
         while any(is_running, instances(solver))
-            for instance in instances(solver)
-                is_running(instance) && step!(instance)
-            end
+            sweep!(solver)
         end
     catch e
         set_exception_status!(solver, e) && rethrow()
@@ -192,6 +189,7 @@ end
 # The start of a solve: the initialization, or the reinitialization when the problem is solved
 # again.
 function start!(solver::AbstractMadNLPSolver)
+    get_cnt(solver).rescue = false
     if get_status(solver) == INITIAL
         @notice(get_logger(solver), "This is $(introduce()), running with $(introduce(get_kkt(solver).linear_solver))\n")
         print_init(solver)
@@ -253,19 +251,67 @@ end
 # An instance runs while it is in the regular, restoration or robust phase.
 is_running(solver::AbstractMadNLPSolver) = get_status(solver) >= REGULAR
 
-# One step of an instance in its phase: an iteration of the regular phase, followed by the
-# feasibility rescue when that iteration ends the phase with a failure, or the restoration or
-# robust phase.
-function step!(solver::AbstractMadNLPSolver)
-    if get_status(solver) == REGULAR
-        status = regular_iteration!(solver)
-        status === nothing && return
-        set_status!(solver, status)
-        # A failed regular phase gets the rescue from where it stopped.
-        if status in (SEARCH_DIRECTION_BECOMES_TOO_SMALL, DIVERGING_ITERATES) && get_opt(solver).feasibility_fallback
-            get_cnt(solver).restoration_cnt += 1
-            set_status!(solver, @phase_region get_cnt(solver) :restoration_time feasibility_rescue!(solver, status; from_entry = false))
+# One sweep over the instances of `solver`: an iteration of the regular phase for each instance
+# in it, stage by stage across the instances, then one step of each instance in the restoration
+# or robust phase, or whose iteration failed in this sweep (the feasibility rescue). Instances
+# enter the regular phase only in that last part, so each instance takes all stages of its
+# iteration, in order.
+function sweep!(solver)
+    for instance in instances(solver)
+        get_cnt(instance).ended = false
+    end
+    regular_stage!(evaluate_stage!, solver)
+    regular_stage!(direction_stage!, solver)
+    regular_stage!(step_stage!, solver)
+    regular_stage!(update_stage!, solver)
+    for instance in instances(solver)
+        guarded!(restoration_step!, instance)
+    end
+    return
+end
+
+# Run `stage!` on each instance in the regular phase whose iteration goes on. An instance whose
+# stage returns a status ends its iteration, and leaves the phase unless that status is REGULAR.
+function regular_stage!(stage!, solver)
+    for instance in instances(solver)
+        (get_status(instance) == REGULAR && !get_cnt(instance).ended) || continue
+        guarded!(instance) do instance
+            status = stage!(instance)
+            status === nothing || leave_regular!(instance, status)
         end
+    end
+    return
+end
+
+# Run `f(instance)`. An exception sets the status of that instance only, as it ends a solve of
+# that instance, and is rethrown when the options ask for it.
+function guarded!(f, instance::AbstractMadNLPSolver)
+    try
+        f(instance)
+    catch e
+        set_exception_status!(instance, e) && rethrow()
+    end
+    return
+end
+
+function leave_regular!(solver::AbstractMadNLPSolver, status::Status)
+    # REGULAR: the line search gave the iterate a second chance, which starts a new iteration
+    get_cnt(solver).ended = true
+    set_status!(solver, status)
+    # A failed regular phase gets the rescue from where it stopped, at the end of the sweep.
+    if status in (SEARCH_DIRECTION_BECOMES_TOO_SMALL, DIVERGING_ITERATES) && get_opt(solver).feasibility_fallback
+        get_cnt(solver).rescue = true
+    end
+    return
+end
+
+# The step of an instance in the last part of a sweep: the feasibility rescue after a regular
+# iteration that failed in this sweep, or the restoration or robust phase.
+function restoration_step!(solver::AbstractMadNLPSolver)
+    if get_cnt(solver).rescue
+        get_cnt(solver).rescue = false
+        get_cnt(solver).restoration_cnt += 1
+        set_status!(solver, @phase_region get_cnt(solver) :restoration_time feasibility_rescue!(solver, get_status(solver); from_entry = false))
     elseif get_status(solver) == RESTORE
         get_cnt(solver).restoration_cnt += 1
         set_status!(solver, @phase_region get_cnt(solver) :restoration_time restore!(solver))
@@ -291,22 +337,45 @@ function regular!(solver::AbstractMadNLPSolver)
     return
 end
 
-# One iteration of the regular phase of one instance. Returns `nothing` when the instance goes
-# on to its next iteration, and otherwise the status that ends its regular phase.
-function regular_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
+# One iteration of the regular phase of one instance: its four stages, in order. Returns
+# `nothing` when the instance goes on to its next iteration, and otherwise the status that ends
+# its regular phase.
+function regular_iteration!(solver::AbstractMadNLPSolver)
+    status = evaluate_stage!(solver)
+    status === nothing || return status
+    status = direction_stage!(solver)
+    status === nothing || return status
+    status = step_stage!(solver)
+    status === nothing || return status
+    return update_stage!(solver)
+end
+
+# The stages of an iteration of the regular phase. Each returns `nothing` when the instance goes
+# on, and otherwise the status that ends its regular phase.
+
+# The derivatives at the iterate and the termination tests.
+function evaluate_stage!(solver::AbstractMadNLPSolver{T}) where {T}
     if (get_cnt(solver).k != 0 && !get_opt(solver).jacobian_constant)
         eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
     end
 
     cnt = get_cnt(solver)
-    status, sc = @phase_region cnt :convergence_time _check_convergence!(solver)
+    status, _ = @phase_region cnt :convergence_time _check_convergence!(solver)
     status === nothing || return status
 
     # evaluate Hessian
     if (get_cnt(solver).k != 0 && !get_opt(solver).hessian_constant)
         eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
     end
+    return nothing
+end
 
+# The barrier parameter and the Newton direction: the KKT system factorized with the inertia
+# correction, and solved.
+function direction_stage!(solver::AbstractMadNLPSolver{T}) where {T}
+    cnt = get_cnt(solver)
+    # the scaling of the termination tests, from the multipliers that evaluate_stage! used
+    sc = get_sc(get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
     @phase_region cnt :barrier_time _update_barrier_parameter!(solver, sc)
 
     # factorize the KKT system and solve Newton step
@@ -317,10 +386,20 @@ function regular_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
         dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), get_mu(solver), get_opt(solver).kappa_d)
     end
     (@phase_region cnt :inertia_time inertia_correction!(get_inertia_corrector(solver), solver)) || return ROBUST
+    return nothing
+end
 
+# The line search along the direction.
+function step_stage!(solver::AbstractMadNLPSolver)
+    cnt = get_cnt(solver)
     status = @phase_region cnt :line_search_time _line_search_step!(solver)
     status != LINESEARCH_SUCCEEDED && return status
+    return nothing
+end
 
+# The accepted step taken: the next iterate.
+function update_stage!(solver::AbstractMadNLPSolver)
+    cnt = get_cnt(solver)
     @phase_region cnt :update_time _update_iterate!(solver)
 
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))

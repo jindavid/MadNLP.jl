@@ -244,6 +244,8 @@ end
     t::Int = 0 # restoration phase counter
     ir::Int = 0 # iterative refinement counter
     tiny_step::Bool = false # the last accepted step was tiny relative to the iterate
+    rescue::Bool = false # the regular phase failed in this sweep; the feasibility rescue follows
+    ended::Bool = false # the iteration of this sweep ended early; the next sweep starts a new one
 
     start_time::Float64 # seconds on the monotonic clock (_now)
     timer::AbstractTimer = WallTimer()
