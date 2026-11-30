@@ -174,14 +174,7 @@ function solve!(
 
     _reset_regions!(get_cnt(solver))
     try
-        if get_status(solver) == INITIAL
-            @notice(get_logger(solver),"This is $(introduce()), running with $(introduce(get_kkt(solver).linear_solver))\n")
-            print_init(solver)
-            set_status!(solver, @phase_region get_cnt(solver) :initialize_time initialize!(solver))
-        else # resolving the problem
-            set_status!(solver, reinitialize!(solver))
-        end
-
+        start!(solver)
         # Sweeps over the instances, one step of each running instance per sweep.
         while any(is_running, instances(solver))
             for instance in instances(solver)
@@ -189,48 +182,72 @@ function solve!(
             end
         end
     catch e
-        if e isa InvalidNumberException
-            if e.callback == :obj
-                set_status!(solver, INVALID_NUMBER_OBJECTIVE)
-            elseif e.callback == :grad
-                set_status!(solver, INVALID_NUMBER_GRADIENT)
-            elseif e.callback == :cons
-                set_status!(solver, INVALID_NUMBER_CONSTRAINTS)
-            elseif e.callback == :jac
-                set_status!(solver, INVALID_NUMBER_JACOBIAN)
-            elseif e.callback == :hess
-                set_status!(solver, INVALID_NUMBER_HESSIAN_LAGRANGIAN)
-            else
-                set_status!(solver, INVALID_NUMBER_DETECTED)
-            end
-        elseif e isa NotEnoughDegreesOfFreedomException
-            set_status!(solver, NOT_ENOUGH_DEGREES_OF_FREEDOM)
-        elseif e isa LinearSolverException
-            set_status!(solver, ERROR_IN_STEP_COMPUTATION)
-            get_opt(solver).rethrow_error && rethrow(e)
-        elseif e isa InterruptException
-            set_status!(solver, USER_REQUESTED_STOP)
-            get_opt(solver).rethrow_error && rethrow(e)
-        else
-            set_status!(solver, INTERNAL_ERROR)
-            get_opt(solver).rethrow_error && rethrow(e)
-        end
+        set_exception_status!(solver, e) && rethrow()
     finally
-        timer_flush!(get_cnt(solver).timer, get_cnt(solver))
-        get_cnt(solver).total_time = _now() - get_cnt(solver).start_time
-        if !(get_status(solver) < SOLVE_SUCCEEDED)
-            print_summary(solver)
-        end
-        @notice(get_logger(solver),"$(Base.text_colors[color_status(get_status(solver))])EXIT: $(get_status_output(get_status(solver), get_opt(solver)))$(Base.text_colors[:normal])")
-        get_opt(solver).disable_garbage_collector &&
-            (GC.enable(true); @warn(get_logger(solver),"Julia garbage collector is turned back on"))
-        finalize(get_logger(solver))
-
-        update!(stats,solver)
+        finish!(solver, stats)
     end
-
-
     return stats
+end
+
+# The start of a solve: the initialization, or the reinitialization when the problem is solved
+# again.
+function start!(solver::AbstractMadNLPSolver)
+    if get_status(solver) == INITIAL
+        @notice(get_logger(solver), "This is $(introduce()), running with $(introduce(get_kkt(solver).linear_solver))\n")
+        print_init(solver)
+        set_status!(solver, @phase_region get_cnt(solver) :initialize_time initialize!(solver))
+    else # resolving the problem
+        set_status!(solver, reinitialize!(solver))
+    end
+    return
+end
+
+# Set the status of a solve stopped by the exception `e`. Returns whether the options ask for
+# `e` to be rethrown.
+function set_exception_status!(solver::AbstractMadNLPSolver, e)
+    if e isa InvalidNumberException
+        if e.callback == :obj
+            set_status!(solver, INVALID_NUMBER_OBJECTIVE)
+        elseif e.callback == :grad
+            set_status!(solver, INVALID_NUMBER_GRADIENT)
+        elseif e.callback == :cons
+            set_status!(solver, INVALID_NUMBER_CONSTRAINTS)
+        elseif e.callback == :jac
+            set_status!(solver, INVALID_NUMBER_JACOBIAN)
+        elseif e.callback == :hess
+            set_status!(solver, INVALID_NUMBER_HESSIAN_LAGRANGIAN)
+        else
+            set_status!(solver, INVALID_NUMBER_DETECTED)
+        end
+    elseif e isa NotEnoughDegreesOfFreedomException
+        set_status!(solver, NOT_ENOUGH_DEGREES_OF_FREEDOM)
+    elseif e isa LinearSolverException
+        set_status!(solver, ERROR_IN_STEP_COMPUTATION)
+        return get_opt(solver).rethrow_error
+    elseif e isa InterruptException
+        set_status!(solver, USER_REQUESTED_STOP)
+        return get_opt(solver).rethrow_error
+    else
+        set_status!(solver, INTERNAL_ERROR)
+        return get_opt(solver).rethrow_error
+    end
+    return false
+end
+
+# The end of a solve: timers, summary, exit message, and the results in `stats`.
+function finish!(solver::AbstractMadNLPSolver, stats::MadNLPExecutionStats)
+    timer_flush!(get_cnt(solver).timer, get_cnt(solver))
+    get_cnt(solver).total_time = _now() - get_cnt(solver).start_time
+    if !(get_status(solver) < SOLVE_SUCCEEDED)
+        print_summary(solver)
+    end
+    @notice(get_logger(solver), "$(Base.text_colors[color_status(get_status(solver))])EXIT: $(get_status_output(get_status(solver), get_opt(solver)))$(Base.text_colors[:normal])")
+    get_opt(solver).disable_garbage_collector &&
+        (GC.enable(true); @warn(get_logger(solver), "Julia garbage collector is turned back on"))
+    finalize(get_logger(solver))
+
+    update!(stats, solver)
+    return
 end
 
 # An instance runs while it is in the regular, restoration or robust phase.

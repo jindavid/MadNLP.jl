@@ -787,3 +787,42 @@ end
     running(solver)
     @test (@allocated running(solver)) == 0
 end
+
+# x / y at (0, 0): the objective is NaN at the starting point
+function nan_objective_model()
+    m = MadNLPTests.Model()
+    MadNLPTests.@variable(m, x, start = 0.0)
+    MadNLPTests.@variable(m, y, start = 0.0)
+    MadNLPTests.@objective(m, Min, x / y)
+    return MadNLP.SparseWrapperModel(Array, MadNLPTests.NLPModelsJuMP.MathOptNLPModel(m))
+end
+
+@testset "Batch of instances" begin
+    models = [MadNLPTests.HS15Model(; x0 = x0) for x0 in ([1.0, 1.0], [-2.0, 1.0], [0.5, 3.0])]
+    same(a, b) = a.status == b.status && a.iter == b.iter && a.objective == b.objective &&
+        a.solution == b.solution && a.multipliers == b.multipliers
+    # options are built anew for every solve: a barrier rule passed as an option keeps the
+    # state of the solve that used it
+    for options in (
+            () -> (;), () -> (; preset = MadNLP.ShiftedPreset), () -> (; preset = MadNLP.CondensedPreset),
+            () -> (; barrier = MadNLP.LOQOUpdate()), () -> (; barrier = MadNLP.QualityFunctionUpdate()),
+        )
+        batch = MadNLPBatchSolver(models; print_level = MadNLP.ERROR, options()...)
+        @test MadNLP.batch_size(batch) == 3
+        @test MadNLP.instances(batch) === batch.instances
+        # each instance has its own state, that of a barrier rule passed as an option included
+        @test batch.instances[1].opt.barrier !== batch.instances[2].opt.barrier
+        # each instance follows its own solve, bit for bit
+        results = solve!(batch)
+        @test all(same(result, madnlp(model; print_level = MadNLP.ERROR, options()...)) for (model, result) in zip(models, results))
+    end
+    @test all(splat(same), zip(madnlp(models; print_level = MadNLP.ERROR), [madnlp(m; print_level = MadNLP.ERROR) for m in models]))
+    # an exception stops the instance that raised it only, with the status of its own solve
+    mixed = [models[1], nan_objective_model(), models[2]]
+    results = madnlp(mixed; print_level = MadNLP.ERROR)
+    @test results[2].status == madnlp(mixed[2]; print_level = MadNLP.ERROR).status
+    @test results[2].status in (MadNLP.INVALID_NUMBER_OBJECTIVE, MadNLP.INVALID_NUMBER_GRADIENT)
+    @test same(results[1], madnlp(models[1]; print_level = MadNLP.ERROR))
+    @test same(results[3], madnlp(models[2]; print_level = MadNLP.ERROR))
+    @test_throws ArgumentError MadNLPBatchSolver(similar(models, 0))
+end

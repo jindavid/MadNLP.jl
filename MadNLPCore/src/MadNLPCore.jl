@@ -21,7 +21,7 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
 import NLPModels: AbstractNLPModel, get_x0, obj
 import Printf: @sprintf
 
-export MadNLPSolver, MadNLPOptions, madnlp, AbstractPreset, ShiftedPreset, AugmentedPreset, CondensedPreset
+export MadNLPSolver, MadNLPBatchSolver, MadNLPOptions, madnlp, AbstractPreset, ShiftedPreset, AugmentedPreset, CondensedPreset
 # MadNLPCore also exports what MadCore exports.
 for name in names(MadCore)
     (name === :MadCore || !Base.isexported(MadCore, name)) && continue
