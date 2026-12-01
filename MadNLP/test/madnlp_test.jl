@@ -826,3 +826,29 @@ end
     @test same(results[3], madnlp(models[2]; print_level = MadNLP.ERROR))
     @test_throws ArgumentError MadNLPBatchSolver(similar(models, 0))
 end
+
+@testset "Batch model" begin
+    models = [MadNLPTests.HS15Model(; x0 = x0) for x0 in ([1.0, 1.0], [-2.0, 1.0], [0.5, 3.0])]
+    bm = MadNLP.BatchedModels(models)
+    B = length(models)
+    @test NLPModels.get_nbatch(bm) == B && bm.meta.nvar == 2 && bm.meta.ncon == 2
+    @test bm.meta.x0 == reduce(hcat, NLPModels.get_x0.(models))
+    @test all(MadNLP.instance_model(bm, b) === models[b] for b in 1:B)
+    # the batch evaluations evaluate each model, column by column
+    X = [1.0 -0.5 2.0; 0.5 1.5 -1.0]
+    Y = [0.3 -1.0 2.0; 1.5 0.2 -0.7]
+    w = [1.0, 0.5, 2.0]
+    @test NLPModels.obj!(bm, X, zeros(B)) == [NLPModels.obj(m, X[:, b]) for (b, m) in enumerate(models)]
+    @test NLPModels.grad!(bm, X, zeros(2, B)) == reduce(hcat, [NLPModels.grad(m, X[:, b]) for (b, m) in enumerate(models)])
+    @test NLPModels.cons!(bm, X, zeros(2, B)) == reduce(hcat, [NLPModels.cons(m, X[:, b]) for (b, m) in enumerate(models)])
+    nnzj, nnzh = bm.meta.nnzj, bm.meta.nnzh
+    @test NLPModels.jac_coord!(bm, X, zeros(nnzj, B)) == reduce(hcat, [NLPModels.jac_coord(m, X[:, b]) for (b, m) in enumerate(models)])
+    @test NLPModels.hess_coord!(bm, X, Y, w, zeros(nnzh, B)) ==
+        reduce(hcat, [NLPModels.hess_coord(m, X[:, b], Y[:, b]; obj_weight = w[b]) for (b, m) in enumerate(models)])
+    @test NLPModels.jac_structure!(bm, zeros(Int, nnzj), zeros(Int, nnzj)) == NLPModels.jac_structure(models[1])
+    # a batch model solves as the vector of its instances
+    same(a, b) = a.status == b.status && a.iter == b.iter && a.objective == b.objective && a.solution == b.solution
+    @test all(splat(same), zip(madnlp(bm; print_level = MadNLP.ERROR), madnlp(models; print_level = MadNLP.ERROR)))
+    # the models of a batch have one structure
+    @test_throws ArgumentError MadNLP.BatchedModels([models[1], nan_objective_model()])
+end

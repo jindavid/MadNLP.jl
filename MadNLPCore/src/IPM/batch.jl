@@ -24,16 +24,26 @@ end
 # monotone mode), so each instance gets its own copy of one passed as an option.
 instance_options(kwargs) = map(v -> v isa AbstractBarrierUpdate ? deepcopy(v) : v, NamedTuple(kwargs))
 
+"""
+    MadNLPBatchSolver(model::AbstractBatchNLPModel; options...)
+
+The batch of the instances of `model`, an `NLPModels.AbstractBatchNLPModel`.
+"""
+MadNLPBatchSolver(model::NLPModels.AbstractBatchNLPModel; kwargs...) =
+    MadNLPBatchSolver([instance_model(model, b) for b in 1:NLPModels.get_nbatch(model)]; kwargs...)
+
 instances(batch::MadNLPBatchSolver) = batch.instances
 batch_size(batch::MadNLPBatchSolver) = length(batch.instances)
 
 """
     madnlp(models::AbstractVector{<:AbstractNLPModel}; options...)
+    madnlp(model::AbstractBatchNLPModel; options...)
 
-Solve the models as a [`MadNLPBatchSolver`](@ref). Return one
-[`MadNLPExecutionStats`](@ref) per model.
+Solve the models, or the instances of a batch model, as a [`MadNLPBatchSolver`](@ref). Return
+one [`MadNLPExecutionStats`](@ref) per instance.
 """
 madnlp(models::AbstractVector{<:AbstractNLPModel}; kwargs...) = solve!(MadNLPBatchSolver(models; kwargs...))
+madnlp(model::NLPModels.AbstractBatchNLPModel; kwargs...) = solve!(MadNLPBatchSolver(model; kwargs...))
 
 function solve!(batch::MadNLPBatchSolver)
     all_stats = [MadNLPExecutionStats(instance) for instance in instances(batch)]
