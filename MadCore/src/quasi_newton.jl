@@ -100,12 +100,12 @@ function create_quasi_newton(
     BFGS(
         options.init_strategy,
         Ref(false),
-        VT(undef, n),
-        VT(undef, n),
-        VT(undef, n),
-        VT(undef, n),
-        VT(undef, n),
-        VT(undef, n),
+        create_array(cb, n),
+        create_array(cb, n),
+        create_array(cb, n),
+        create_array(cb, n),
+        create_array(cb, n),
+        create_array(cb, n),
     )
 end
 
@@ -150,13 +150,13 @@ function create_quasi_newton(
     return DampedBFGS(
         options.init_strategy,
         Ref(false),
-        VT(undef, n),
-        VT(undef, n),
-        VT(undef, n),
-        VT(undef, n),
-        VT(undef, n),
-        VT(undef, n),
-        VT(undef, n),
+        create_array(cb, n),
+        create_array(cb, n),
+        create_array(cb, n),
+        create_array(cb, n),
+        create_array(cb, n),
+        create_array(cb, n),
+        create_array(cb, n),
     )
 end
 

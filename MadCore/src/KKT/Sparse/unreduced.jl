@@ -91,7 +91,7 @@ function create_kkt_system(
 
     I = create_array(cb, Int32, aug_mat_length)
     J = create_array(cb, Int32, aug_mat_length)
-    V = VT(undef, aug_mat_length)
+    V = create_array(cb, aug_mat_length)
     fill!(V, zero(T))
 
     offset = n_tot + n_jac + n_slack + n_hess + m
@@ -124,9 +124,9 @@ function create_kkt_system(
     u_diag = _madnlp_unsafe_wrap(V, nub, offset + 2nlb + 1)
     l_lower_aug = _madnlp_unsafe_wrap(V, nlb, offset + nlb + 1)
     u_lower_aug = _madnlp_unsafe_wrap(V, nub, offset + 2nlb + nub + 1)
-    reg = VT(undef, n_tot)
-    l_lower = VT(undef, nlb)
-    u_lower = VT(undef, nub)
+    reg = create_array(cb, n_tot)
+    l_lower = create_array(cb, nlb)
+    u_lower = create_array(cb, nub)
 
     hess = _madnlp_unsafe_wrap(V, n_hess, n_tot + 1)
     jac = _madnlp_unsafe_wrap(V, n_jac + n_slack, n_hess + n_tot + 1)

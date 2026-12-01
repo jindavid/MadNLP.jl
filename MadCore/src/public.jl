@@ -17,6 +17,7 @@ const PUBLIC_NAMES = (
     :PrimalVector, :slack, :UnreducedKKTVector, :variable,
     # Callbacks
     :AbstractCallback, :AbstractEqualityTreatment, :AbstractFixedVariableTreatment, :BatchedModels,
+    :batch_array, :batch_instances, :BatchInstanceModel, :BatchStorage, :build_instance!,
     :AbstractUserCallback, :create_array, :create_callback, :create_sparse_fixed_handler,
     :DenseCallback, :EnforceEquality, :eval_cons_callback!, :eval_cons_wrapper!,
     :eval_f_callback, :eval_f_wrapper, :eval_grad_f_callback!, :eval_grad_f_wrapper!,

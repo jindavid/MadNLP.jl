@@ -69,11 +69,12 @@ end
 function create_kkt_system(::Type{ScaledSparseKKTSystem}, cb::SparseCallback{T, VT}, linear_solver::Type; kwargs...) where {T, VT}
     d = _sparse_augmented_data(cb, linear_solver; kwargs...)
     aug = d.aug_raw
-    scaled_aug_raw = SparseMatrixCOO(aug.m, aug.n, aug.I, aug.J, copy(aug.V))
+    scaled_V = copyto!(create_array(cb, length(aug.V)), aug.V)
+    scaled_aug_raw = SparseMatrixCOO(aug.m, aug.n, aug.I, aug.J, scaled_V)
     return ScaledSparseKKTSystem(
         d.hess, d.jac_callback, d.jac, d.quasi_newton, d.reg, d.pr_diag, d.du_diag,
         d.l_diag, d.u_diag, d.l_lower, d.u_lower,
-        VT(undef, d.n_tot), VT(undef, d.n_tot), VT(undef, d.n_tot),  # scaling_factor, buffer1, buffer2
+        create_array(cb, d.n_tot), create_array(cb, d.n_tot), create_array(cb, d.n_tot),  # scaling_factor, buffer1, buffer2
         d.aug_raw, d.aug_com, d.aug_csc_map, scaled_aug_raw,
         d.hess_raw, d.hess_com, d.hess_csc_map,
         d.jac_raw, d.jac_com, d.jac_csc_map,

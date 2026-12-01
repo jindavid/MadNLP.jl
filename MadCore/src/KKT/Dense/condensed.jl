@@ -70,17 +70,17 @@ function create_kkt_system(
     jac      = create_array(cb, m, n)
     jac_ineq = create_array(cb, ns, n)
 
-    reg  = VT(undef, n+ns)
-    pr_diag  = VT(undef, n+ns)
-    du_diag  = VT(undef, m)
-    l_diag = fill!(VT(undef, nlb), one(T))
-    u_diag = fill!(VT(undef, nub), one(T))
-    l_lower = fill!(VT(undef, nlb), zero(T))
-    u_lower = fill!(VT(undef, nub), zero(T))
+    reg = create_array(cb, n + ns)
+    pr_diag = create_array(cb, n + ns)
+    du_diag = create_array(cb, m)
+    l_diag = fill!(create_array(cb, nlb), one(T))
+    u_diag = fill!(create_array(cb, nub), one(T))
+    l_lower = fill!(create_array(cb, nlb), zero(T))
+    u_lower = fill!(create_array(cb, nub), zero(T))
 
-    pd_buffer = VT(undef, n + n_eq)
-    diag_buffer = VT(undef, ns)
-    buffer = VT(undef, m)
+    pd_buffer = create_array(cb, n + n_eq)
+    diag_buffer = create_array(cb, ns)
+    buffer = create_array(cb, m)
 
     # Init!
     fill!(aug_com, zero(T))

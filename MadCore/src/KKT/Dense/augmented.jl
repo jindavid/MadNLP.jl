@@ -66,10 +66,10 @@ function create_kkt_system(
     du_diag = create_array(cb, m)
     diag_hess = create_array(cb, n)
 
-    l_diag = fill!(VT(undef, nlb), one(T))
-    u_diag = fill!(VT(undef, nub), one(T))
-    l_lower = fill!(VT(undef, nlb), zero(T))
-    u_lower = fill!(VT(undef, nub), zero(T))
+    l_diag = fill!(create_array(cb, nlb), one(T))
+    u_diag = fill!(create_array(cb, nub), one(T))
+    l_lower = fill!(create_array(cb, nlb), zero(T))
+    u_lower = fill!(create_array(cb, nub), zero(T))
 
     # Init!
     fill!(aug_com, zero(T))

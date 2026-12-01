@@ -219,11 +219,19 @@ end
 
 """
     create_array(cb::AbstractCallback, args...)
+    create_array(nlp::AbstractNLPModel, args...)
 
 Allocate an uninitialized array of the same array type as the model's initial point.
 `args` are passed to `similar`, e.g. `create_array(cb, Int32, n)`.
+
+The vectors of floating-point numbers that a solver of `nlp` allocates when it is built are
+allocated with `create_array(nlp, n)` on the model the solver is built on. `BatchInstanceModel`
+has a method that stores them with those of the other instances of its batch. A method for
+another model type takes effect only when the solver is built on that model itself:
+`madnlp` and `MadNLPBatchSolver` on a vector of models wrap each model in a `ModelBarrier`.
 """
-create_array(cb::AbstractCallback, args...) = similar(get_x0(cb.nlp), args...)
+create_array(cb::AbstractCallback, args...) = create_array(cb.nlp, args...)
+create_array(nlp::AbstractNLPModel, args...) = similar(get_x0(nlp), args...)
 
 #=
     Scaling
@@ -345,7 +353,7 @@ function create_sparse_fixed_handler(
     copyto!(jac_I, Ji)
     copyto!(jac_J, Jj)
 
-    x_full = copy(lvar)
+    x_full = copyto!(create_array(nlp, n), lvar)
 
     fixed_handler = MakeParameter(
         free,
@@ -354,7 +362,7 @@ function create_sparse_fixed_handler(
         ind_hess_free,
         Ref(NaN),
         x_full,
-        similar(lvar, n),
+        create_array(nlp, n),
     )
 
     return fixed_handler, nx, nnzj, nnzh
@@ -377,8 +385,8 @@ function create_dense_fixed_handler(fixed_variable_treatment::Type{MakeParameter
             similar(fixed, 0),
             similar(fixed, 0),
             Ref(NaN),
-            similar(lvar, 0),
-            similar(lvar, n),
+            create_array(nlp, 0),
+            create_array(nlp, n),
         )
     end
 end
@@ -458,10 +466,10 @@ function create_callback(
     hess_I = similar(x0, Int, nnzh)
     hess_J = similar(x0, Int, nnzh)
 
-    jac_buffer = similar(x0, nnzj)
+    jac_buffer = create_array(nlp, nnzj)
     fill!(jac_buffer, zero(T))
     obj_scale = Ref(one(T))
-    con_scale = similar(jac_buffer, m)
+    con_scale = create_array(nlp, m)
     fill!(con_scale, one(T))
 
     if nnzj > 0
@@ -471,7 +479,7 @@ function create_callback(
         NLPModels.hess_structure!(nlp, hess_I, hess_J)
     end
 
-    hess_buffer = similar(x0, nnzh)
+    hess_buffer = create_array(nlp, nnzh)
     fill!(hess_buffer, zero(T))
     fixed_handler, nx, nnzj, nnzh = create_sparse_fixed_handler(
         fixed_variable_treatment,
@@ -484,11 +492,11 @@ function create_callback(
     )
     equality_handler = equality_treatment()
 
-    jac_scale = similar(jac_buffer, nnzj)
+    jac_scale = create_array(nlp, nnzj)
     fill!(jac_scale, one(T))
-    con_buffer = similar(x0, m)
+    con_buffer = create_array(nlp, m)
     fill!(con_buffer, zero(T))
-    grad_buffer = similar(x0, nx)
+    grad_buffer = create_array(nlp, nx)
     fill!(grad_buffer, zero(T))
 
     # Get indexing
@@ -547,13 +555,12 @@ function create_callback(
     n = get_nvar(nlp)
     m = get_ncon(nlp)
 
-    x0 = similar(get_x0(nlp))
-    con_buffer = similar(x0, m)
+    con_buffer = create_array(nlp, m)
     fill!(con_buffer, zero(T))
-    grad_buffer = similar(x0, n)
+    grad_buffer = create_array(nlp, n)
     fill!(grad_buffer, zero(T))
     obj_scale = Ref(one(T))
-    con_scale = similar(x0, m)
+    con_scale = create_array(nlp, m)
     fill!(con_scale, one(T))
 
     fixed_handler = create_dense_fixed_handler(fixed_variable_treatment, nlp)

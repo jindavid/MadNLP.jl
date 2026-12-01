@@ -935,3 +935,184 @@ end
     results = madnlp(mixed; batch_linear_solver = MadNLP.LoopBatchSolver, print_level = MadNLP.ERROR)
     @test all(same(result, madnlp(model; print_level = MadNLP.ERROR)) for (model, result) in zip(mixed, results))
 end
+
+# A batch model that is not a BatchedModels: it forwards the batch API to one, so its instances
+# are evaluated through the batch API.
+struct ForwardingBatchModel{T, MT, M <: NLPModels.AbstractBatchNLPModel{T, MT}} <: NLPModels.AbstractBatchNLPModel{T, MT}
+    inner::M
+    meta::NLPModels.BatchNLPModelMeta{T, MT}
+end
+ForwardingBatchModel(inner::NLPModels.AbstractBatchNLPModel) = ForwardingBatchModel(inner, inner.meta)
+NLPModels.obj!(m::ForwardingBatchModel, bx::AbstractMatrix, bf::AbstractVector) = NLPModels.obj!(m.inner, bx, bf)
+NLPModels.grad!(m::ForwardingBatchModel, bx::AbstractMatrix, bg::AbstractMatrix) = NLPModels.grad!(m.inner, bx, bg)
+NLPModels.cons!(m::ForwardingBatchModel, bx::AbstractMatrix, bc::AbstractMatrix) = NLPModels.cons!(m.inner, bx, bc)
+NLPModels.jac_coord!(m::ForwardingBatchModel, bx::AbstractMatrix, bj::AbstractMatrix) = NLPModels.jac_coord!(m.inner, bx, bj)
+NLPModels.hess_coord!(m::ForwardingBatchModel, bx::AbstractMatrix, by::AbstractMatrix, w::AbstractVector, bh::AbstractMatrix) =
+    NLPModels.hess_coord!(m.inner, bx, by, w, bh)
+NLPModels.jac_structure!(m::ForwardingBatchModel, rows::AbstractVector, cols::AbstractVector) =
+    NLPModels.jac_structure!(m.inner, rows, cols)
+NLPModels.hess_structure!(m::ForwardingBatchModel, rows::AbstractVector, cols::AbstractVector) =
+    NLPModels.hess_structure!(m.inner, rows, cols)
+
+# a maximization problem with a fixed variable (`fixed`) and bounds
+function fixed_max_jump_model(fixed, start)
+    m = MadNLPTests.Model()
+    MadNLPTests.@variable(m, -3 <= x[1:2] <= 4, start = start)
+    MadNLPTests.@variable(m, z == fixed)
+    MadNLPTests.@constraint(m, x[1] + x[2] + z <= 3.0)
+    MadNLPTests.@constraint(m, x[1] * x[2] == z)
+    MadNLPTests.@objective(m, Max, -(x[1] - 1)^2 - (x[2] - z)^2 + z * x[1])
+    return MadNLPTests.NLPModelsJuMP.MathOptNLPModel(m)
+end
+
+@testset "Batch storage" begin
+    # isequal: NaN equals NaN, for an instance whose objective is not finite
+    same(a, b) = a.status == b.status && a.iter == b.iter && isequal(a.objective, b.objective) &&
+        isequal(a.solution, b.solution) && isequal(a.multipliers, b.multipliers)
+    started(model, x0) = (model.meta.x0 .= x0; model)
+    starts = ([1.0, 1.0], [-2.0, 1.0], [0.5, 3.0])
+    B = length(starts)
+    # MadNLPTests.HS15Model declares a dense Jacobian and Hessian
+    dense = [MadNLPTests.HS15Model(; x0 = x0) for x0 in starts]
+    hs15 = [MadNLP.MadNLPCore.HS15Model(; x0 = x0) for x0 in starts]
+    # instances with inertia corrections (nonconvex) and with the restoration phase (infeasible)
+    nonconvex = [started(nonconvex_jump_model(), x0) for x0 in ([0.1, 0.1], [0.5, -0.3], [-0.2, 0.4])]
+    infeasible = [started(infeasible_jump_model(), x0) for x0 in ([1.0, 1.0], [0.5, 2.0], [2.0, 0.5])]
+
+    # each instance of a batch model follows its own solve, bit for bit
+    for models in (hs15, dense, nonconvex, infeasible), batch_linear_solver in (nothing, MadNLP.LoopBatchSolver),
+            options in ((;), (; preset = MadNLP.ShiftedPreset), (; preset = MadNLP.CondensedPreset))
+        batch = MadNLPBatchSolver(MadNLP.BatchedModels(models); batch_linear_solver, print_level = MadNLP.ERROR, options...)
+        @test batch.model isa MadNLP.BatchedModels && batch.storage isa MadNLP.BatchStorage
+        @test all(instance.nlp isa MadNLP.BatchInstanceModel{Float64, Vector{Float64}} for instance in batch.instances)
+        @test isconcretetype(eltype(batch.instances))
+        @test (batch.linear_solver === nothing) == (batch_linear_solver === nothing)
+        @test (batch.instances[1].kkt isa MadNLP.DenseCondensedKKTSystem) == (models === dense)
+        results = solve!(batch)
+        @test all(same(result, madnlp(model; print_level = MadNLP.ERROR, options...)) for (model, result) in zip(models, results))
+    end
+    @test any(r -> r.status == MadNLP.INFEASIBLE_PROBLEM_DETECTED, madnlp(MadNLP.BatchedModels(infeasible); print_level = MadNLP.ERROR))
+    # with the vectors of the inertia-free regularization
+    options = (; inertia_correction_method = MadNLP.InertiaFree, print_level = MadNLP.ERROR)
+    @test all(splat(same), zip(madnlp(MadNLP.BatchedModels(nonconvex); options...), [madnlp(model; options...) for model in nonconvex]))
+    # a batch of models has no batch model and no storage
+    batch = MadNLPBatchSolver(hs15; print_level = MadNLP.ERROR)
+    @test batch.model === nothing && batch.storage === nothing
+
+    # the vectors of the instances are the columns of the arrays of the storage
+    vectors = (
+        s -> MadNLP.full(s.x), s -> MadNLP.primal(s.x), s -> MadNLP.variable(s.x), s -> MadNLP.slack(s.x),
+        s -> s.y, s -> s.c, s -> s.kkt.pr_diag, s -> s.kkt.du_diag, s -> s.kkt.l_diag, s -> MadNLP.full(s.d),
+        s -> MadNLP.dual(s.d), s -> MadNLP.dual_lb(s.d), s -> s.cb.con_scale,
+    )
+    sparse = (vectors..., s -> s.kkt.hess, s -> s.kkt.jac)
+    coo = (sparse..., s -> s.kkt.aug_raw.V)
+    for (models, vectors, options) in (
+            (dense, vectors, (;)), (hs15, coo, (;)), (hs15, sparse, (; preset = MadNLP.CondensedPreset)),
+            (hs15, coo, (; inertia_correction_method = MadNLP.InertiaFree)),
+            (hs15, coo, (; kkt_system = MadNLP.SparseUnreducedKKTSystem, linear_solver = MadNLP.LDLSolver)),
+        )
+        batch = MadNLPBatchSolver(MadNLP.BatchedModels(models); print_level = MadNLP.ERROR, options...)
+        storage = batch.storage
+        for vector in vectors
+            a1 = vector(batch.instances[1])
+            A = MadNLP.batch_array(storage, a1)
+            @test A isa AbstractMatrix{Float64} && size(A) == (length(a1), B)
+            for (b, instance) in enumerate(batch.instances)
+                a = vector(instance)
+                @test a isa Vector{Float64}
+                @test pointer(a) == pointer(view(A, :, b))
+                A[end, b] = 100.0 + b
+                @test a[end] == 100.0 + b
+                a[1] = -100.0 - b
+                @test A[1, b] == -100.0 - b
+            end
+        end
+        # a whole vector is a slot of the storage reshaped, a part of one is a view of its rows
+        @test MadNLP.batch_array(storage, batch.instances[1].y) isa Matrix{Float64}
+        @test MadNLP.batch_array(storage, MadNLP.dual(batch.instances[1].d)) isa SubArray
+        in_coo = hasproperty(batch.instances[1].kkt, :aug_raw) # the diagonals are parts of the values of the KKT matrix
+        @test MadNLP.batch_array(storage, batch.instances[1].kkt.du_diag) isa (in_coo ? SubArray : Matrix{Float64})
+        # only the vectors of the first instance that are in the storage have a matrix
+        @test_throws ArgumentError MadNLP.batch_array(storage, batch.instances[2].y)
+        @test_throws ArgumentError MadNLP.batch_array(storage, zeros(2))
+        @test size(MadNLP.batch_array(storage, Float64[])) == (0, B)
+        # once the instances are built, their models allocate ordinary arrays
+        @test_throws ArgumentError MadNLP.batch_array(storage, MadNLP.create_array(batch.instances[1].nlp, 2))
+        @test_throws ArgumentError MadNLP.build_instance!(() -> nothing, storage, 1)
+    end
+    # after the solve too: the columns of the matrix of the primal variables are the solutions
+    for models in (hs15, dense)
+        batch = MadNLPBatchSolver(MadNLP.BatchedModels(models); print_level = MadNLP.ERROR)
+        X = MadNLP.batch_array(batch.storage, MadNLP.variable(batch.instances[1].x))
+        Y = MadNLP.batch_array(batch.storage, batch.instances[1].y)
+        results = solve!(batch)
+        @test all(X[:, b] == results[b].solution for b in 1:B)
+        @test all(pointer(view(X, :, b)) == pointer(MadNLP.variable(batch.instances[b].x)) for b in 1:B)
+        @test all(Y[:, b] == batch.instances[b].y for b in 1:B)
+        @test all(same(result, madnlp(model; print_level = MadNLP.ERROR)) for (model, result) in zip(models, results))
+    end
+
+    # the instances of a batch have one structure: the same bounds are infinite, the same
+    # variables fixed, the same constraints equalities
+    bounded(f!) = (m = MadNLP.MadNLPCore.HS15Model(); f!(m.meta); m)
+    @test_throws ArgumentError MadNLPBatchSolver(MadNLP.BatchedModels([hs15[1], bounded(meta -> meta.uvar[2] = 1.0)]))
+    @test_throws ArgumentError MadNLPBatchSolver(MadNLP.BatchedModels([hs15[1], bounded(meta -> meta.lcon[1] = -Inf)]))
+    @test_throws ArgumentError madnlp(MadNLP.BatchedModels([bounded(meta -> meta.lvar[1] = 0.5), hs15[1]]))
+    ranged = [bounded(meta -> meta.ucon[1] = ucon) for ucon in (2.0, 1.0)] # the second one is an equality
+    @test_throws ArgumentError MadNLPBatchSolver(MadNLP.BatchedModels(ranged))
+    @test MadNLPBatchSolver(MadNLP.BatchedModels([ranged[1], bounded(meta -> meta.ucon[1] = 3.0)]); print_level = MadNLP.ERROR) isa MadNLPBatchSolver
+    # the instances allocate vectors of the same lengths in the same order
+    bm = MadNLP.BatchedModels(hs15)
+    for lengths in ((3, 5), (3,), (3, 4, 1))
+        storage = MadNLP.BatchStorage(bm)
+        i1, i2 = MadNLP.batch_instances(bm, storage)
+        @test_throws ArgumentError MadNLP.build_instance!(() -> nothing, storage, 2)
+        v = MadNLP.build_instance!(() -> map(n -> MadNLP.create_array(i1, n), (3, 4)), storage, 1)
+        @test length.(v) == (3, 4) && size(MadNLP.batch_array(storage, v[2])) == (4, B)
+        @test_throws ArgumentError MadNLP.build_instance!(() -> map(n -> MadNLP.create_array(i2, n), lengths), storage, 2)
+    end
+
+    # a batch model that is not a BatchedModels is evaluated through the batch API, in
+    # coordinates (so with a sparse KKT system, whatever its models declare)
+    for models in (hs15, nonconvex, infeasible)
+        fm = ForwardingBatchModel(MadNLP.BatchedModels(models))
+        batch = MadNLPBatchSolver(fm; print_level = MadNLP.ERROR)
+        @test batch.model === fm && all(instance.nlp.inner isa MadNLP.BatchColumnModel for instance in batch.instances)
+        @test all(same(result, madnlp(model; print_level = MadNLP.ERROR)) for (model, result) in zip(models, solve!(batch)))
+        # between two evaluations, the points of the batch are the starting points
+        @test batch.instances[1].nlp.inner.scratch.x == fm.meta.x0
+        @test all(splat(same), zip(madnlp(fm; print_level = MadNLP.ERROR), madnlp(models; print_level = MadNLP.ERROR)))
+    end
+    batch = MadNLPBatchSolver(ForwardingBatchModel(MadNLP.BatchedModels(dense)); print_level = MadNLP.ERROR)
+    @test batch.instances[1].kkt isa MadNLP.SparseKKTSystem
+    @test all(r -> r.status == MadNLP.SOLVE_SUCCEEDED, solve!(batch))
+    # fixed variables and a maximization: each instance equals its single solve, through the
+    # models of the batch and through the batch API, whose model has no product with the
+    # transposed Jacobian (the multipliers of the fixed variables need one)
+    same_nan(a, b) = a.status == b.status && a.iter == b.iter && isequal(a.objective, b.objective) &&
+        isequal(a.solution, b.solution) && isequal(a.multipliers, b.multipliers) &&
+        isequal(a.multipliers_L, b.multipliers_L) && isequal(a.multipliers_U, b.multipliers_U)
+    fixed_models() = [fixed_max_jump_model(fixed, start) for (fixed, start) in ((0.5, 0.2), (1.0, -0.4), (0.25, 1.5))]
+    singles = [madnlp(m; print_level = MadNLP.ERROR) for m in fixed_models()]
+    @test all(r.status == MadNLP.SOLVE_SUCCEEDED for r in singles)
+    @test all(splat(same_nan), zip(madnlp(MadNLP.BatchedModels(fixed_models()); print_level = MadNLP.ERROR), singles))
+    no_products = let inner = MadNLP.BatchedModels(fixed_models())
+        meta = NLPModels.BatchNLPModelMeta{Float64, Matrix{Float64}}(
+            inner.meta.nbatch, inner.meta.nvar; x0 = inner.meta.x0, lvar = inner.meta.lvar, uvar = inner.meta.uvar,
+            ncon = inner.meta.ncon, y0 = inner.meta.y0, lcon = inner.meta.lcon, ucon = inner.meta.ucon,
+            nnzj = inner.meta.nnzj, nnzh = inner.meta.nnzh, minimize = inner.meta.minimize,
+            jprod_available = false, jtprod_available = false, hprod_available = false,
+        )
+        ForwardingBatchModel(inner, meta)
+    end
+    @test all(splat(same_nan), zip(madnlp(no_products; print_level = MadNLP.ERROR), singles))
+    # the batch API with the instances running as tasks (a batch linear solver)
+    @test all(splat(same_nan), zip(madnlp(no_products; batch_linear_solver = MadNLP.LoopBatchSolver, print_level = MadNLP.ERROR), singles))
+    # batch_array needs a vector of the storage or a contiguous part that is an array itself
+    stored = MadNLPBatchSolver(MadNLP.BatchedModels(fixed_models()); print_level = MadNLP.ERROR)
+    y1 = MadNLP.get_y(stored.instances[1])
+    @test size(MadNLP.batch_array(stored.storage, y1)) == (length(y1), 3)
+    @test_throws ArgumentError MadNLP.batch_array(stored.storage, view(y1, 1:1:2))
+    @test_throws ArgumentError MadNLP.batch_array(stored.storage, view(y1, [1, 2]))
+end

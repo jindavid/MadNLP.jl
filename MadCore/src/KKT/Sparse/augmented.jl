@@ -79,7 +79,7 @@ function _sparse_augmented_data(
 
     I = create_array(cb, Int32, aug_mat_length)
     J = create_array(cb, Int32, aug_mat_length)
-    V = VT(undef, aug_mat_length)
+    V = create_array(cb, aug_mat_length)
     fill!(V, zero(T))  # Need to initiate V to avoid NaN
 
     offset = n_tot+n_jac+n_slack+n_hess+m
@@ -99,11 +99,11 @@ function _sparse_augmented_data(
     pr_diag = _madnlp_unsafe_wrap(V, n_tot)
     du_diag = _madnlp_unsafe_wrap(V, m, n_jac + n_slack + n_hess + n_tot + 1)
 
-    reg = VT(undef, n_tot)
-    l_diag = VT(undef, nlb)
-    u_diag = VT(undef, nub)
-    l_lower = VT(undef, nlb)
-    u_lower = VT(undef, nub)
+    reg = create_array(cb, n_tot)
+    l_diag = create_array(cb, nlb)
+    u_diag = create_array(cb, nub)
+    l_lower = create_array(cb, nlb)
+    u_lower = create_array(cb, nub)
 
     hess = _madnlp_unsafe_wrap(V, n_hess, n_tot + 1)
     jac = _madnlp_unsafe_wrap(V, n_jac + n_slack, n_hess + n_tot + 1)

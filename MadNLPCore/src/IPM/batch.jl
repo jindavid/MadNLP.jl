@@ -17,9 +17,11 @@ struct MadNLPBatchSolver{S <: AbstractMadNLPSolver, LS}
     instances::Vector{S}
     linear_solver::LS # the batch linear solver, or nothing
     scheduler::BatchScheduler
+    model::Union{Nothing, NLPModels.AbstractBatchNLPModel} # the batch model, or nothing for a batch of models
+    storage::Union{Nothing, BatchStorage} # the storage of the vectors of the instances of `model`
 end
 MadNLPBatchSolver(instances::AbstractVector{<:AbstractMadNLPSolver}) =
-    MadNLPBatchSolver(collect(instances), nothing, BatchScheduler())
+    MadNLPBatchSolver(collect(instances), nothing, BatchScheduler(), nothing, nothing)
 
 function MadNLPBatchSolver(
         models::AbstractVector{<:AbstractNLPModel{T}}; batch_linear_solver = nothing, kwargs...,
@@ -35,7 +37,7 @@ function MadNLPBatchSolver(
         linear_solver === nothing || (options = batch_member_options(options, linear_solver))
         return build_solver(model, options)
     end
-    return MadNLPBatchSolver(identity.(solvers), linear_solver, scheduler)
+    return MadNLPBatchSolver(identity.(solvers), linear_solver, scheduler, nothing, nothing)
 end
 
 # The options of an instance whose linear solver is a member of `linear_solver`.
@@ -49,12 +51,38 @@ end
 instance_options(kwargs) = map(v -> v isa AbstractBarrierUpdate ? deepcopy(v) : v, NamedTuple(kwargs))
 
 """
-    MadNLPBatchSolver(model::AbstractBatchNLPModel; options...)
+    MadNLPBatchSolver(model::AbstractBatchNLPModel; batch_linear_solver = nothing, options...)
 
-The batch of the instances of `model`, an `NLPModels.AbstractBatchNLPModel`.
+The batch of the instances of `model`, an `NLPModels.AbstractBatchNLPModel`, with the vectors
+of its instances stored side by side. Each instance is a [`MadNLPSolver`](@ref) of a
+[`BatchInstanceModel`](@ref) and runs the code of a single solve, but the vectors of its
+callback, of its KKT system and of the solver itself that are allocated when it is built are
+columns of arrays of `batch.storage`, a [`BatchStorage`](@ref) that holds each of them for
+every instance: [`batch_array`](@ref) gives the matrix of a vector of the first instance.
+(The values of the compressed KKT matrices, the vectors of a Krylov iterator and of the Schur
+complement KKT system, and what the linear solver allocates are not stored there.)
+`batch.model` is `model`.
+
+The bounds of the instances must have one structure, so that their solvers have one layout:
+an `ArgumentError` is thrown if a bound is infinite, a variable fixed or a constraint an
+equality in some instances only.
 """
-MadNLPBatchSolver(model::NLPModels.AbstractBatchNLPModel; kwargs...) =
-    MadNLPBatchSolver([instance_model(model, b) for b in 1:NLPModels.get_nbatch(model)]; kwargs...)
+function MadNLPBatchSolver(
+        model::NLPModels.AbstractBatchNLPModel{T}; batch_linear_solver = nothing, kwargs...,
+    ) where {T}
+    check_bound_structure(model)
+    scheduler = BatchScheduler()
+    linear_solver = batch_linear_solver === nothing ? nothing : batch_linear_solver{T}(scheduler)
+    storage = BatchStorage(model)
+    # A BatchInstanceModel calls its instance through a field of abstract type, as a
+    # ModelBarrier does, so all instances share one solver type and its compiled code.
+    solvers = map(batch_instances(model, storage)) do instance
+        loaded = load_options(instance; instance_options(kwargs)...)
+        options = linear_solver === nothing ? loaded : batch_member_options(loaded, linear_solver)
+        return build_instance!(() -> build_solver(instance, options), storage, instance.index)
+    end
+    return MadNLPBatchSolver(identity.(solvers), linear_solver, scheduler, model, storage)
+end
 
 instances(batch::MadNLPBatchSolver) = batch.instances
 foreach_instance(f, batch::MadNLPBatchSolver) =

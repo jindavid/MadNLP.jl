@@ -101,7 +101,19 @@ end
 function UnreducedKKTVector(
     ::Type{VT}, n::Int, m::Int, nlb::Int, nub::Int, ind_lb, ind_ub
 ) where {T, VT <: AbstractVector{T}}
-    values = VT(undef,n+m+nlb+nub)
+    return UnreducedKKTVector(VT(undef, n + m + nlb + nub), n, m, nlb, nub, ind_lb, ind_ub)
+end
+
+"""
+    UnreducedKKTVector(values::AbstractVector, n, m, nlb, nub, ind_lb, ind_ub)
+
+The KKT vector stored in `values`, a vector of length `n + m + nlb + nub`, which is set to zero.
+"""
+function UnreducedKKTVector(
+        values::VT, n::Int, m::Int, nlb::Int, nub::Int, ind_lb, ind_ub
+    ) where {T, VT <: AbstractVector{T}}
+    length(values) == n + m + nlb + nub ||
+        throw(DimensionMismatch("values of length $(n + m + nlb + nub) expected, got $(length(values))"))
     fill!(values, zero(T))
     # Wrap directly array x to avoid dealing with views
     x = _madnlp_unsafe_wrap(values, n + m) # Primal-Dual
@@ -165,7 +177,17 @@ struct PrimalVector{T, VT<:AbstractVector{T}, VI} <: AbstractKKTVector{T, VT}
 end
 
 function PrimalVector(::Type{VT}, nx::Int, ns::Int, ind_lb, ind_ub) where {T, VT <: AbstractVector{T}}
-    values = VT(undef, nx+ns)
+    return PrimalVector(VT(undef, nx + ns), nx, ns, ind_lb, ind_ub)
+end
+
+"""
+    PrimalVector(values::AbstractVector, nx, ns, ind_lb, ind_ub)
+
+The primal vector stored in `values`, a vector of length `nx + ns`, which is set to zero.
+"""
+function PrimalVector(values::VT, nx::Int, ns::Int, ind_lb, ind_ub) where {T, VT <: AbstractVector{T}}
+    length(values) == nx + ns ||
+        throw(DimensionMismatch("values of length $(nx + ns) expected, got $(length(values))"))
     fill!(values, zero(T))
     x = _madnlp_unsafe_wrap(values, nx)
     s = _madnlp_unsafe_wrap(values, ns, nx + 1)

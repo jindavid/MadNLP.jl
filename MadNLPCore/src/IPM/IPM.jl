@@ -182,26 +182,29 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
     @trace(logger,"Initializing iterative solver.")
     iterator = ipm_opt.iterator(kkt; cnt = cnt, logger = logger, opt = options.iterative_refinement)
 
-    x = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    xl = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    xu = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    zl = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    zu = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    f = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    x_trial = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
+    # The vectors of the solver are allocated with `create_array`, so that the model decides
+    # where they are stored (a batch stores the vectors of its instances side by side).
+    n_kkt = n + m + nlb + nub
+    x = PrimalVector(create_array(cb, n), nx, ns, ind_lb, ind_ub)
+    xl = PrimalVector(create_array(cb, n), nx, ns, ind_lb, ind_ub)
+    xu = PrimalVector(create_array(cb, n), nx, ns, ind_lb, ind_ub)
+    zl = PrimalVector(create_array(cb, n), nx, ns, ind_lb, ind_ub)
+    zu = PrimalVector(create_array(cb, n), nx, ns, ind_lb, ind_ub)
+    f = PrimalVector(create_array(cb, n), nx, ns, ind_lb, ind_ub)
+    x_trial = PrimalVector(create_array(cb, n), nx, ns, ind_lb, ind_ub)
 
-    d = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    p = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w1 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w2 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w3 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w4 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
+    d = UnreducedKKTVector(create_array(cb, n_kkt), n, m, nlb, nub, ind_lb, ind_ub)
+    p = UnreducedKKTVector(create_array(cb, n_kkt), n, m, nlb, nub, ind_lb, ind_ub)
+    _w1 = UnreducedKKTVector(create_array(cb, n_kkt), n, m, nlb, nub, ind_lb, ind_ub)
+    _w2 = UnreducedKKTVector(create_array(cb, n_kkt), n, m, nlb, nub, ind_lb, ind_ub)
+    _w3 = UnreducedKKTVector(create_array(cb, n_kkt), n, m, nlb, nub, ind_lb, ind_ub)
+    _w4 = UnreducedKKTVector(create_array(cb, n_kkt), n, m, nlb, nub, ind_lb, ind_ub)
 
-    jacl = VT(undef,n)
-    c_trial = VT(undef, m)
-    y = VT(undef, m)
-    c = VT(undef, m)
-    rhs = VT(undef, m)
+    jacl = create_array(cb, n)
+    c_trial = create_array(cb, m)
+    y = create_array(cb, m)
+    c = create_array(cb, m)
+    rhs = create_array(cb, m)
 
     c_slk = view(c,cb.ind_ineq)
     x_lr = view(full(x), cb.ind_lb)
@@ -223,7 +226,7 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
 
     inertia_corrector = build_inertia_corrector(
         inertia_correction_method,
-        VT,
+        cb,
         n, m, nlb, nub, ind_lb, ind_ub
     )
 
