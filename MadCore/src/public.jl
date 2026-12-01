@@ -32,6 +32,10 @@ const PUBLIC_NAMES = (
     :factorize!, :factorize_wrapper!, :inertia, :introduce, :is_supported, :LapackOptions,
     :LDLSolver, :LinearFactorization, :LinearSolverException, :LU, :MumpsSolver, :QR,
     :RichardsonIterator, :set_block_structure!, :solve_linear_system!, :SolveException,
+    # Batch linear solvers
+    :AbstractBatchLinearSolver, :add_member!, :BatchMember, :BatchMemberOptions,
+    :BatchMemberSolver, :BatchScheduler, :factorize_members!, :LoopBatchSolver, :request!,
+    :run_tasks!, :solve_members!,
     # Quasi-Newton
     :AbstractHessian, :AbstractQuasiNewton, :BFGS, :BFGSInitStrategy, :create_quasi_newton,
     :DampedBFGS, :ExactHessian, :QuasiNewtonOptions, :SCALAR1, :SCALAR2, :SCALAR3, :SCALAR4,
@@ -39,7 +43,7 @@ const PUBLIC_NAMES = (
     # Sparse matrix tools
     :coo_to_csc, :force_lower_triangular!, :SparseMatrixCOO, :transfer!,
     # Interior-point helpers
-    :AbstractMadNLPSolver, :adjust_boundary!, :batch_size, :coo_to_csc_values!,
+    :AbstractMadNLPSolver, :adjust_boundary!, :batch_size, :coo_to_csc_values!, :foreach_instance,
     :default_sparse_solver,
     :define_solver_accessors, :dual_inf_perturbation!, :finish_aug_solve!, :get_alpha_max,
     :get_alpha_z, :get_average_complementarity, :get_inf_compl, :get_inf_du, :get_inf_pr,

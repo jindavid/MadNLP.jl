@@ -19,3 +19,12 @@ instances(solver::AbstractMadNLPSolver) = (solver,)
 The number of problem instances that `solver` holds.
 """
 batch_size(solver::AbstractMadNLPSolver) = length(instances(solver))
+
+"""
+    foreach_instance(f, solver)
+
+Call `f(instance)` for each instance of `solver`, in the order of [`instances`](@ref). A batch
+may run the calls as tasks whose factorizations and solves run together (see
+[`BatchScheduler`](@ref)); the calls of one instance are in the same order either way.
+"""
+foreach_instance(f, solver) = foreach(f, instances(solver))

@@ -852,3 +852,86 @@ end
     # the models of a batch have one structure
     @test_throws ArgumentError MadNLP.BatchedModels([models[1], nan_objective_model()])
 end
+
+function infeasible_jump_model()
+    m = MadNLPTests.Model()
+    MadNLPTests.@variable(m, x[1:2], start = 1.0)
+    MadNLPTests.@constraint(m, x[1]^2 + x[2]^2 <= 1.0)
+    MadNLPTests.@constraint(m, x[1] + x[2] >= 3.0)
+    MadNLPTests.@objective(m, Min, x[1]^2 - x[2]^2)
+    return MadNLPTests.NLPModelsJuMP.MathOptNLPModel(m)
+end
+
+function nonconvex_jump_model()
+    m = MadNLPTests.Model()
+    MadNLPTests.@variable(m, x[1:2], start = 0.1)
+    MadNLPTests.@constraint(m, x[1]^2 + x[2]^2 <= 2.0)
+    MadNLPTests.@objective(m, Min, -x[1]^2 - 2 * x[2]^2 + x[1])
+    return MadNLPTests.NLPModelsJuMP.MathOptNLPModel(m)
+end
+
+@testset "Batch linear solver" begin
+    # the scheduler runs the requests of its tasks together, once every task waits or has finished
+    scheduler = MadNLP.BatchScheduler()
+    record!(log, items) = push!(log, collect(items))
+    rounds = Vector{Int}[]
+    MadNLP.run_tasks!(scheduler, 1:3) do i
+        foreach(_ -> MadNLP.request!(record!, scheduler, rounds, i), 1:i)
+    end
+    @test sort.(rounds) == [[1, 2, 3], [2, 3], [3]]
+    # one call per kind of request in each round
+    calls = Any[]
+    first!(log, items) = push!(log, (:first, collect(items)))
+    second!(log, items) = push!(log, (:second, collect(items)))
+    MadNLP.run_tasks!(scheduler, 1:2) do i
+        MadNLP.request!(i == 1 ? first! : second!, scheduler, calls, i)
+        MadNLP.request!(i == 1 ? second! : first!, scheduler, calls, i)
+    end
+    @test length(calls) == 4 && Set(calls) == Set([(:first, [1]), (:second, [2]), (:second, [1]), (:first, [2])])
+    # an exception stops the task that raised it; the others finish, then it is rethrown
+    failing!(log, items) = error("failed")
+    finished = Int[]
+    @test_throws ErrorException MadNLP.run_tasks!(scheduler, 1:2) do i
+        i == 1 && MadNLP.request!(failing!, scheduler, nothing, i)
+        push!(finished, i)
+    end
+    @test finished == [2]
+    # outside of run_tasks!, a request runs at once
+    once = Vector{Int}[]
+    MadNLP.request!(record!, scheduler, once, 7)
+    @test once == [[7]]
+
+    # with a batch linear solver, each instance follows its own solve, bit for bit: here with
+    # inertia corrections (nonconvex) and the restoration phase (infeasible)
+    models = [
+        MadNLPTests.HS15Model(; x0 = [1.0, 1.0]), MadNLPTests.HS15Model(; x0 = [-2.0, 1.0]),
+        nonconvex_jump_model(), infeasible_jump_model(),
+    ]
+    # isequal: NaN equals NaN, for the instance whose objective is not finite
+    same(a, b) = a.status == b.status && a.iter == b.iter && isequal(a.objective, b.objective) &&
+        isequal(a.solution, b.solution) && isequal(a.multipliers, b.multipliers)
+    for options in (
+            () -> (;), () -> (; preset = MadNLP.ShiftedPreset), () -> (; preset = MadNLP.CondensedPreset),
+            () -> (; barrier = MadNLP.QualityFunctionUpdate()),
+        )
+        batch = MadNLPBatchSolver(models; batch_linear_solver = MadNLP.LoopBatchSolver, print_level = MadNLP.ERROR, options()...)
+        @test batch.linear_solver isa MadNLP.LoopBatchSolver{Float64}
+        @test length(batch.linear_solver.solvers) >= length(models)
+        results = solve!(batch)
+        @test all(same(result, madnlp(model; print_level = MadNLP.ERROR, options()...)) for (model, result) in zip(models, results))
+    end
+    @test madnlp(models[4]; print_level = MadNLP.ERROR).status == MadNLP.INFEASIBLE_PROBLEM_DETECTED
+    # a member solves a vector or a matrix of right-hand sides as its own solver does
+    A = [4.0 1.0 0.0; 1.0 3.0 1.0; 0.0 1.0 2.0]
+    loop = MadNLP.LoopBatchSolver{Float64}(MadNLP.BatchScheduler())
+    member = MadNLP.add_member!(loop, MadNLP.LapackCPUSolver, A; opt = MadNLP.default_options(MadNLP.LapackCPUSolver))
+    MadNLP.factorize!(member)
+    b = [1.0, 2.0, 3.0]
+    B = [1.0 0.0; 2.0 1.0; 3.0 -1.0]
+    @test MadNLP.solve_linear_system!(member, copy(b)) ≈ A \ b
+    @test MadNLP.solve_linear_system!(member, copy(B)) ≈ A \ B
+    # an exception stops the instance that raised it only
+    mixed = [models[1], nan_objective_model(), models[3]]
+    results = madnlp(mixed; batch_linear_solver = MadNLP.LoopBatchSolver, print_level = MadNLP.ERROR)
+    @test all(same(result, madnlp(model; print_level = MadNLP.ERROR)) for (model, result) in zip(mixed, results))
+end

@@ -264,17 +264,15 @@ function sweep!(solver)
     regular_stage!(direction_stage!, solver)
     regular_stage!(step_stage!, solver)
     regular_stage!(update_stage!, solver)
-    for instance in instances(solver)
-        guarded!(restoration_step!, instance)
-    end
+    foreach_instance(instance -> guarded!(restoration_step!, instance), solver)
     return
 end
 
 # Run `stage!` on each instance in the regular phase whose iteration goes on. An instance whose
 # stage returns a status ends its iteration, and leaves the phase unless that status is REGULAR.
 function regular_stage!(stage!, solver)
-    for instance in instances(solver)
-        (get_status(instance) == REGULAR && !get_cnt(instance).ended) || continue
+    foreach_instance(solver) do instance
+        (get_status(instance) == REGULAR && !get_cnt(instance).ended) || return
         guarded!(instance) do instance
             status = stage!(instance)
             status === nothing || leave_regular!(instance, status)
