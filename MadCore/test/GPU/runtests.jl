@@ -42,6 +42,7 @@ end
         # include("sparsekkt_cuda.jl")
         include("schur_cuda_test.jl")
         include("zero_compile_cuda.jl")
+        include("cudss_batch_cuda.jl")
     end
     if HAS_AMDGPU && AMDGPU.functional()
         test_augmented_transfer(ROCArray, MadCore.LapackROCmSolver)

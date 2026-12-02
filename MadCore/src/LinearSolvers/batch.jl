@@ -254,3 +254,88 @@ is_factorized(batch::LoopBatchSolver, member::BatchMemberSolver) = is_factorized
 analyze!(batch::LoopBatchSolver, member::BatchMemberSolver) = analyze!(batch.solvers[member.index])
 introduce(batch::LoopBatchSolver) =
     isempty(batch.solvers) ? "batch of linear solvers" : "batch of $(introduce(first(batch.solvers)))"
+
+# The batched interface: a batch linear solver that keeps the data of its members in arrays with
+# one column per member also factorizes and solves on these arrays, in one call each.
+
+"""
+    batch_values(batch::AbstractBatchLinearSolver)
+
+The values of the matrices of the members, as the matrix that `batch` factorizes: column `b` is
+the values of the matrix of member `b`, in the order of its nonzeros. It may be the memory of the
+matrices of the members themselves. Once it is taken, no member can be added.
+"""
+function batch_values end
+
+"""
+    factorize_batch!(batch::AbstractBatchLinearSolver, active::AbstractVector{<:Integer}) -> all_ok::Bool
+
+Factorize together the matrices of the members `active` (their indices), with the values in
+[`batch_values`](@ref), and return whether every factorization succeeded. The other members keep
+their factorization. Unlike `factorize_members!`, it does not find out which members failed nor
+the inertia of each: after a failure every member of `active` counts as not factorized, and
+[`batch_inertia`](@ref) gives the sum of the inertias, which is the inertia of a member only if
+it is alone in `active`.
+"""
+function factorize_batch! end
+
+"""
+    batch_inertia(batch::AbstractBatchLinearSolver) -> (num_pos, num_neg)
+
+The numbers of positive and of negative eigenvalues of the matrices of the last
+[`factorize_batch!`](@ref), summed over its members, if it succeeded.
+"""
+function batch_inertia end
+
+"""
+    solve_batch!(batch::AbstractBatchLinearSolver, X::AbstractMatrix, active::AbstractVector{<:Integer}) -> X
+
+Solve together the systems of the members `active` (their indices), factorized before: column
+`b` of `X`, which has one column per member of `batch`, is the right-hand side of member `b` and
+is overwritten with its solution. The other columns are not changed.
+"""
+function solve_batch! end
+
+"""
+    CUDSSBatchSolver{T}(scheduler::BatchScheduler)
+
+The batch linear solver of cuDSS on NVIDIA GPUs, for members with the linear solver
+[`CUDSSSolver`](@ref) whose matrices have one sparsity pattern: they are the matrices of one
+uniform batch of cuDSS, so a factorization or a solve of any number of members can be one call
+of cuDSS. It is the option `batch_linear_solver = CUDSSBatchSolver` of a batch of models on an
+NVIDIA GPU. Implemented in the extension loaded by CUDACore, cuBLAS, cuSOLVER, cuSPARSE and CUDSS.
+
+The options of the members are those of `CUDSSSolver`, the same for all members; the Cholesky
+and the LDLᵀ factorizations are supported, and the options that redo the analysis for one
+matrix are not (`cudss_analysis_each_factorization`, `cudss_reanalyze_on_improve`). cuDSS is set
+up at the first factorization, when all members are known: it analyses and factorizes every
+matrix once then (as with `cudss_deferred_analysis`), and factorizes the members it is asked for
+from then on.
+
+If the values of the matrices of the members lie side by side in one array, member after member,
+cuDSS reads them there; otherwise the values of the members that are factorized are copied to
+an array of the solver. The right-hand sides of a solve are read in place under the same
+condition, when every member is solved.
+
+`factorize_members!` reports the success and the inertia of each member as `CUDSSSolver` does
+for its matrix alone. cuDSS reports them for the matrices of a call together (whether a
+factorization failed, and the sum of the inertias), so:
+
+  - Cholesky: one call if every member succeeds. A call that fails is repeated on the halves of
+    its members, down to the members that failed: at most `1 + 2 f ⌈log₂ k⌉` calls for `f`
+    failures among `k` members, and one host read each.
+  - LDLᵀ: one call for each member, with two host reads, since the sum of the inertias does not
+    tell the inertia of each matrix.
+
+`solve_members!` is one call of cuDSS for each column of the right-hand sides. Members whose
+factorization failed are not solved: their right-hand side is left as it is. Under the batch
+scheduler, where the task of each member works on a stream of its own, the device is
+synchronized before and after each call of cuDSS.
+
+[`batch_values`](@ref), [`factorize_batch!`](@ref), [`batch_inertia`](@ref) and
+[`solve_batch!`](@ref) factorize and solve in one call of cuDSS each, on arrays with one column
+per member, for callers that can tell from the sum of the inertias what they need.
+"""
+abstract type CUDSSBatchSolver{T} <: AbstractBatchLinearSolver{T} end
+backend_package(::Type{<:CUDSSBatchSolver}) = "CUDA and CUDSS"
+_extension_marker(::Type{<:CUDSSBatchSolver}, ::BatchScheduler) = CUDSSBatchSolver

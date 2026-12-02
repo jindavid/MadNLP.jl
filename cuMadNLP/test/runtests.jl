@@ -3,6 +3,7 @@ using Test, cuMadNLP, MadNLPCore, MadCore, CUDA
 @testset "cuMadNLP" begin
     @testset "Exports and extensions" begin
         @test CUDSSSolver === MadCore.CUDSSSolver
+        @test CUDSSBatchSolver === MadCore.CUDSSBatchSolver
         @test LapackCUDASolver === MadCore.LapackCUDASolver
         @test madnlp === MadNLPCore.madnlp
         @test :CUDABackend in names(cuMadNLP)

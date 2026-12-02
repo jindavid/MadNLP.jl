@@ -20,8 +20,8 @@ for name in names(MadNLPCore)
     name === :MadNLPCore && continue
     @eval export $name
 end
-using MadCore: LapackCUDASolver, CUDSSSolver
-export LapackCUDASolver, CUDSSSolver, CUDABackend
+using MadCore: LapackCUDASolver, CUDSSSolver, CUDSSBatchSolver
+export LapackCUDASolver, CUDSSSolver, CUDSSBatchSolver, CUDABackend
 
 include("precompile.jl")
 

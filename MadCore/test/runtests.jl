@@ -11,6 +11,15 @@ using Test, MadCore, SparseArrays, LinearAlgebra
         @test err isa MethodError
         @test occursin("Load MUMPS_seq_jll", sprint(showerror, err))
         @test_throws MethodError MadCore.default_options(MumpsSolver)
+        # CUDA and CUDSS are not test dependencies: the batch linear solver of cuDSS has no constructor
+        err = try
+            MadCore.CUDSSBatchSolver{Float64}(MadCore.BatchScheduler())
+        catch e
+            e
+        end
+        @test err isa MethodError
+        @test occursin("Load CUDA and CUDSS to use CUDSSBatchSolver", sprint(showerror, err))
+        @test MadCore.CUDSSBatchSolver{Float64} <: MadCore.AbstractBatchLinearSolver{Float64}
     end
 
     @testset "LinearSolverBarrier forwards is_factorized" begin
