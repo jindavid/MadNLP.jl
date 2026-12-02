@@ -76,11 +76,13 @@ an `ArgumentError` is thrown if a bound is infinite, a variable fixed or a const
 equality in some instances only.
 
 With batched stages, the stages of the regular iteration that have a batched twin (the
-evaluation of the derivatives with the termination tests, and the update of the iterate) run
-each of their operations once, on the matrices of the storage, for all instances in the regular
-phase, and evaluate `model` through the NLPModels batch API; the instances follow the
-iterations of their own solves, with reductions over the vectors of an instance rounded as the
-reduction over a matrix rounds them. `batch_stages = nothing` runs the stages batched where the
+evaluation of the derivatives with the termination tests, the line search, and the update of
+the iterate) run each of their operations once, on the matrices of the storage, for all
+instances in the regular phase, and evaluate `model` through the NLPModels batch API; the
+instances follow the iterations of their own solves, with reductions over the vectors of an
+instance rounded as the reduction over a matrix rounds them. An instance whose line search
+leaves its ordinary path (the watchdog, a second order correction, a line search that fails)
+runs the line search of one instance. `batch_stages = nothing` runs the stages batched where the
 arrays of `model` are not `Array`s (on a GPU, where each operation is a kernel launch) and the
 options are covered: a `SparseCallback` with a `SparseKKTSystem` or a
 `SparseCondensedKKTSystem` and an exact Hessian (the default options, `ShiftedPreset` and
@@ -114,11 +116,17 @@ foreach_instance(f, batch::MadNLPBatchSolver) =
     batch.linear_solver === nothing ? foreach(f, batch.instances) : run_tasks!(f, batch.scheduler, batch.instances)
 batch_size(batch::MadNLPBatchSolver) = length(batch.instances)
 
-# The evaluate and update stages run batched (batch_ops.jl) where the batch has the workspace of
-# the batched stages; otherwise they loop over the instances, as the other stages do.
+# The evaluate, step and update stages run batched (batch_ops.jl, batch_step.jl) where the batch
+# has the workspace of the batched stages; otherwise they loop over the instances, as the other
+# stages do.
 function regular_stage!(stage!::typeof(evaluate_stage!), batch::MadNLPBatchSolver)
     stages = batch.stages
     stages === nothing ? invoke(regular_stage!, Tuple{Any, Any}, stage!, batch) : batched_evaluate_stage!(batch, stages)
+    return
+end
+function regular_stage!(stage!::typeof(step_stage!), batch::MadNLPBatchSolver)
+    stages = batch.stages
+    stages === nothing ? invoke(regular_stage!, Tuple{Any, Any}, stage!, batch) : batched_step_stage!(batch, stages)
     return
 end
 function regular_stage!(stage!::typeof(update_stage!), batch::MadNLPBatchSolver)

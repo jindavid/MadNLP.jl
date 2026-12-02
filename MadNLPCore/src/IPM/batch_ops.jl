@@ -225,7 +225,10 @@ scalar_row(stages::BatchStages, i::Int) = view(stages.scalars, i:i, :)
 
 # Add the times of the batched operations measured so far to the counters of the instances
 # `targets`, in equal shares.
-const SHARED_TIMES = (:eval_function_time, :eval_grad_time, :eval_jac_time, :eval_hess_time, :convergence_time, :update_time)
+const SHARED_TIMES = (
+    :eval_function_time, :eval_obj_time, :eval_grad_time, :eval_cons_time, :eval_jac_time, :eval_hess_time,
+    :convergence_time, :line_search_time, :update_time,
+)
 function share_times!(stages::BatchStages, instances, targets = stages.active)
     isempty(targets) && return
     for field in SHARED_TIMES
