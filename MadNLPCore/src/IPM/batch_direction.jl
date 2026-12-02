@@ -2,9 +2,9 @@
 #
 # The twin of `direction_stage!` (solver.jl) for a batch with batched stages whose instances
 # share a batch linear solver. The barrier update and the setup of the step (the diagonal and
-# the right-hand side of the KKT system) still run instance by instance, with the functions of
-# one instance. The inertia correction, with its factorizations, its solves and their iterative
-# refinement, runs for all instances together, in rounds:
+# the right-hand side of the KKT system) run for all instances together (batch_barrier.jl).
+# The inertia correction, with its factorizations, its solves and their iterative refinement,
+# runs for all instances together, in rounds:
 # - a round regularizes, builds and factorizes the KKT matrices of the instances that wait for
 #   a factorization (one batched factorization), tests their inertias, solves the systems of
 #   those with the correct inertia by iterative refinement (one batched solve and one batched
@@ -72,7 +72,11 @@ The batched operations of the direction stages of a batch so far: the calls of t
 linear solver (`factorizations` of `factorize_batch!`, `member_factorizations` of the fallback
 on `factorize_members!`, `solves` of `solve_batch!`), the `products` with the KKT matrices, the
 `reads` of reductions from the device, and the `rounds` of the inertia corrections. None grows
-with the number of instances of a round.
+with the number of instances of a round. And the instances that ran the start of the stage
+with the functions of one instance, stage after stage: `barrier_fallbacks` for the barrier
+update (`_update_barrier_parameter!`) and `setup_fallbacks` for the setup of the step, which
+have batched twins (batch_barrier.jl) where the batch has their workspace and the barrier
+rule is covered.
 """
 mutable struct DirectionCalls
     rounds::Int
@@ -81,7 +85,10 @@ mutable struct DirectionCalls
     solves::Int
     products::Int
     reads::Int
+    barrier_fallbacks::Int
+    setup_fallbacks::Int
 end
+DirectionCalls() = DirectionCalls(0, 0, 0, 0, 0, 0, 0, 0)
 
 """
     DirectionWork
@@ -317,7 +324,7 @@ function create_direction_work(batch, stages::BatchStages{T}) where {T}
         MadCore.BatchMemberSolver[batch_member(get_kkt(i).linear_solver) for i in instances],
         Int[], Int[], Int[], Int[], Int[], Int[],
         MadNLPCounters(start_time = _now(), timer = create_timer(typeof(storage.like))),
-        Ref{Any}(nothing), DirectionCalls(0, 0, 0, 0, 0, 0),
+        Ref{Any}(nothing), DirectionCalls(),
     )
 end
 
@@ -410,34 +417,20 @@ function regular_stage!(stage!::typeof(direction_stage!), batch::MadNLPBatchSolv
     return
 end
 
-# The twin of `direction_stage!`: the barrier parameter and the setup of the step of each
-# instance, then the inertia correction of all of them.
-function batched_direction_stage!(batch, stages::BatchStages, work::DirectionWork{T}) where {T}
+# The twin of `direction_stage!`: the barrier parameters and the setup of the steps of the
+# instances (batch_barrier.jl), then their inertia correction.
+function batched_direction_stage!(batch, stages::BatchStages, work::DirectionWork)
     instances, st = batch.instances, work.state
     _reset_regions!(work.cnt)
     fill!(st.alive, false)
     empty!(work.entered)
-    # Instance by instance, with the functions of one instance. The quality-function barrier
-    # rule solves with the last factorization of the instance, through its member of the batch
-    # linear solver.
     for (b, instance) in enumerate(instances)
         (get_status(instance) == REGULAR && !get_cnt(instance).ended) || continue
         st.alive[b] = true
-        guard!(work, instances, b) do instance
-            cnt = get_cnt(instance)
-            sc = get_sc(get_zl_r(instance), get_zu_r(instance), T(get_opt(instance).s_max))
-            @phase_region cnt :barrier_time _update_barrier_parameter!(instance, sc)
-            @trace(get_logger(instance), "Computing the Newton step.")
-            @phase_region cnt :step_setup_time begin
-                set_aug_diagonal!(get_kkt(instance), instance)
-                set_aug_rhs!(instance, get_kkt(instance), get_c(instance), get_mu(instance))
-                dual_inf_perturbation!(
-                    primal(get_p(instance)), get_ind_llb(instance), get_ind_uub(instance), get_mu(instance), get_opt(instance).kappa_d,
-                )
-            end
-            push!(work.entered, b)
-        end
+        push!(work.entered, b)
     end
+    # the instances that an exception stops leave `work.entered`
+    batched_direction_setup!(batch, stages, work)
     if !isempty(work.entered)
         @phase_region work.cnt :inertia_time batched_inertia_correction!(batch, stages, work)
         share_direction_times!(work, instances)
@@ -453,8 +446,8 @@ end
 # Add the times of the batched operations of the stage to the counters of its instances, in
 # equal shares.
 const DIRECTION_TIMES = (
-    :inertia_time, :linear_solver_time, :build_kkt_time, :symbolic_time, :factorization_time, :solve_time,
-    :triangular_solve_time, :kkt_mul_time,
+    :barrier_time, :step_setup_time, :inertia_time, :linear_solver_time, :build_kkt_time, :symbolic_time,
+    :factorization_time, :solve_time, :triangular_solve_time, :kkt_mul_time,
 )
 function share_direction_times!(work::DirectionWork, instances)
     timer_flush!(work.cnt.timer, work.cnt)
@@ -867,19 +860,24 @@ function batched_accurate_solve!(batch, stages::BatchStages, work::DirectionWork
     return
 end
 
+# The scaling of the scaled factorization of the instances of a round, which were factorized
+# together: one of its two vectors; `nothing` if the linear solvers factorize the KKT matrix
+# itself.
+round_scaling(work::DirectionWork) = work.scaling === nothing ? nothing : work.scaling.arrays.d[work.scaling.current[]]
+
 # solve_linear_system! of the linear solvers of the instances of the operation, for the
 # right-hand sides `x` (some rows of a KKT vector): one solve of the batch linear solver, in its
-# right-hand sides, with the scaling of the scaled factorization.
-function batched_linear_solve!(batch, stages::BatchStages, work::DirectionWork, x::AbstractMatrix)
-    instances, mask, sc = batch.instances, stages.mask, work.scaling
+# right-hand sides, with the scaling `scaling` of the scaled factorization of each instance.
+function batched_linear_solve!(batch, stages::BatchStages, work::DirectionWork, x::AbstractMatrix, scaling = round_scaling(work))
+    instances, mask = batch.instances, stages.mask
     for b in stages.active
         counts_solves(get_kkt(instances[b]).linear_solver) && (get_cnt(instances[b]).triangular_solve_cnt += 1)
     end
     @timed_region work.cnt :triangular_solve_time begin
-        if sc === nothing
+        if scaling === nothing
             work.rhs .= masked.(mask, x, work.rhs)
         else
-            work.rhs .= masked_product.(mask, x, sc.arrays.d[sc.current[]], work.rhs)
+            work.rhs .= masked_product.(mask, x, scaling, work.rhs)
         end
         work.calls.solves += 1
         try
@@ -887,10 +885,10 @@ function batched_linear_solve!(batch, stages::BatchStages, work::DirectionWork, 
         catch e
             fail!(work, instances, stages.active, e)
         end
-        if sc === nothing
+        if scaling === nothing
             x .= masked.(mask, work.rhs, x)
         else
-            x .= masked_product.(mask, work.rhs, sc.arrays.d[sc.current[]], x)
+            x .= masked_product.(mask, work.rhs, scaling, x)
         end
     end
     for b in stages.active
@@ -930,21 +928,27 @@ function batched_finish_aug_solve!(stages::BatchStages, work::DirectionWork, v)
     return
 end
 
-# solve_kkt! of the two KKT systems, for the KKT vector with the parts `v`
-function batched_solve_kkt!(kkt::SparseKKTSystem, batch, stages::BatchStages, work::DirectionWork, v)
+# solve_kkt! of the two KKT systems, for the KKT vector with the parts `v`, with the last
+# factorization of each instance of the operation, whose scaling is `scaling` (that of the
+# instances of a round, unless the caller knows the scaling of each instance)
+function batched_solve_kkt!(
+        kkt::SparseKKTSystem, batch, stages::BatchStages, work::DirectionWork, v, scaling = round_scaling(work),
+    )
     batched_reduce_rhs!(stages, work, v)
-    batched_linear_solve!(batch, stages, work, v.primal_dual)
+    batched_linear_solve!(batch, stages, work, v.primal_dual, scaling)
     batched_finish_aug_solve!(stages, work, v)
     return
 end
-function batched_solve_kkt!(kkt::SparseCondensedKKTSystem{T}, batch, stages::BatchStages, work::DirectionWork, v) where {T}
+function batched_solve_kkt!(
+        kkt::SparseCondensedKKTSystem{T}, batch, stages::BatchStages, work::DirectionWork, v, scaling = round_scaling(work),
+    ) where {T}
     a, mask, pattern = work.arrays, stages.mask, work.pattern
     m, ns = size(kkt.jt_csc, 2), length(kkt.ind_ineq)
     batched_reduce_rhs!(stages, work, v)
     if ns == m
         isempty(a.buffer) || (a.buffer .= folded_rhs.(mask, a.diag_buffer, v.dual, v.slack, a.slack_diag, a.buffer))
         MadCore.batch_mul!(v.variable, pattern.jt, a.jac_nz, a.buffer, mask, one(T), one(T))
-        batched_linear_solve!(batch, stages, work, v.variable)
+        batched_linear_solve!(batch, stages, work, v.variable, scaling)
         MadCore.batch_adjoint_mul!(a.buffer2, pattern.jt_adjoint, a.jac_nz, v.variable, mask, true, false)
         if !isempty(a.buffer)
             v.dual .= unfolded_dual.(mask, a.buffer, a.diag_buffer, a.buffer2, v.dual)
@@ -957,7 +961,7 @@ function batched_solve_kkt!(kkt::SparseCondensedKKTSystem{T}, batch, stages::Bat
         isempty(a.buffer_ineq) || (a.buffer_ineq .= folded_slack.(mask, a.buffer_ineq, v.slack, a.slack_diag))
         a.buffer3 .= masked_product.(mask, a.diag_buffer, a.buffer, a.buffer3)
         MadCore.batch_mul!(v.variable, pattern.jt, a.jac_nz, a.buffer3, mask, one(T), one(T))
-        batched_linear_solve!(batch, stages, work, v.variable)
+        batched_linear_solve!(batch, stages, work, v.variable, scaling)
         # the multipliers of the condensed rows, then the slacks
         MadCore.batch_adjoint_mul!(a.buffer2, pattern.jt_adjoint, a.jac_nz, v.variable, mask, true, false)
         v.dual .= condensed_dual.(mask, a.diag_buffer, a.buffer2, a.buffer, v.dual)

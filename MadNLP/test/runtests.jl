@@ -52,6 +52,7 @@ import SparseArrays: sparse
         include("gpu_kernels_test.jl")
         # with the kernels of the GPU extension, and the models of madnlp_test.jl
         include("batch_direction_test.jl")
+        include("batch_barrier_test.jl")
         # MKL Pardiso was not tested in CI before; enable once its tests pass.
         # include("pardiso_test.jl")
     end
