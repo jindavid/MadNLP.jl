@@ -60,7 +60,8 @@ function get_inf_pr_orig(solver::AbstractMadNLPSolver{T}) where {T}
 end
 # The convergence test uses this measure in place of the slack residual; the filter and the
 # barrier sub-problem keep the slack residual.
-get_inf_total(solver::AbstractMadNLPSolver) = max(get_inf_pr_orig(solver), get_inf_du(solver), get_inf_compl(solver))
+get_inf_total(solver::AbstractMadNLPSolver) = get_inf_total(solver, get_inf_pr_orig(solver))
+get_inf_total(solver::AbstractMadNLPSolver, inf_pr_orig) = max(inf_pr_orig, get_inf_du(solver), get_inf_compl(solver))
 
 function set_initial_rhs!(solver::AbstractMadNLPSolver{T}, kkt::AbstractKKTSystem) where T
     f = primal(get_f(solver))
@@ -84,7 +85,9 @@ watchdog_active(solver::AbstractMadNLPSolver) =
 get_theta(solver::AbstractMadNLPSolver) = get_theta(get_c(solver))
 get_varphi(solver::AbstractMadNLPSolver) = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
 
-function print_iter(solver::MadNLPSolver; is_resto=false)
+# `inf_pr_orig` is the primal infeasibility of the convergence test (get_inf_pr_orig) of the
+# iterate, where it is known (a batch has computed it for all its instances).
+function print_iter(solver::MadNLPSolver, inf_pr_orig = nothing; is_resto = false)
     obj_scale = get_cb(solver).obj_scale[]
     mod(get_cnt(solver).k,10)==0&& @info(get_logger(solver),@sprintf(
         "iter    objective    inf_pr   inf_du inf_compl lg(mu) lg(rg) alpha_pr ir ls"))
@@ -96,7 +99,7 @@ function print_iter(solver::MadNLPSolver; is_resto=false)
         mu = log10(RR.mu_R)
     else
         inf_du = get_inf_du(solver)
-        inf_pr = get_inf_pr_orig(solver)
+        inf_pr = inf_pr_orig === nothing ? get_inf_pr_orig(solver) : inf_pr_orig
         inf_compl = get_inf_compl(solver)
         mu = log10(get_mu(solver))
     end

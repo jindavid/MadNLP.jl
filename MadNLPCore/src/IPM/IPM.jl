@@ -258,4 +258,5 @@ end
 
 include("line_search.jl")
 include("solver.jl")
+include("batch_ops.jl")
 include("batch.jl")

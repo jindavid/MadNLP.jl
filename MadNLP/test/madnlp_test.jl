@@ -1037,6 +1037,16 @@ end
         in_coo = hasproperty(batch.instances[1].kkt, :aug_raw) # the diagonals are parts of the values of the KKT matrix
         @test MadNLP.batch_array(storage, batch.instances[1].kkt.du_diag) isa (in_coo ? SubArray : Matrix{Float64})
         models === dense || @test MadNLP.batch_array(storage, batch.instances[1].kkt.aug_com.nzval) isa Matrix{Float64}
+        # a view of a vector by indices is the view of the rows of its matrix at these indices,
+        # of a whole vector (x_lr in the primal vector) or of a part of one (dx_lr in the step)
+        for rows in (s -> s.x_lr, s -> s.zu_r, s -> s.dx_lr)
+            A = MadNLP.batch_array(storage, rows(batch.instances[1]))
+            @test A isa SubArray && size(A) == (length(rows(batch.instances[1])), B)
+            for (b, instance) in enumerate(batch.instances)
+                A[:, b] .= 200.0 .+ b .+ (1:size(A, 1))
+                @test rows(instance) == 200.0 .+ b .+ (1:size(A, 1))
+            end
+        end
         # only the vectors of the first instance that are in the storage have a matrix
         @test_throws ArgumentError MadNLP.batch_array(storage, batch.instances[2].y)
         @test_throws ArgumentError MadNLP.batch_array(storage, zeros(2))
@@ -1118,5 +1128,354 @@ end
     y1 = MadNLP.get_y(stored.instances[1])
     @test size(MadNLP.batch_array(stored.storage, y1)) == (length(y1), 3)
     @test_throws ArgumentError MadNLP.batch_array(stored.storage, view(y1, 1:1:2))
-    @test_throws ArgumentError MadNLP.batch_array(stored.storage, view(y1, [1, 2]))
+    # a view by indices gives the rows of the matrix at these indices
+    @test MadNLP.batch_array(stored.storage, view(y1, [2, 1])) == MadNLP.batch_array(stored.storage, y1)[[2, 1], :]
+end
+
+# x1 x2 / (x1^2 + x2^2) is NaN at the origin: an instance that starts there fails. With `c = 3`
+# the constraints have no common point: the instance goes to the restoration phase.
+function masked_jump_model(c, x0)
+    m = MadNLPTests.Model()
+    MadNLPTests.@variable(m, x[i = 1:2], start = x0[i])
+    MadNLPTests.@constraint(m, x[1]^2 + x[2]^2 <= 1.0)
+    MadNLPTests.@constraint(m, x[1] + x[2] >= c)
+    MadNLPTests.@objective(m, Min, x[1]^2 - x[2]^2 + 0.1 * x[1] * x[2] / (x[1]^2 + x[2]^2))
+    return MadNLPTests.NLPModelsJuMP.MathOptNLPModel(m)
+end
+
+# A maximization problem with a fixed variable.
+function fixed_max_jump_model(x0)
+    m = MadNLPTests.Model()
+    MadNLPTests.@variable(m, -2 <= x[i = 1:4] <= 2, start = x0[i])
+    MadNLPTests.fix(x[2], 0.7; force = true)
+    MadNLPTests.@constraint(m, x[1]^2 + x[2] * x[3] + x[4] <= 2.0)
+    MadNLPTests.@constraint(m, x[1] * x[4] + x[3] == 0.5)
+    MadNLPTests.@objective(m, Max, x[1] * x[2] - (x[1] - 1)^2 - x[2] * x[3]^2 - (x[4] - 0.3)^4)
+    return MadNLPTests.NLPModelsJuMP.MathOptNLPModel(m)
+end
+
+# A problem without inequality: with bounds, with an equality constraint, or with neither.
+function small_jump_model(x0; bounds::Bool = false, equality::Bool = false)
+    m = MadNLPTests.Model()
+    if bounds
+        MadNLPTests.@variable(m, 0.5 <= x[i = 1:3] <= 4, start = x0[i])
+    else
+        MadNLPTests.@variable(m, x[i = 1:3], start = x0[i])
+    end
+    equality && MadNLPTests.@constraint(m, x[1] + x[2]^2 + x[3] == 2.0)
+    MadNLPTests.@objective(m, Min, (x[1] - 1)^2 + (x[2] - 2)^4 + x[1] * x[2] + (x[3] + x[1])^2)
+    return MadNLPTests.NLPModelsJuMP.MathOptNLPModel(m)
+end
+
+# A model whose Hessian evaluation throws once `fail[]` is set.
+struct FailingHessianModel{T, M <: NLPModels.AbstractNLPModel{T, Vector{T}}} <: NLPModels.AbstractNLPModel{T, Vector{T}}
+    inner::M
+    meta::NLPModels.NLPModelMeta{T, Vector{T}}
+    counters::NLPModels.Counters
+    fail::Base.RefValue{Bool}
+end
+FailingHessianModel(inner) = FailingHessianModel(inner, inner.meta, NLPModels.Counters(), Ref(false))
+NLPModels.obj(m::FailingHessianModel, x::AbstractVector) = NLPModels.obj(m.inner, x)
+NLPModels.grad!(m::FailingHessianModel, x::AbstractVector, g::AbstractVector) = NLPModels.grad!(m.inner, x, g)
+NLPModels.cons!(m::FailingHessianModel, x::AbstractVector, c::AbstractVector) = NLPModels.cons!(m.inner, x, c)
+NLPModels.jac_structure!(m::FailingHessianModel, I::AbstractVector{T}, J::AbstractVector{T}) where {T} =
+    NLPModels.jac_structure!(m.inner, I, J)
+NLPModels.jac_coord!(m::FailingHessianModel, x::AbstractVector, J::AbstractVector) = NLPModels.jac_coord!(m.inner, x, J)
+NLPModels.hess_structure!(m::FailingHessianModel, I::AbstractVector{T}, J::AbstractVector{T}) where {T} =
+    NLPModels.hess_structure!(m.inner, I, J)
+function NLPModels.hess_coord!(m::FailingHessianModel{T}, x, y, H::AbstractVector; obj_weight = one(T)) where {T}
+    m.fail[] && error("the Hessian of this model is not available")
+    return NLPModels.hess_coord!(m.inner, x, y, H; obj_weight)
+end
+
+using LinearAlgebra: axpy!, norm
+using Random: MersenneTwister
+
+# The callback of the instances of a batch: records the instance and the iteration of each
+# call, and returns `continues(instance, iteration)`. One type for all functions `continues`, so
+# that the solvers of the instances are compiled once.
+struct InstanceCallback <: MadNLP.AbstractUserCallback
+    calls::Vector{Tuple{Int, Int}}
+    continues::Function
+end
+function (cb::InstanceCallback)(solver::MadNLP.AbstractMadNLPSolver, mode)
+    push!(cb.calls, (solver.nlp.index, solver.cnt.k))
+    return cb.continues(solver.nlp.index, solver.cnt.k)::Bool
+end
+
+@testset "Batched stages" begin
+    # The batched stages run the operations of the stages of one instance on the matrices of the
+    # storage. On `Array`s their elementwise operations and their maxima over the rows give the
+    # results of the loop over the instances bit for bit, so the tests compare with `isequal`
+    # (NaN equals NaN, 0.0 differs from -0.0). Two operations of one instance are BLAS calls:
+    # - the step of the constraint multipliers, an `axpy!` that no broadcast reproduces on every
+    #   processor (BLAS rounds its vectorized part, or all of it, with fused multiply-adds): on
+    #   `Array`s the batched stage calls `axpy!` on the columns, and the broadcast for other
+    #   arrays is tested apart below;
+    # - the 1-norms of the multipliers in `get_sd` and `get_sc`, sums that the reduction over
+    #   the rows of a matrix adds in another order than `norm(v, 1)`. They scale `inf_du` and
+    #   `inf_compl` when the multipliers are larger than `s_max` on average: these two scalars
+    #   are compared within the rounding of the sums (`scaled` below), and the sums are tested
+    #   apart below.
+    same(a, b) = a.status == b.status && a.iter == b.iter && isequal(a.objective, b.objective) &&
+        isequal(a.solution, b.solution) && isequal(a.multipliers, b.multipliers)
+    counts(cnt) = (cnt.k, cnt.con_jac_cnt, cnt.lag_hess_cnt, cnt.obj_grad_cnt, cnt.obj_cnt, cnt.con_cnt, cnt.acceptable_cnt)
+    started(model, x0) = (model.meta.x0 .= x0; model)
+    presets = ((;), (; preset = MadNLP.ShiftedPreset), (; preset = MadNLP.CondensedPreset))
+    quiet = (; print_level = MadNLP.ERROR)
+    hs15 = [MadNLPTests.HS15Model(; x0 = x0, dense = false) for x0 in ([1.0, 1.0], [-2.0, 1.0], [0.5, 3.0])]
+    # instances with inertia corrections (nonconvex) and with the restoration phase (infeasible)
+    nonconvex = [started(nonconvex_jump_model(), x0) for x0 in ([0.1, 0.1], [0.5, -0.3], [-0.2, 0.4])]
+    infeasible = [started(infeasible_jump_model(), x0) for x0 in ([1.0, 1.0], [0.5, 2.0], [2.0, 0.5])]
+    # a maximization problem with a fixed variable, and a larger problem with one
+    fixed_max = [fixed_max_jump_model(x0) for x0 in ([0.5, 0.5, 0.5, 0.5], [1.5, 0.0, -1.0, 0.2], [-1.0, 0.0, 1.0, 1.0])]
+    chain = [
+        started(MadNLP.PrecompileChainModel(100, Float64[]; fixed = true), 0.5 .+ a .* sin.(1:100))
+            for a in (0.0, 0.3, 0.45, -0.2)
+    ]
+    # instances that finish at different iterations, one in the restoration phase, one that
+    # fails at its starting point
+    mixed = [
+        masked_jump_model(c, x0) for (c, x0) in
+            ((0.5, [1.0, 1.0]), (0.5, [0.6, 0.2]), (3.0, [1.0, 1.0]), (0.5, [0.0, 0.0]), (0.5, [30.0, -20.0]))
+    ]
+    families = (hs15, nonconvex, infeasible, fixed_max, chain, mixed)
+
+    # End to end: the instances of a batch with batched stages follow the solves of the batch
+    # that loops over its instances, and their own solves.
+    for models in families, options in presets
+        bm = MadNLP.BatchedModels(models)
+        batched = MadNLPBatchSolver(bm; batch_stages = true, quiet..., options...)
+        @test batched.stages isa MadNLP.BatchStages
+        @test MadNLPBatchSolver(bm; batch_stages = false, quiet..., options...).stages === nothing
+        handler = batched.instances[1].cb.fixed_handler
+        @test (handler isa MadNLP.MakeParameter) == (models === fixed_max || models === chain)
+        results = madnlp(bm; batch_stages = true, quiet..., options...)
+        looped = madnlp(bm; batch_stages = false, quiet..., options...)
+        singles = [madnlp(model; quiet..., options...) for model in models]
+        @test all(splat(same), zip(results, looped))
+        @test all(splat(same), zip(results, singles))
+        @test all(counts(r.counters) == counts(l.counters) == counts(s.counters) for (r, l, s) in zip(results, looped, singles))
+    end
+    # without constraints, bounds or inequalities: some vectors of the instances are empty
+    for kind in ((;), (; bounds = true), (; equality = true)), options in presets[[1, 3]]
+        models = [small_jump_model(x0; kind...) for x0 in ([0.0, 0.0, 0.0], [3.0, -1.0, 2.0], [1.0, 1.0, 1.0])]
+        results = madnlp(MadNLP.BatchedModels(models); batch_stages = true, quiet..., options...)
+        @test all(same(result, madnlp(model; quiet..., options...)) for (model, result) in zip(models, results))
+        @test all(r -> r.status == MadNLP.SOLVE_SUCCEEDED, results)
+    end
+    @test any(r -> r.status == MadNLP.INFEASIBLE_PROBLEM_DETECTED, madnlp(MadNLP.BatchedModels(mixed); batch_stages = true, quiet...))
+    @test any(r -> r.status in (MadNLP.INVALID_NUMBER_OBJECTIVE, MadNLP.INVALID_NUMBER_GRADIENT), madnlp(MadNLP.BatchedModels(mixed); batch_stages = true, quiet...))
+    # with a batch linear solver, and with the other treatments of the fixed variables and of
+    # the equality constraints (those of the condensed KKT system without its preset)
+    for options in (
+            (; batch_linear_solver = MadNLP.LoopBatchSolver), (; fixed_variable_treatment = MadNLP.RelaxBound),
+            (; kkt_system = MadNLP.SparseCondensedKKTSystem),
+            (; barrier = MadNLP.MonotoneUpdate(), preset = MadNLP.CondensedPreset), (; nlp_scaling = false),
+            (; jacobian_constant = true, hessian_constant = true, max_iter = 20),
+        )
+        results = madnlp(MadNLP.BatchedModels(fixed_max); batch_stages = true, quiet..., options...)
+        @test all(splat(same), zip(results, madnlp(MadNLP.BatchedModels(fixed_max); batch_stages = false, quiet..., options...)))
+    end
+
+    # Stage by stage: after every sweep, the vectors and the scalars of the instances of the
+    # batch with batched stages are those of the batch that loops over its instances.
+    state(s) = (s.status, s.cnt.k, s.mu, s.tau, s.alpha, s.alpha_z, s.inf_pr, s.obj_val, counts(s.cnt)...)
+    # inf_du and inf_compl: equal up to the rounding of the sums of sd and sc, of at most
+    # length(y) + nlb + nub terms
+    scaled(a, b) = all(
+        isapprox(x, y; rtol = (a.m + a.nlb + a.nub) * eps(), nans = true) for (x, y) in ((a.inf_du, b.inf_du), (a.inf_compl, b.inf_compl))
+    )
+    start_all!(batch) = foreach(instance -> (MadNLP._reset_regions!(instance.cnt); MadNLP.guarded!(MadNLP.start!, instance)), batch.instances)
+    for models in families, options in presets
+        bm = MadNLP.BatchedModels(models)
+        batched = MadNLPBatchSolver(bm; batch_stages = true, quiet..., options...)
+        looped = MadNLPBatchSolver(bm; batch_stages = false, quiet..., options...)
+        slots, reference = batched.storage.slots, looped.storage.slots
+        # the two batches are built alike: the entries that their construction leaves undefined are made equal
+        foreach(copyto!, reference, slots)
+        start_all!(batched)
+        start_all!(looped)
+        @test all(splat(isequal), zip(slots, reference))
+        sweeps, vectors_differ, scalars_differ, shared = 0, 0, 0, true
+        while any(MadNLP.is_running, looped.instances)
+            # the instances whose Jacobian this sweep evaluates, and the time of their evaluations
+            regular = [b for (b, s) in enumerate(batched.instances) if s.status == MadNLP.REGULAR && s.cnt.k > 0]
+            times = [batched.instances[b].cnt.eval_jac_time for b in regular]
+            MadNLP.sweep!(batched)
+            MadNLP.sweep!(looped)
+            sweeps += 1
+            # the time of a batched operation is shared between its instances (those that then
+            # enter the restoration phase evaluate their Jacobian again)
+            shares = [batched.instances[b].cnt.eval_jac_time - t for (b, t) in zip(regular, times)]
+            shared &= all(>(0), shares)
+            still = [share for (b, share) in zip(regular, shares) if batched.instances[b].cnt.restoration_cnt == 0]
+            shared &= all(share -> isapprox(share, first(still); rtol = 1.0e-6), still)
+            # the first sweep at which they differ, if any
+            vectors_differ == 0 && !all(splat(isequal), zip(slots, reference)) && (vectors_differ = sweeps)
+            scalars_differ == 0 && !all(isequal(state(a), state(b)) && scaled(a, b) for (a, b) in zip(batched.instances, looped.instances)) &&
+                (scalars_differ = sweeps)
+        end
+        @test sweeps > 1 && !any(MadNLP.is_running, batched.instances)
+        @test vectors_differ == 0
+        @test scalars_differ == 0
+        @test shared
+    end
+
+    # Masking: a batched stage leaves the vectors of the instances that it does not run as they
+    # are (instances that have finished, that failed, or that are in the restoration phase).
+    for options in presets
+        batch = MadNLPBatchSolver(MadNLP.BatchedModels(mixed); batch_stages = true, quiet..., options...)
+        B = length(mixed)
+        columns(instances) = [reshape(slot, :, B)[:, b] for slot in batch.storage.slots, b in instances]
+        start_all!(batch)
+        untouched, checked, in_restoration = true, 0, false
+        while any(MadNLP.is_running, batch.instances)
+            # the stages of sweep!
+            foreach(instance -> instance.cnt.ended = false, batch.instances)
+            for stage! in (MadNLP.evaluate_stage!, MadNLP.direction_stage!, MadNLP.step_stage!, MadNLP.update_stage!)
+                if stage! in (MadNLP.evaluate_stage!, MadNLP.update_stage!)
+                    idle = [b for (b, s) in enumerate(batch.instances) if !(s.status == MadNLP.REGULAR && !s.cnt.ended)]
+                    in_restoration |= any(b -> batch.instances[b].status in (MadNLP.RESTORE, MadNLP.ROBUST), idle)
+                    before = columns(idle)
+                    MadNLP.regular_stage!(stage!, batch)
+                    untouched &= isequal(columns(idle), before)
+                    checked += length(idle)
+                else
+                    MadNLP.regular_stage!(stage!, batch)
+                end
+            end
+            MadNLP.foreach_instance(instance -> MadNLP.guarded!(MadNLP.restoration_step!, instance), batch)
+        end
+        @test untouched && checked > 0 && in_restoration
+        statuses = [instance.status for instance in batch.instances]
+        @test statuses == [madnlp(model; quiet..., options...).status for model in mixed]
+        @test statuses[3] == MadNLP.INFEASIBLE_PROBLEM_DETECTED
+        @test statuses[4] in (MadNLP.INVALID_NUMBER_OBJECTIVE, MadNLP.INVALID_NUMBER_GRADIENT)
+        @test length(unique(instance.cnt.k for instance in batch.instances)) > 2
+    end
+
+    # The intermediate callback of each instance is called at the iterations of its own solve,
+    # and stops that instance only.
+    for options in presets[[1, 3]]
+        logs = map((true, false)) do batch_stages
+            callback = InstanceCallback(Tuple{Int, Int}[], (b, k) -> !(b == 2 && k == 3))
+            results = madnlp(MadNLP.BatchedModels(hs15); batch_stages, intermediate_callback = callback, quiet..., options...)
+            callback.calls, results
+        end
+        @test sort(logs[1][1]) == sort(logs[2][1])
+        @test all(splat(same), zip(logs[1][2], logs[2][2]))
+        @test logs[1][2][2].status == MadNLP.USER_REQUESTED_STOP && logs[1][2][2].iter == 3
+        @test logs[1][2][1].status == MadNLP.SOLVE_SUCCEEDED
+    end
+
+    # An exception raised by an evaluation of the batch model stops the instance that raises it
+    # only: the instances are then evaluated one by one, as in the loop over the instances.
+    for options in presets[[1, 3]]
+        outcomes = map((true, false)) do batch_stages
+            models = [FailingHessianModel(MadNLPTests.HS15Model(; x0 = x0, dense = false)) for x0 in ([1.0, 1.0], [-2.0, 1.0], [0.5, 3.0])]
+            callback = InstanceCallback(Tuple{Int, Int}[], (b, k) -> (b == 2 && k == 2 && (models[2].fail[] = true); true))
+            batch = MadNLPBatchSolver(
+                MadNLP.BatchedModels(models); batch_stages, intermediate_callback = callback, rethrow_error = false, quiet..., options...,
+            )
+            results = solve!(batch)
+            results, [counts(instance.cnt) for instance in batch.instances]
+        end
+        @test all(splat(same), zip(outcomes[1][1], outcomes[2][1]))
+        @test outcomes[1][2] == outcomes[2][2]
+        @test [r.status for r in outcomes[1][1]] == [MadNLP.SOLVE_SUCCEEDED, MadNLP.INTERNAL_ERROR, MadNLP.SOLVE_SUCCEEDED]
+        @test outcomes[1][1][2].iter == 2
+    end
+
+    # A batch model that is evaluated through the batch API only: its instances evaluate the
+    # batch with the points of the other instances at their starting points, and the batched
+    # stages evaluate it at the iterates of all instances.
+    for (models, options) in ((hs15, presets[1]), (hs15, presets[2]), (hs15, presets[3]), (nonconvex, presets[3]), (infeasible, presets[1]))
+        fm = ForwardingBatchModel(MadNLP.BatchedModels(models))
+        batch = MadNLPBatchSolver(fm; batch_stages = true, quiet..., options...)
+        @test batch.stages !== nothing && all(instance.nlp.inner isa MadNLP.BatchColumnModel for instance in batch.instances)
+        results = solve!(batch)
+        @test all(same(result, madnlp(model; quiet..., options...)) for (model, result) in zip(models, results))
+        @test all(splat(same), zip(results, madnlp(fm; batch_stages = false, quiet..., options...)))
+        @test batch.instances[1].nlp.inner.scratch.x == fm.meta.x0
+    end
+
+    # The stages run batched by default on arrays that are not `Array`s only, and for the options
+    # that the batched stages cover: otherwise the batch loops over its instances, and
+    # `batch_stages = true` is an error.
+    dense = [MadNLPTests.HS15Model(; x0 = x0) for x0 in ([1.0, 1.0], [-2.0, 1.0], [0.5, 3.0])]
+    @test MadNLPBatchSolver(MadNLP.BatchedModels(hs15); quiet...).stages === nothing
+    @test MadNLPBatchSolver(MadNLP.BatchedModels(dense); quiet...).stages === nothing
+    @test all(r -> r.status == MadNLP.SOLVE_SUCCEEDED, madnlp(MadNLP.BatchedModels(dense); batch_stages = nothing, quiet...))
+    @test_throws ArgumentError MadNLPBatchSolver(MadNLP.BatchedModels(dense); batch_stages = true, quiet...)
+    @test_throws ArgumentError MadNLPBatchSolver(hs15; batch_stages = true, quiet...)
+    @test MadNLPBatchSolver(hs15; batch_stages = false, quiet...).stages === nothing
+    for unsupported in (
+            (; kkt_system = MadNLP.SparseUnreducedKKTSystem, linear_solver = MadNLP.LDLSolver),
+            (; kkt_system = MadNLP.ScaledSparseKKTSystem, linear_solver = MadNLP.LapackCPUSolver),
+            (; hessian_approximation = MadNLP.CompactLBFGS),
+            (; callback = MadNLP.DenseCallback, kkt_system = MadNLP.DenseKKTSystem, linear_solver = MadNLP.LapackCPUSolver),
+        )
+        @test_throws ArgumentError MadNLPBatchSolver(MadNLP.BatchedModels(hs15); batch_stages = true, quiet..., unsupported...)
+        @test MadNLPBatchSolver(MadNLP.BatchedModels(hs15); quiet..., unsupported...).stages === nothing
+    end
+
+    # The operations on the matrices against those on the vectors of each instance.
+    rng = MersenneTwister(1)
+    n, B = 1000, 4
+    mask = reshape([true, false, true, true], 1, B)
+    # reductions: maxima bit for bit; the sums of the 1-norms within the bound on the rounding
+    # errors of two sums of n nonnegative terms, n eps relative
+    A1, A2 = randn(rng, n, B) .* exp.(3 .* randn(rng, n, B)), randn(rng, n, B)
+    R = zeros(B, 3)
+    MadNLP.reduce_columns!(R, 1, max, 0.0, abs, A1)
+    MadNLP.reduce_columns!(R, 2, +, 0.0, abs, A1)
+    MadNLP.reduce_columns!(R, 3, max, 0.0, MadNLP.dual_residual, A1, A2, A2 .^ 2, A1 .* A2)
+    @test all(R[b, 1] == norm(A1[:, b], Inf) for b in 1:B)
+    @test all(isapprox(R[b, 2], norm(A1[:, b], 1); rtol = n * eps()) for b in 1:B)
+    @test all(R[b, 3] == MadNLP.get_inf_du(A1[:, b], A2[:, b], A2[:, b] .^ 2, A1[:, b] .* A2[:, b], 1.0) for b in 1:B)
+    MadNLP.reduce_columns!(R, 1, max, 0.0, abs, zeros(0, B))
+    @test all(iszero, R[:, 1])
+    # the step of the constraint multipliers: on `Array`s the `axpy!` of each instance; the
+    # broadcast for other arrays, called here on `Array`s, rounds each entry once (a fused
+    # multiply-add where the processor has one) where `axpy!` rounds it once or twice
+    batch = MadNLPBatchSolver(MadNLP.BatchedModels(chain); batch_stages = true, quiet...)
+    stages, m = batch.stages, batch.instances[1].m
+    push!(empty!(stages.active), 1, 2, 4)
+    stages.mask_host .= [true, true, false, true]
+    copyto!(stages.mask, stages.mask_host)
+    D, Y0 = randn(rng, m, B), randn(rng, m, B)
+    stages.scalars_host[1, :] .= (0.37, 1.0, 0.5, 1.0e-3)
+    copyto!(stages.scalars, stages.scalars_host)
+    Y, Yb = copy(Y0), copy(Y0)
+    MadNLP.step_constraint_multipliers!(Y, D, stages)
+    invoke(MadNLP.step_constraint_multipliers!, Tuple{AbstractMatrix, AbstractMatrix, MadNLP.BatchStages}, Yb, D, stages)
+    for b in 1:B
+        alpha = stages.scalars_host[1, b]
+        expected = b == 3 ? Y0[:, b] : axpy!(alpha, D[:, b], Y0[:, b])
+        @test isequal(Y[:, b], expected)
+        b == 3 ? (@test isequal(Yb[:, b], expected)) :
+            (@test all(abs.(Yb[:, b] .- expected) .<= eps() .* (abs.(Y0[:, b]) .+ abs.(alpha .* D[:, b]))))
+    end
+    # the transfer of COO values to CSC nonzeros, and the products with a sparse matrix and
+    # with its adjoint, in the order of the operations on one instance
+    I, J = rand(rng, 1:40, 300), rand(rng, 1:30, 300)
+    coo = MadNLP.SparseMatrixCOO(40, 30, Int32.(I), Int32.(J), zeros(300))
+    csc, csc_map = MadNLP.coo_to_csc(coo)
+    V, X, Xt = randn(rng, 300, B), randn(rng, 30, B), randn(rng, 40, B)
+    NZ = fill(NaN, length(csc.nzval), B)
+    MadNLP.batch_coo_to_csc_values!(NZ, V, csc_map, mask)
+    Y, Yt = fill(NaN, 45, B), fill(NaN, 30, B)
+    MadNLP.batch_mul!(Y, MadNLP.sparse_rows(csc), NZ, X, mask)
+    MadNLP.batch_mul!(Yt, MadNLP.sparse_rows(csc'), NZ, Xt, mask)
+    for b in 1:B
+        if mask[b]
+            MadNLP.coo_to_csc_values!(csc.nzval, V[:, b], csc_map)
+            @test isequal(NZ[:, b], csc.nzval)
+            @test isequal(Y[1:40, b], csc * X[:, b]) && all(isnan, Y[41:45, b])
+            @test isequal(Yt[:, b], csc' * Xt[:, b])
+        else
+            @test all(isnan, NZ[:, b]) && all(isnan, Y[:, b]) && all(isnan, Yt[:, b])
+        end
+    end
 end

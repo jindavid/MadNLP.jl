@@ -19,14 +19,22 @@ struct MadNLPBatchSolver{S <: AbstractMadNLPSolver, LS}
     scheduler::BatchScheduler
     model::Union{Nothing, NLPModels.AbstractBatchNLPModel} # the batch model, or nothing for a batch of models
     storage::Union{Nothing, BatchStorage} # the storage of the vectors of the instances of `model`
+    stages::Union{Nothing, BatchStages} # the workspace of the batched stages, or nothing if the stages loop over the instances
 end
 MadNLPBatchSolver(instances::AbstractVector{<:AbstractMadNLPSolver}) =
-    MadNLPBatchSolver(collect(instances), nothing, BatchScheduler(), nothing, nothing)
+    MadNLPBatchSolver(collect(instances), nothing, BatchScheduler(), nothing, nothing, nothing)
 
 function MadNLPBatchSolver(
-        models::AbstractVector{<:AbstractNLPModel{T}}; batch_linear_solver = nothing, kwargs...,
+        models::AbstractVector{<:AbstractNLPModel{T}};
+        batch_linear_solver = nothing, batch_stages::Union{Bool, Nothing} = nothing, kwargs...,
     ) where {T}
     isempty(models) && throw(ArgumentError("a batch needs at least one model"))
+    batch_stages === true && throw(
+        ArgumentError(
+            "batch_stages = true needs a batch model (an NLPModels.AbstractBatchNLPModel, such as " *
+                "BatchedModels(models)): the vectors of the solvers of a vector of models are not stored side by side",
+        ),
+    )
     scheduler = BatchScheduler()
     linear_solver = batch_linear_solver === nothing ? nothing : batch_linear_solver{T}(scheduler)
     # Each model is wrapped in a ModelBarrier, as in `madnlp`, so all instances share one
@@ -37,7 +45,7 @@ function MadNLPBatchSolver(
         linear_solver === nothing || (options = batch_member_options(options, linear_solver))
         return build_solver(model, options)
     end
-    return MadNLPBatchSolver(identity.(solvers), linear_solver, scheduler, nothing, nothing)
+    return MadNLPBatchSolver(identity.(solvers), linear_solver, scheduler, nothing, nothing, nothing)
 end
 
 # The options of an instance whose linear solver is a member of `linear_solver`.
@@ -51,7 +59,7 @@ end
 instance_options(kwargs) = map(v -> v isa AbstractBarrierUpdate ? deepcopy(v) : v, NamedTuple(kwargs))
 
 """
-    MadNLPBatchSolver(model::AbstractBatchNLPModel; batch_linear_solver = nothing, options...)
+    MadNLPBatchSolver(model::AbstractBatchNLPModel; batch_linear_solver = nothing, batch_stages = nothing, options...)
 
 The batch of the instances of `model`, an `NLPModels.AbstractBatchNLPModel`, with the vectors
 of its instances stored side by side. Each instance is a [`MadNLPSolver`](@ref) of a
@@ -66,9 +74,24 @@ complement KKT system, and what the linear solver allocates are not stored there
 The bounds of the instances must have one structure, so that their solvers have one layout:
 an `ArgumentError` is thrown if a bound is infinite, a variable fixed or a constraint an
 equality in some instances only.
+
+With batched stages, the stages of the regular iteration that have a batched twin (the
+evaluation of the derivatives with the termination tests, and the update of the iterate) run
+each of their operations once, on the matrices of the storage, for all instances in the regular
+phase, and evaluate `model` through the NLPModels batch API; the instances follow the
+iterations of their own solves, with reductions over the vectors of an instance rounded as the
+reduction over a matrix rounds them. `batch_stages = nothing` runs the stages batched where the
+arrays of `model` are not `Array`s (on a GPU, where each operation is a kernel launch) and the
+options are covered: a `SparseCallback` with a `SparseKKTSystem` or a
+`SparseCondensedKKTSystem` and an exact Hessian (the default options, `ShiftedPreset` and
+`CondensedPreset` on a sparse model). `batch_stages = true` runs them batched on any arrays,
+and throws an `ArgumentError` for options that are not covered; `batch_stages = false` loops
+over the instances. `batch.stages` is the workspace of the batched stages
+([`BatchStages`](@ref)), or `nothing`.
 """
 function MadNLPBatchSolver(
-        model::NLPModels.AbstractBatchNLPModel{T}; batch_linear_solver = nothing, kwargs...,
+        model::NLPModels.AbstractBatchNLPModel{T};
+        batch_linear_solver = nothing, batch_stages::Union{Bool, Nothing} = nothing, kwargs...,
     ) where {T}
     check_bound_structure(model)
     scheduler = BatchScheduler()
@@ -81,13 +104,28 @@ function MadNLPBatchSolver(
         options = linear_solver === nothing ? loaded : batch_member_options(loaded, linear_solver)
         return build_instance!(() -> build_solver(instance, options), storage, instance.index)
     end
-    return MadNLPBatchSolver(identity.(solvers), linear_solver, scheduler, model, storage)
+    instances = identity.(solvers)
+    stages = create_batch_stages(batch_stages, instances, model, storage)
+    return MadNLPBatchSolver(instances, linear_solver, scheduler, model, storage, stages)
 end
 
 instances(batch::MadNLPBatchSolver) = batch.instances
 foreach_instance(f, batch::MadNLPBatchSolver) =
     batch.linear_solver === nothing ? foreach(f, batch.instances) : run_tasks!(f, batch.scheduler, batch.instances)
 batch_size(batch::MadNLPBatchSolver) = length(batch.instances)
+
+# The evaluate and update stages run batched (batch_ops.jl) where the batch has the workspace of
+# the batched stages; otherwise they loop over the instances, as the other stages do.
+function regular_stage!(stage!::typeof(evaluate_stage!), batch::MadNLPBatchSolver)
+    stages = batch.stages
+    stages === nothing ? invoke(regular_stage!, Tuple{Any, Any}, stage!, batch) : batched_evaluate_stage!(batch, stages)
+    return
+end
+function regular_stage!(stage!::typeof(update_stage!), batch::MadNLPBatchSolver)
+    stages = batch.stages
+    stages === nothing ? invoke(regular_stage!, Tuple{Any, Any}, stage!, batch) : batched_update_stage!(batch, stages)
+    return
+end
 
 """
     madnlp(models::AbstractVector{<:AbstractNLPModel}; options...)
@@ -103,6 +141,7 @@ function solve!(batch::MadNLPBatchSolver)
     all_stats = [MadNLPExecutionStats(instance) for instance in instances(batch)]
     # an instance without free variable is not solved, as in `solve!` of that instance
     started = [get_n(instance) > 0 for instance in instances(batch)]
+    batch.stages === nothing || _reset_regions!(batch.stages.cnt)
     try
         foreach_instance(batch) do instance
             get_n(instance) > 0 || return
@@ -113,6 +152,7 @@ function solve!(batch::MadNLPBatchSolver)
             sweep!(batch)
         end
     finally
+        flush_stage_times!(batch)
         for (instance, stats, start) in zip(instances(batch), all_stats, started)
             start ? finish!(instance, stats) : update!(stats, instance)
         end

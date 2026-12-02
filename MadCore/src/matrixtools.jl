@@ -119,6 +119,106 @@ function transfer!(dest::AbstractSparseMatrix, src::SparseMatrixCOO, map)
     return dest
 end
 
+# Sparse kernels for the instances of a batch: one sparsity pattern, and matrices with the values
+# of each instance in their columns. Each has a method for `Array`s here, which follows the
+# order of the operations of its single-instance twin, and one kernel for GPU arrays in the GPU
+# extension. `mask` holds one `Bool` per instance: the columns of the instances whose entry is
+# `false` are left as they are.
+
+"""
+    batch_coo_to_csc_values!(nzval::AbstractMatrix, V::AbstractMatrix, map, mask)
+
+[`coo_to_csc_values!`](@ref) for the instances of a batch: for each instance `b` with `mask[b]`,
+set column `b` of the nonzeros `nzval` of the CSC matrices from column `b` of the COO values
+`V`, with the map of their common sparsity pattern.
+"""
+function batch_coo_to_csc_values!(nzval::AbstractMatrix{T}, V::AbstractMatrix, map, mask) where {T}
+    @inbounds for b in axes(nzval, 2)
+        mask[b] || continue
+        for i in axes(nzval, 1)
+            nzval[i, b] = zero(T)
+        end
+        for i in 1:length(map)
+            nzval[map[i], b] += V[i, b]
+        end
+    end
+    return nzval
+end
+
+"""
+    SparseRows(ptr, ind, nz)
+
+The sparsity pattern of a matrix by rows: the entries of row `i` are `ptr[i]:(ptr[i + 1] - 1)`,
+entry `p` is in column `ind[p]`, and its value is at position `nz[p]` of the nonzeros of the
+matrix. [`batch_mul!`](@ref) multiplies by the matrices of a batch that have this pattern.
+"""
+struct SparseRows{VI <: AbstractVector{<:Integer}}
+    ptr::VI
+    ind::VI
+    nz::VI
+end
+
+# The index vectors of the patterns are built on the host, then stored like the values `like`.
+_like(like::AbstractArray, v::Vector) = copyto!(similar(like, eltype(v), length(v)), v)
+
+"""
+    sparse_rows(A::AbstractSparseMatrix, like = nonzeros(A))
+    sparse_rows(A'::Adjoint, like)
+
+The [`SparseRows`](@ref) of the CSC matrix `A`, with the entries of each row by increasing
+column, or of its adjoint, whose rows are the columns of `A`: the orders in which the products
+`A * x` and `A' * x` add up each entry of their result. Only the pattern of `A` is read. The
+index vectors are stored in arrays like `like`.
+"""
+function sparse_rows(A::AbstractSparseMatrix, like = nonzeros(A))
+    colptr, rowval = host_array(getcolptr(A)), host_array(rowvals(A))
+    ptr = zeros(Int32, size(A, 1) + 1)
+    for i in rowval
+        ptr[i + 1] += 1
+    end
+    ptr[1] = 1
+    for i in 2:length(ptr)
+        ptr[i] += ptr[i - 1]
+    end
+    ind, nz, next = zeros(Int32, length(rowval)), zeros(Int32, length(rowval)), copy(ptr)
+    for col in 1:size(A, 2), j in colptr[col]:(colptr[col + 1] - 1)
+        p = next[rowval[j]]
+        ind[p], nz[p] = col, j
+        next[rowval[j]] = p + 1
+    end
+    return SparseRows(_like(like, ptr), _like(like, ind), _like(like, nz))
+end
+function sparse_rows(At::Adjoint{<:Any, <:AbstractSparseMatrix}, like = nonzeros(parent(At)))
+    A = parent(At)
+    return SparseRows(
+        _like(like, Int32.(host_array(getcolptr(A)))), _like(like, Int32.(host_array(rowvals(A)))),
+        _like(like, collect(Int32, 1:nnz(A))),
+    )
+end
+
+"""
+    batch_mul!(Y::AbstractMatrix, rows::SparseRows, V::AbstractMatrix, X::AbstractMatrix, mask)
+
+The products of the matrices of a batch that have the pattern `rows`, with the nonzeros of
+instance `b` in column `b` of `V`: for each instance `b` with `mask[b]`, set the first rows of
+column `b` of `Y`, one per row of the pattern, to the product with column `b` of `X`. The
+entries of a row are added in their order in `rows`.
+"""
+function batch_mul!(Y::AbstractMatrix{T}, rows::SparseRows, V::AbstractMatrix, X::AbstractMatrix, mask) where {T}
+    (; ptr, ind, nz) = rows
+    @inbounds for b in axes(Y, 2)
+        mask[b] || continue
+        for i in 1:(length(ptr) - 1)
+            acc = zero(T)
+            for p in ptr[i]:(ptr[i + 1] - 1)
+                acc += V[nz[p], b] * X[ind[p], b]
+            end
+            Y[i, b] = acc
+        end
+    end
+    return Y
+end
+
 function get_mapping(dest::SparseMatrixCSC{Tv1,Ti1}, src::SparseMatrixCOO{Tv2,Ti2}) where {Tv1,Tv2,Ti1,Ti2}
     map = similar(src.V, Int, nnz(src))
     dest.nzval .= 1:nnz(dest)

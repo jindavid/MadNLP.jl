@@ -189,6 +189,35 @@ end
 end
 
 #=
+    MadCore.batch_coo_to_csc_values! / MadCore.batch_mul!
+=#
+
+# One work item per nonzero of the CSC matrix and instance: the sum of the COO values of the
+# group of that nonzero (see `_csc_grouping`).
+@kernel function _batch_transfer_to_csc_kernel!(y, @Const(ptr), @Const(ptrptr), @Const(x), @Const(mask))
+    index, b = @index(Global, NTuple)
+    @inbounds if mask[b]
+        acc = zero(eltype(y))
+        for index2 in ptrptr[index]:(ptrptr[index + 1] - 1)
+            acc += x[ptr[index2][2], b]
+        end
+        y[ptr[ptrptr[index]][1], b] = acc
+    end
+end
+
+# One work item per row of the pattern and instance.
+@kernel function _batch_mul_kernel!(y, @Const(ptr), @Const(ind), @Const(nz), @Const(v), @Const(x), @Const(mask))
+    i, b = @index(Global, NTuple)
+    @inbounds if mask[b]
+        acc = zero(eltype(y))
+        for p in ptr[i]:(ptr[i + 1] - 1)
+            acc += v[nz[p], b] * x[ind[p], b]
+        end
+        y[i, b] = acc
+    end
+end
+
+#=
     MadCore.update_con_scale_sparse!
 =#
 

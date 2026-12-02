@@ -78,6 +78,39 @@ function MadCore.coo_to_csc_values!(nzval::AbstractGPUVector, V, cscmap)
 end
 
 #=
+    MadCore.batch_coo_to_csc_values! and MadCore.batch_mul!: the instances of a batch
+=#
+
+# One kernel for all instances, without synchronization: the COO sources are grouped by CSC
+# nonzero as for one instance (`_csc_grouping` of the map that the instances share), and each
+# work item writes one nonzero of one instance whose mask is set. The functions with an
+# underscore take any arrays that have a KernelAbstractions backend, `Array`s included.
+MadCore.batch_coo_to_csc_values!(nzval::AbstractGPUMatrix, V::AbstractMatrix, cscmap, mask) =
+    _batch_coo_to_csc_values!(nzval, V, cscmap, mask)
+
+function _batch_coo_to_csc_values!(nzval, V, cscmap, mask)
+    ptr, ptrptr = _csc_grouping(cscmap)
+    if length(ptrptr) > 1 && size(nzval, 2) > 0
+        _batch_transfer_to_csc_kernel!(get_backend(nzval))(
+            nzval, ptr, ptrptr, V, mask; ndrange = (length(ptrptr) - 1, size(nzval, 2)),
+        )
+    end
+    return nzval
+end
+
+MadCore.batch_mul!(Y::AbstractGPUMatrix, rows::MadCore.SparseRows, V::AbstractMatrix, X::AbstractMatrix, mask) =
+    _batch_mul!(Y, rows, V, X, mask)
+
+function _batch_mul!(Y, rows, V, X, mask)
+    if length(rows.ptr) > 1 && size(Y, 2) > 0
+        _batch_mul_kernel!(get_backend(Y))(
+            Y, rows.ptr, rows.ind, rows.nz, V, X, mask; ndrange = (length(rows.ptr) - 1, size(Y, 2)),
+        )
+    end
+    return Y
+end
+
+#=
     MadCore.mul! with SparseCondensedKKTSystem + GPU
 =#
 

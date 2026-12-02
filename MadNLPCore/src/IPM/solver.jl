@@ -401,7 +401,12 @@ function update_stage!(solver::AbstractMadNLPSolver)
     @phase_region cnt :update_time _update_iterate!(solver)
 
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
+    next_iteration!(solver)
+    return nothing
+end
 
+# The end of an iteration of the regular phase, once its step is taken.
+function next_iteration!(solver::AbstractMadNLPSolver)
     # count consecutive shortened steps outside a watchdog
     if get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && !wd.in_watchdog
         wd.shortened_iter = get_cnt(solver).l == 1 ? 0 : wd.shortened_iter + 1
@@ -409,7 +414,7 @@ function update_stage!(solver::AbstractMadNLPSolver)
 
     get_cnt(solver).k += 1
     @trace(get_logger(solver), "Proceeding to the next interior point iteration.")
-    return nothing
+    return
 end
 
 # The phases of regular_iteration!, each timed in its own field of the counters.
@@ -433,24 +438,35 @@ function _check_convergence!(solver::AbstractMadNLPSolver{T}) where {T}
 
     print_iter(solver)
 
+    # a tuple of concrete type for each of the two cases, as each `return` of the tests gave
+    status = termination_status!(solver)
+    return status === nothing ? (nothing, sc) : (status, sc)
+end
+
+# The termination tests of an iteration of the regular phase, once the residuals of the iterate
+# are set: the status to stop with, or nothing. `inf_pr_orig` is the primal infeasibility of the
+# convergence test (get_inf_pr_orig) and `x_norm` the infinity norm of the primal variables,
+# where they are known (a batch has computed them for all its instances); otherwise each is
+# computed when its test is reached.
+@inline function termination_status!(solver::AbstractMadNLPSolver, inf_pr_orig = nothing, x_norm = nothing)
     # evaluate termination criteria
     @trace(get_logger(solver), "Evaluating termination criteria.")
-    !(get_intermediate_callback(solver)(solver, UserCallbackRegular())::Bool) && return (USER_REQUESTED_STOP, sc)
-    inf_total = get_inf_total(solver)
-    inf_total <= get_opt(solver).tol && return (SOLVE_SUCCEEDED, sc)
+    !(get_intermediate_callback(solver)(solver, UserCallbackRegular())::Bool) && return USER_REQUESTED_STOP
+    inf_total = inf_pr_orig === nothing ? get_inf_total(solver) : get_inf_total(solver, inf_pr_orig)
+    inf_total <= get_opt(solver).tol && return SOLVE_SUCCEEDED
     inf_total <= get_opt(solver).acceptable_tol ?
         (
             get_cnt(solver).acceptable_cnt < get_opt(solver).acceptable_iter ?
-            get_cnt(solver).acceptable_cnt += 1 : return (SOLVED_TO_ACCEPTABLE_LEVEL, sc)
+            get_cnt(solver).acceptable_cnt += 1 : return SOLVED_TO_ACCEPTABLE_LEVEL
         ) : (get_cnt(solver).acceptable_cnt = 0)
     # As in Ipopt, the iterates diverge when the primal variables grow past the tolerance.
     # A watchdog trial step may blow up the iterate before the rollback, so the test waits
     # until the watchdog ends.
     !watchdog_active(solver) &&
-        norm(variable(get_x(solver)), Inf) > get_opt(solver).diverging_iterates_tol && return (DIVERGING_ITERATES, sc)
-    get_cnt(solver).k >= get_opt(solver).max_iter && return (MAXIMUM_ITERATIONS_EXCEEDED, sc)
-    _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return (MAXIMUM_WALLTIME_EXCEEDED, sc)
-    return (nothing, sc)
+        (x_norm === nothing ? norm(variable(get_x(solver)), Inf) : x_norm) > get_opt(solver).diverging_iterates_tol && return DIVERGING_ITERATES
+    get_cnt(solver).k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
+    _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
+    return nothing
 end
 
 function _update_barrier_parameter!(solver::AbstractMadNLPSolver{T}, sc) where {T}

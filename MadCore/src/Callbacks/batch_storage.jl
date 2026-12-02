@@ -92,9 +92,10 @@ end
 The matrix whose column `b` is, for each instance `b` of the batch, the vector that `a` is for
 instance 1. `a` is a vector of instance 1 that is stored in `storage`, or a contiguous part of
 one that is an array of its own (`kkt.pr_diag` in the values of the KKT matrix, `primal(x)` in
-`full(x)`); a view with indices (`view(x, 1:2:5)`, `view(x, ind)`) is not accepted. The matrix shares
-the memory of the vectors: it is a slot of the storage reshaped, or a view of some of its rows.
-An empty `a` gives a matrix without rows.
+`full(x)`). The matrix shares the memory of the vectors: it is a slot of the storage reshaped,
+or a view of some of its rows. An empty `a` gives a matrix without rows. A view of such a
+vector by a vector of indices (`x_lr`, a `SubVector`) gives the view of the rows of its matrix
+at these indices; a view by a range (`view(x, 1:2:5)`) is not accepted.
 
 The position of `a` in the storage is found from the addresses of the arrays, so the layout of
 the vectors is not described anywhere else.
@@ -115,6 +116,22 @@ function batch_array(storage::BatchStorage, a::AbstractVector)
     end
     throw(ArgumentError("the vector is not stored in the batch storage as a vector of instance 1"))
 end
+
+# A view of a vector of instance 1 by indices (`x_lr` in `full(x)`): the rows of the matrix of
+# that vector at these indices, which the instances share.
+batch_array(storage::BatchStorage, a::SubVector) = batch_rows(batch_array(storage, parent(a)), only(parentindices(a)))
+
+"""
+    batch_rows(A::AbstractMatrix, ind::AbstractVector)
+
+The view of the rows `ind` of `A`, the matrix of a vector of the instances of a batch
+([`batch_array`](@ref)): the entries `ind` of that vector of every instance. Where `A` is itself
+a view of some rows of an array of the storage, the result is a view of that array, with the
+indices shifted (a view of a view by indices would index a range with `ind`, entry by entry).
+"""
+batch_rows(A::AbstractMatrix, ind::AbstractVector) = view(A, ind, :)
+batch_rows(A::SubArray{<:Any, 2, <:AbstractMatrix, <:Tuple{AbstractUnitRange, Base.Slice}}, ind::AbstractVector) =
+    view(parent(A), ind .+ (first(parentindices(A)[1]) - 1), :)
 
 """
     memory_offset(slot::AbstractVector, a::AbstractVector)
