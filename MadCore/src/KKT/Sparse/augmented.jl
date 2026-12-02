@@ -133,7 +133,7 @@ function _sparse_augmented_data(
     # tell the linear solver the saddle-point partition before it analyzes
     _np = length(pr_diag)
     _linear_solver = LinearSolverBarrier(create_kkt_linear_solver(linear_solver,
-            aug_com, _np; opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering
+            aug_com, _np; opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering, create,
     ))
 
     return (;

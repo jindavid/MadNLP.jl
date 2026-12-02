@@ -36,8 +36,8 @@ const PUBLIC_NAMES = (
     # Batch linear solvers
     :AbstractBatchLinearSolver, :add_member!, :batch_inertia, :batch_values, :BatchMember,
     :BatchMemberOptions, :BatchMemberSolver, :BatchScheduler, :CUDSSBatchSolver,
-    :factorize_batch!, :factorize_members!, :LoopBatchSolver, :request!, :run_tasks!,
-    :solve_batch!, :solve_members!,
+    :factorize_batch!, :factorize_members!, :has_member_inertia, :LoopBatchSolver, :prepare_batch!,
+    :request!, :run_tasks!, :solve_batch!, :solve_members!, :take_error!,
     # Quasi-Newton
     :AbstractHessian, :AbstractQuasiNewton, :BFGS, :BFGSInitStrategy, :create_quasi_newton,
     :DampedBFGS, :ExactHessian, :QuasiNewtonOptions, :SCALAR1, :SCALAR2, :SCALAR3, :SCALAR4,

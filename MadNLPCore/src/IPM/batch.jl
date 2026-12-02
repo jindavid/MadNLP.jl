@@ -45,6 +45,7 @@ function MadNLPBatchSolver(
         linear_solver === nothing || (options = batch_member_options(options, linear_solver))
         return build_solver(model, options)
     end
+    linear_solver === nothing || prepare_batch!(linear_solver)
     return MadNLPBatchSolver(identity.(solvers), linear_solver, scheduler, nothing, nothing, nothing)
 end
 
@@ -107,6 +108,8 @@ function MadNLPBatchSolver(
         return build_instance!(() -> build_solver(instance, options), storage, instance.index)
     end
     instances = identity.(solvers)
+    # its members are known: the batch linear solver sets itself up on the task of the batch
+    linear_solver === nothing || prepare_batch!(linear_solver)
     stages = create_batch_stages(batch_stages, instances, model, storage)
     return MadNLPBatchSolver(instances, linear_solver, scheduler, model, storage, stages)
 end

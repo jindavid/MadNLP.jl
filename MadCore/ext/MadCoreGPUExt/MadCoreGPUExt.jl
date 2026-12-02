@@ -6,7 +6,7 @@ import LinearAlgebra: Symmetric, mul!, norm, dot
 
 # GPU abstractions
 import Adapt: adapt
-import GPUArraysCore: AbstractGPUVector, AbstractGPUMatrix, AbstractGPUArray, @allowscalar
+import GPUArraysCore: AbstractGPUVector, AbstractGPUMatrix, AbstractGPUArray, AnyGPUMatrix, @allowscalar
 import GPUArrays: AbstractGPUSparseMatrixCSC
 # Kernels
 import KernelAbstractions: @kernel, @index, synchronize, @Const, get_backend, @localmem, @synchronize
@@ -38,6 +38,7 @@ include("KKT/gpu_qn.jl")
 include("IPM/utils.jl")
 include("IPM/kernels.jl")
 include("scaling.jl")
+include("batch_kernels.jl")
 
 # Fallback that fires when a GPU array reaches sparse-matrix construction but no
 # backend extension is active. The real overrides (CuSparseMatrixCSC /

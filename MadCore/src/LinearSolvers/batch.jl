@@ -136,6 +136,10 @@ implements
     (default `false`).
 
 An exception for one member only is stored in `member.error`, and rethrown by that member.
+
+A subtype may also factorize and solve on arrays with one column per member
+([`batch_values`](@ref), [`factorize_batch!`](@ref), [`solve_batch!`](@ref)), and set itself up
+on the task that runs the batch ([`prepare_batch!`](@ref)).
 """
 abstract type AbstractBatchLinearSolver{T} end
 
@@ -224,12 +228,21 @@ solvers.
 struct LoopBatchSolver{T} <: AbstractBatchLinearSolver{T}
     scheduler::BatchScheduler
     solvers::Vector{AbstractLinearSolver{T}}
+    members::Vector{BatchMemberSolver{T}}  # the member of each solver
+    matrices::Vector{Any}                  # and its matrix
+    values::Base.RefValue{Any}             # `batch_values` and whether the matrices share it, once it is taken
+    last::Vector{Int}                      # the members of the last `factorize_batch!`
 end
-LoopBatchSolver{T}(scheduler::BatchScheduler) where {T} = LoopBatchSolver{T}(scheduler, AbstractLinearSolver{T}[])
+LoopBatchSolver{T}(scheduler::BatchScheduler) where {T} =
+    LoopBatchSolver{T}(scheduler, AbstractLinearSolver{T}[], BatchMemberSolver{T}[], Any[], Ref{Any}(nothing), Int[])
 
 function add_member!(batch::LoopBatchSolver, linear_solver, A; opt, logger = MadNLPLogger())
+    batch.values[] === nothing ||
+        throw(ArgumentError("a LoopBatchSolver takes no new member once its values are taken (batch_values)"))
     push!(batch.solvers, create_linear_solver(linear_solver, A; opt, logger))
-    return BatchMemberSolver(batch, length(batch.solvers))
+    push!(batch.matrices, A)
+    push!(batch.members, BatchMemberSolver(batch, length(batch.solvers)))
+    return last(batch.members)
 end
 
 function _foreach_member(f, members)
@@ -259,6 +272,15 @@ introduce(batch::LoopBatchSolver) =
 # one column per member also factorizes and solves on these arrays, in one call each.
 
 """
+    prepare_batch!(batch::AbstractBatchLinearSolver)
+
+Called once all members of `batch` are added, on the task that will run the batch: a batch
+linear solver whose calls are cheaper on the task that set it up sets itself up here. Does
+nothing by default.
+"""
+prepare_batch!(::AbstractBatchLinearSolver) = nothing
+
+"""
     batch_values(batch::AbstractBatchLinearSolver)
 
 The values of the matrices of the members, as the matrix that `batch` factorizes: column `b` is
@@ -275,9 +297,20 @@ Factorize together the matrices of the members `active` (their indices), with th
 their factorization. Unlike `factorize_members!`, it does not find out which members failed nor
 the inertia of each: after a failure every member of `active` counts as not factorized, and
 [`batch_inertia`](@ref) gives the sum of the inertias, which is the inertia of a member only if
-it is alone in `active`.
+it is alone in `active`. Where [`has_member_inertia`](@ref) holds, `inertia` of each member of a
+call that succeeded is that of its own matrix.
 """
 function factorize_batch! end
+
+"""
+    has_member_inertia(batch::AbstractBatchLinearSolver) -> Bool
+
+Whether, after a [`factorize_batch!`](@ref) of any number of members that succeeded, `inertia`
+of each of these members is the inertia of its own matrix, as after `factorize_members!`.
+`false` by default: a caller that needs the inertia of each member then factorizes with
+`factorize_members!`.
+"""
+has_member_inertia(::AbstractBatchLinearSolver) = false
 
 """
     batch_inertia(batch::AbstractBatchLinearSolver) -> (num_pos, num_neg)
@@ -292,9 +325,116 @@ function batch_inertia end
 
 Solve together the systems of the members `active` (their indices), factorized before: column
 `b` of `X`, which has one column per member of `batch`, is the right-hand side of member `b` and
-is overwritten with its solution. The other columns are not changed.
+is overwritten with its solution. The other columns are not changed. A batch linear solver that
+solves member by member stores an exception for one member only in the `error` of that member,
+which the caller takes ([`take_error!`](@ref)).
 """
 function solve_batch! end
+
+"""
+    take_error!(member::BatchMemberSolver)
+
+The exception that the last call stored for `member` alone, or `nothing`; the member no longer
+holds it.
+"""
+function take_error!(member::BatchMemberSolver)
+    e = member.error
+    member.error = nothing
+    return e
+end
+
+# The batched interface of the LoopBatchSolver: each member is factorized and solved by its own
+# solver, as in `factorize_members!` and `solve_members!`, on the columns of the arrays.
+
+# The values of the matrix of a member, as a vector that shares its memory.
+_member_values(A::AbstractSparseMatrix) = nonzeros(A)
+_member_values(A::AbstractMatrix) = vec(A)
+
+# The vectors `columns` as the columns of one matrix that shares their memory, if they are
+# `Vector`s that lie in memory one after the other; `nothing` otherwise.
+function _adjacent_columns(columns::Vector)
+    v = first(columns)
+    n = length(v)
+    (n > 0 && all(c -> c isa Vector && length(c) == n, columns)) || return nothing
+    for (b, c) in enumerate(columns)
+        UInt(pointer(c)) == UInt(pointer(v)) + (b - 1) * n * sizeof(eltype(v)) || return nothing
+    end
+    return reshape(_madnlp_unsafe_wrap(v, n * length(columns)), n, length(columns))
+end
+
+"""
+    batch_values(batch::LoopBatchSolver)
+
+The values of the matrices of the members as one matrix. It is the memory of the matrices
+themselves if their values lie in memory one after the other, member after member, as those of
+the instances of a batch model do; otherwise [`factorize_batch!`](@ref) copies the column of a
+member to its matrix before it factorizes it.
+"""
+function batch_values(batch::LoopBatchSolver)
+    batch.values[] === nothing || return first(batch.values[])
+    isempty(batch.matrices) && throw(ArgumentError("a LoopBatchSolver without members has no values"))
+    columns = map(_member_values, batch.matrices)
+    all(c -> length(c) == length(first(columns)), columns) ||
+        throw(ArgumentError("batch_values of a LoopBatchSolver needs members whose matrices have one sparsity pattern"))
+    values = _adjacent_columns(columns)
+    shared = values !== nothing
+    if !shared
+        values = similar(first(columns), length(first(columns)), length(columns))
+        foreach((b, c) -> copyto!(view(values, :, b), c), eachindex(columns), columns)
+    end
+    batch.values[] = (values, shared)
+    return values
+end
+
+# Each member is factorized by its own solver: its result and its inertia are those of its matrix.
+has_member_inertia(::LoopBatchSolver) = true
+
+function factorize_batch!(batch::LoopBatchSolver, active::AbstractVector{<:Integer})
+    values = batch_values(batch)
+    shared = last(batch.values[])::Bool
+    copyto!(resize!(batch.last, length(active)), active)
+    all_ok = true
+    for b in active
+        try
+            shared || copyto!(_member_values(batch.matrices[b]), view(values, :, b))
+            factorize!(batch.solvers[b])
+        catch e
+            e isa InterruptException && rethrow()
+            # `factorize_members!` finds the member that failed, and its exception
+            all_ok = false
+        end
+    end
+    return all_ok
+end
+
+function batch_inertia(batch::LoopBatchSolver)
+    num_pos, num_neg = 0, 0
+    for b in batch.last
+        member_pos, _, member_neg = inertia(batch.solvers[b])
+        num_pos += member_pos
+        num_neg += member_neg
+    end
+    return (num_pos, num_neg)
+end
+
+# Column `b` of `X` as a vector that shares its memory, of the type of the vectors of the members.
+_member_column(X::DenseMatrix, b::Integer) = _madnlp_unsafe_wrap(vec(X), size(X, 1), (b - 1) * size(X, 1) + 1)
+_member_column(X::AbstractMatrix, b::Integer) = view(X, :, b)
+
+function solve_batch!(batch::LoopBatchSolver, X::AbstractMatrix, active::AbstractVector{<:Integer})
+    size(X, 2) == length(batch.solvers) || throw(
+        DimensionMismatch("the right-hand sides of a LoopBatchSolver have one column per member: got $(size(X, 2)) columns for $(length(batch.solvers)) members"),
+    )
+    for b in active
+        try
+            solve_linear_system!(batch.solvers[b], _member_column(X, b))
+        catch e
+            e isa InterruptException && rethrow()
+            batch.members[b].error = e
+        end
+    end
+    return X
+end
 
 """
     CUDSSBatchSolver{T}(scheduler::BatchScheduler)
@@ -308,9 +448,9 @@ NVIDIA GPU. Implemented in the extension loaded by CUDACore, cuBLAS, cuSOLVER, c
 The options of the members are those of `CUDSSSolver`, the same for all members; the Cholesky
 and the LDLᵀ factorizations are supported, and the options that redo the analysis for one
 matrix are not (`cudss_analysis_each_factorization`, `cudss_reanalyze_on_improve`). cuDSS is set
-up at the first factorization, when all members are known: it analyses and factorizes every
-matrix once then (as with `cudss_deferred_analysis`), and factorizes the members it is asked for
-from then on.
+up when all members are known, by [`prepare_batch!`](@ref) on the task that runs the batch or at
+the first factorization: it analyses and factorizes every matrix once at that factorization (as
+with `cudss_deferred_analysis`), and factorizes the members it is asked for from then on.
 
 If the values of the matrices of the members lie side by side in one array, member after member,
 cuDSS reads them there; otherwise the values of the members that are factorized are copied to
@@ -334,7 +474,10 @@ synchronized before and after each call of cuDSS.
 
 [`batch_values`](@ref), [`factorize_batch!`](@ref), [`batch_inertia`](@ref) and
 [`solve_batch!`](@ref) factorize and solve in one call of cuDSS each, on arrays with one column
-per member, for callers that can tell from the sum of the inertias what they need.
+per member, for callers that can tell from the sum of the inertias what they need. After a
+Cholesky factorization of several members that succeeded, each has the inertia of a positive
+definite matrix ([`has_member_inertia`](@ref)). On the task that set cuDSS up, these calls do
+not synchronize the device.
 """
 abstract type CUDSSBatchSolver{T} <: AbstractBatchLinearSolver{T} end
 backend_package(::Type{<:CUDSSBatchSolver}) = "CUDA and CUDSS"

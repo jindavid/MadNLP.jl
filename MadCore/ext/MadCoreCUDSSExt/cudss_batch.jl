@@ -130,6 +130,14 @@ function uniform_batch!(batch::CUDSSBatchState)
     return batch.cudss
 end
 
+# Once all members are added, cuDSS is set up on the task that runs the batch, before the task
+# of an instance asks for the first factorization: cuDSS then works on the stream of the task
+# whose batched calls (`factorize_batch!`, `solve_batch!`) follow each other, which need no
+# synchronization of the device (see `cudss_phase!`). Setting cuDSS up reads the pattern of
+# the matrices and where their values are, not the values: the analysis waits for the first
+# factorization.
+MadCore.prepare_batch!(batch::CUDSSBatchState) = (isempty(batch.matrices) || uniform_batch!(batch); nothing)
+
 # Run a phase of cuDSS. cuDSS enqueues its work on the stream of the task that set it up. For
 # this task, the work before and after the phase is on the same stream. Any other task has its
 # own, as have the tasks of the members under the batch scheduler, and nothing orders the
@@ -223,6 +231,9 @@ end
 
 MadCore.batch_values(batch::CUDSSBatchState) = uniform_batch!(batch).values
 MadCore.batch_inertia(batch::CUDSSBatchState) = batch.batch_inertia
+# Cholesky factorizations that succeeded have the inertia of positive definite matrices; the
+# inertias of LDLᵀ factorizations are known as their sum only.
+MadCore.has_member_inertia(batch::CUDSSBatchState) = batch.opt.cudss_algorithm == MadCore.CHOLESKY
 
 function MadCore.factorize_batch!(batch::CUDSSBatchState, active::AbstractVector{<:Integer})
     isempty(active) && return true
