@@ -1005,10 +1005,13 @@ end
         s -> s.y, s -> s.c, s -> s.kkt.pr_diag, s -> s.kkt.du_diag, s -> s.kkt.l_diag, s -> MadNLP.full(s.d),
         s -> MadNLP.dual(s.d), s -> MadNLP.dual_lb(s.d), s -> s.cb.con_scale,
     )
-    sparse = (vectors..., s -> s.kkt.hess, s -> s.kkt.jac)
-    coo = (sparse..., s -> s.kkt.aug_raw.V)
+    # with the values of the compressed matrices of the sparse KKT systems
+    sparse = (vectors..., s -> s.kkt.hess, s -> s.kkt.jac, s -> s.kkt.hess_com.nzval, s -> s.kkt.aug_com.nzval)
+    coo = (sparse..., s -> s.kkt.aug_raw.V, s -> s.kkt.jac_com.nzval)
+    condensed = (sparse..., s -> s.kkt.jt_csc.nzval)
     for (models, vectors, options) in (
-            (dense, vectors, (;)), (hs15, coo, (;)), (hs15, sparse, (; preset = MadNLP.CondensedPreset)),
+            (dense, vectors, (;)), (hs15, coo, (;)), (hs15, condensed, (; preset = MadNLP.CondensedPreset)),
+            (hs15, coo, (; preset = MadNLP.ShiftedPreset)),
             (hs15, coo, (; inertia_correction_method = MadNLP.InertiaFree)),
             (hs15, coo, (; kkt_system = MadNLP.SparseUnreducedKKTSystem, linear_solver = MadNLP.LDLSolver)),
         )
@@ -1033,6 +1036,7 @@ end
         @test MadNLP.batch_array(storage, MadNLP.dual(batch.instances[1].d)) isa SubArray
         in_coo = hasproperty(batch.instances[1].kkt, :aug_raw) # the diagonals are parts of the values of the KKT matrix
         @test MadNLP.batch_array(storage, batch.instances[1].kkt.du_diag) isa (in_coo ? SubArray : Matrix{Float64})
+        models === dense || @test MadNLP.batch_array(storage, batch.instances[1].kkt.aug_com.nzval) isa Matrix{Float64}
         # only the vectors of the first instance that are in the storage have a matrix
         @test_throws ArgumentError MadNLP.batch_array(storage, batch.instances[2].y)
         @test_throws ArgumentError MadNLP.batch_array(storage, zeros(2))

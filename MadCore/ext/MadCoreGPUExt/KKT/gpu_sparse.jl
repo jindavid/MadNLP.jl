@@ -406,7 +406,7 @@ end
 =#
 
 function MadCore.coo_to_csc(
-        coo::MadCore.SparseMatrixCOO{T, I, VT, VI},
+        coo::MadCore.SparseMatrixCOO{T, I, VT, VI}, create = n -> similar(coo.V, n),
     ) where {T, I, VT <: AbstractGPUArray, VI <: AbstractGPUArray}
     zvals = adapt(get_backend(coo.I), collect(1:length(coo.I)))
     coord = map((i, j, k) -> ((i, j), k), coo.I, coo.J, zvals)
@@ -432,7 +432,7 @@ function MadCore.coo_to_csc(
     end
 
     rowval = map(x -> x[1][1], coord_csc)
-    nzval = similar(rowval, T)
+    nzval = create(length(rowval))
 
     csc = MadCore._get_sparse_csc(size(coo), colptr, rowval, nzval)
 

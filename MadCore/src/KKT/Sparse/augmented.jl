@@ -124,9 +124,11 @@ function _sparse_augmented_data(
         hess,
     )
 
-    aug_com, aug_csc_map = coo_to_csc(aug_raw)
-    jac_com, jac_csc_map = coo_to_csc(jac_raw)
-    hess_com, hess_csc_map = coo_to_csc(hess_raw)
+    # the values of the compressed matrices are vectors of the solver, as those of the COO matrices
+    create = n -> create_array(cb, n)
+    aug_com, aug_csc_map = coo_to_csc(aug_raw, create)
+    jac_com, jac_csc_map = coo_to_csc(jac_raw, create)
+    hess_com, hess_csc_map = coo_to_csc(hess_raw, create)
 
     # tell the linear solver the saddle-point partition before it analyzes
     _np = length(pr_diag)

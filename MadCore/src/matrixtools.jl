@@ -67,7 +67,15 @@ function tril_to_full!(dense::Matrix{T}) where T
     end
 end
 
-function coo_to_csc(coo::SparseMatrixCOO)
+"""
+    coo_to_csc(coo::SparseMatrixCOO, create = n -> similar(coo.V, n))
+
+Return the CSC matrix with the sparsity pattern of `coo`, and the map from the entries of `coo`
+to its nonzeros (see [`coo_to_csc_values!`](@ref)). The nonzeros are stored in `create(n)`, a
+vector of length `n`: a KKT system passes `n -> create_array(cb, n)`, so that the model
+decides where they are stored.
+"""
+function coo_to_csc(coo::SparseMatrixCOO, create = n -> similar(coo.V, n))
     cscind = sparse(
         coo.I,
         coo.J,
@@ -75,7 +83,7 @@ function coo_to_csc(coo::SparseMatrixCOO)
         coo.m,
         coo.n
     )
-    nzval = similar(coo.V, nnz(cscind))
+    nzval = create(nnz(cscind))
     fill!(nzval, 0)
 
     csc = SparseMatrixCSC(

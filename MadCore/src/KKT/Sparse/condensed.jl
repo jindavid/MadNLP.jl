@@ -157,10 +157,12 @@ function create_kkt_system(
         jac,
     )
 
-    jt_csc, jt_csc_map = coo_to_csc(jt_coo)
-    hess_com, hess_csc_map = coo_to_csc(hess_raw)
+    # the values of the compressed matrices are vectors of the solver, as those of the COO matrices
+    create = n -> create_array(cb, n)
+    jt_csc, jt_csc_map = coo_to_csc(jt_coo, create)
+    hess_com, hess_csc_map = coo_to_csc(hess_raw, create)
 
-    aug_com, dptr, hptr, jptr = build_condensed_aug_symbolic(hess_com, jt_csc)
+    aug_com, dptr, hptr, jptr = build_condensed_aug_symbolic(hess_com, jt_csc, create)
 
     # tell the linear solver the saddle-point partition before it analyzes
     _linear_solver = LinearSolverBarrier(create_kkt_linear_solver(linear_solver, aug_com, n; opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering))
@@ -268,14 +270,17 @@ function getptr(array; by = (x,y)->x != y)
 end
 
 """
-    build_condensed_aug_symbolic(H, Jt)
+    build_condensed_aug_symbolic(H, Jt, create = n -> similar(nonzeros(H), n))
 
 Return the sparsity pattern of the condensed matrix `H + Jt * D * Jt'` and the maps used by
-[`build_condensed_aug_coord!`](@ref) to update its values.
+[`build_condensed_aug_coord!`](@ref) to update its values. The nonzeros of the condensed matrix
+are stored in `create(n)`, a vector of length `n`.
 """
 function build_condensed_aug_symbolic end
 
-@inbounds function build_condensed_aug_symbolic(H::AbstractSparseMatrix{Tv,Ti}, Jt) where {Tv, Ti}
+@inbounds function build_condensed_aug_symbolic(
+        H::AbstractSparseMatrix{Tv, Ti}, Jt, create = n -> similar(nonzeros(H), n),
+    ) where {Tv, Ti}
     nnzjtsj = _sym_length(Jt)
 
     sym = similar(
@@ -374,7 +379,7 @@ function build_condensed_aug_symbolic end
         size(H),
         colptr,
         rowval,
-        similar(nonzeros(H), length(ptr))
+        create(length(ptr))
     )
 
     return aug_com, dptr, hptr, jptr
