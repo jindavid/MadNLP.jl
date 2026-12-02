@@ -46,6 +46,7 @@ struct BatchStages{T, VT <: AbstractVector{T}, MT <: AbstractMatrix{T}, MB <: Ab
     at_iterate::Vector{Bool}   # whether the column of `x` of each instance holds its iterate
     jt::R                      # the rows of the transposed Jacobian of the KKT system (SparseRows)
     cnt::MadNLPCounters        # the times of the batched operations, until they are shared
+    work::Dict{Symbol, Any}    # the workspaces of the other batched stages, built at their first use
 end
 
 # Rows of `scalars` in the update stage, and columns of `reductions` in the evaluate stage.
@@ -68,8 +69,17 @@ function BatchStages(instances, model::NLPModels.AbstractBatchNLPModel{T}, stora
         x, grad, jac, hess, fill(false, nbatch),
         jacobian_transpose_rows(get_kkt(first(instances)), storage.like),
         MadNLPCounters(start_time = _now(), timer = create_timer(VT)),
+        Dict{Symbol, Any}(),
     )
 end
+
+"""
+    stage_work!(create, stages::BatchStages, name::Symbol)
+
+The workspace `name` of a batched stage, built with `create()` at its first use. A stage keeps
+its own matrices and buffers there, apart from those of the other stages.
+"""
+stage_work!(create, stages::BatchStages, name::Symbol) = get!(create, stages.work, name)
 
 # The matrices of the vectors of the instances that the batched stages work on, named after
 # the vectors of an instance. Each is found from the vector of the first instance `s`: the
