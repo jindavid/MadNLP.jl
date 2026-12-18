@@ -104,6 +104,8 @@ mutable struct MadNLPSolver{
     # The state that the phases keep between the sweeps of the solve loop (solver.jl)
     ended::Bool # the iteration of this sweep is over: the later steps of the sweep skip it
     rescue::Bool # the regular phase failed in this sweep; the feasibility rescue follows
+    resto_phase::Status # RESTORE or ROBUST once the start of that phase has run, REGULAR otherwise
+    resto_error::T # the error of the soft restoration phase at its iterate (get_F)
 end
 
 # Fields of `MadNLPSolver` beyond `MadCore.SOLVER_FIELDS`, with their getters and setters.
@@ -117,7 +119,7 @@ const NLP_SOLVER_FIELDS = (
 define_solver_accessors(@__MODULE__, MadNLPSolver, NLP_SOLVER_FIELDS)
 
 # Fields of the phases of the solve loop.
-const PHASE_FIELDS = (:ended, :rescue)
+const PHASE_FIELDS = (:ended, :rescue, :resto_phase, :resto_error)
 
 define_solver_accessors(@__MODULE__, MadNLPSolver, PHASE_FIELDS)
 
@@ -260,7 +262,7 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
         inertia_corrector, nothing, nothing, AdaptiveBarrierState(),
         options.intermediate_callback,
         INITIAL, Dict(),
-        false, false,
+        false, false, REGULAR, zero(T),
     )
 
 end
