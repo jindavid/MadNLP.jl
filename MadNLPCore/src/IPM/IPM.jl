@@ -100,6 +100,10 @@ mutable struct MadNLPSolver{
     intermediate_callback::ICB
     status::Status
     output::Dict
+
+    # The state that the phases keep between the sweeps of the solve loop (solver.jl)
+    ended::Bool # the iteration of this sweep is over: the later steps of the sweep skip it
+    rescue::Bool # the regular phase failed in this sweep; the feasibility rescue follows
 end
 
 # Fields of `MadNLPSolver` beyond `MadCore.SOLVER_FIELDS`, with their getters and setters.
@@ -111,6 +115,11 @@ const NLP_SOLVER_FIELDS = (
 )
 
 define_solver_accessors(@__MODULE__, MadNLPSolver, NLP_SOLVER_FIELDS)
+
+# Fields of the phases of the solve loop.
+const PHASE_FIELDS = (:ended, :rescue)
+
+define_solver_accessors(@__MODULE__, MadNLPSolver, PHASE_FIELDS)
 
 include("kernels.jl")
 define_solver_accessors(@__MODULE__, MadNLPSolver, FILTER_FIELDS)
@@ -251,6 +260,7 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
         inertia_corrector, nothing, nothing, AdaptiveBarrierState(),
         options.intermediate_callback,
         INITIAL, Dict(),
+        false, false,
     )
 
 end
