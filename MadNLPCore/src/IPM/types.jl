@@ -87,7 +87,7 @@ struct InertiaIgnore <: AbstractInertiaCorrector end
 struct InertiaFree{
     T,
     VT <: AbstractVector{T},
-    KKTVec <: AbstractKKTVector{T, VT}
+        KKTVec <: AbstractKKTVector{T},
 } <: AbstractInertiaCorrector
     p0::KKTVec
     d0::KKTVec

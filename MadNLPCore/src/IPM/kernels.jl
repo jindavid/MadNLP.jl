@@ -56,7 +56,7 @@ function get_inf_pr_orig(solver::AbstractMadNLPSolver{T}) where {T}
         bound_violation.(c .+ s, slack(get_xl(solver)), slack(get_xu(solver))),
         abs.(y) .* abs.(c),
     )
-    return norm(buf, Inf)
+    return onecolumn(norm, buf, Inf)
 end
 # The convergence test uses this measure in place of the slack residual; the filter and the
 # barrier sub-problem keep the slack residual.
@@ -82,7 +82,7 @@ watchdog_active(solver::AbstractMadNLPSolver) =
     get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && wd.in_watchdog
 
 get_theta(solver::AbstractMadNLPSolver) = get_theta(get_c(solver))
-get_varphi(solver::AbstractMadNLPSolver) = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
+get_varphi(solver::AbstractMadNLPSolver) = onecolumn(get_varphi, get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
 
 function print_iter(solver::MadNLPSolver; is_resto=false)
     obj_scale = get_cb(solver).obj_scale[]

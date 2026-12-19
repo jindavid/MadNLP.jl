@@ -25,11 +25,12 @@ function save_watchdog_iterate!(solver::AbstractMadNLPSolver{T}, wd::WatchdogSta
     copyto!(wd.c_ref, get_c(solver))
     wd.obj_val_ref = get_obj_val(solver)
     wd.theta_ref = get_theta(get_c(solver))
-    wd.varphi_ref = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
-    varphi0 = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), zero(T))
-    varphi1 = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), one(T))
+    wd.varphi_ref = onecolumn(get_varphi, get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
+    varphi0 = onecolumn(get_varphi, get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), zero(T))
+    varphi1 = onecolumn(get_varphi, get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), one(T))
     wd.varphi_ref_affine = (varphi0, varphi1 - varphi0)
-    varphi_d(mu) = get_varphi_d(
+    varphi_d(mu) = onecolumn(
+        get_varphi_d,
         primal(get_f(solver)), primal(get_x(solver)), primal(get_xl(solver)), primal(get_xu(solver)),
         primal(get_d(solver)), mu,
     )
@@ -139,7 +140,7 @@ function initialize_robust_restorer!(solver::AbstractMadNLPSolver{T}) where {T}
     RR.zp .= RR.mu_R ./ RR.pp
     RR.zn .= RR.mu_R ./ RR.nn
 
-    RR.obj_val_R = get_obj_val_R(RR.pp,RR.nn,RR.D_R,full(get_x(solver)),RR.x_ref,get_opt(solver).rho,RR.zeta)
+    RR.obj_val_R = onecolumn(get_obj_val_R, RR.pp, RR.nn, RR.D_R, full(get_x(solver)), RR.x_ref, get_opt(solver).rho, RR.zeta)
     fill!(RR.f_R, zero(T))
     empty!(RR.filter)
     push!(RR.filter, (get_theta_max(solver),-Inf))

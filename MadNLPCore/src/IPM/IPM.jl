@@ -12,7 +12,7 @@ mutable struct MadNLPSolver{
     IC <: AbstractInertiaCorrector,
         KKTVec <: AbstractKKTVector{T},
         PV <: PrimalVector{T},
-        SV <: AbstractVecOrMat{T},
+        SV <: AbstractMatrix{T},
     ICB
     } <: AbstractMadNLPSolver{T}
 
@@ -29,6 +29,8 @@ mutable struct MadNLPSolver{
     nlb::Int
     nub::Int
 
+    # The KKT vectors are batches of one instance (`BatchMatrix` blocks); `column(x, 1)` is the
+    # vector of the instance.
     x::PV # primal (after reformulation)
     y::VT # dual
     zl::PV # dual (after reformulation)
@@ -181,7 +183,8 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
     nub = length(ind_ub)
 
     @trace(logger,"Initializing KKT system.")
-    kkt = create_kkt_system(
+    kkt = batch(
+        create_kkt_system(
         ipm_opt.kkt_system,
         cb,
         ipm_opt.linear_solver;
@@ -190,6 +193,7 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
         qn_options=ipm_opt.quasi_newton_options,
         # the top-level kkt_scaler, primal_shift, dual_shift and kkt_ordering take precedence over kkt_options
         (; ipm_opt.kkt_options..., factorization_options(ipm_opt)...)...,
+        )
     )
 
     hasproperty(kkt, :linear_solver) && attach_counters!(kkt.linear_solver, cnt)
@@ -197,20 +201,20 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
     @trace(logger,"Initializing iterative solver.")
     iterator = ipm_opt.iterator(kkt; cnt = cnt, logger = logger, opt = options.iterative_refinement)
 
-    x = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    xl = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    xu = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    zl = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    zu = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    f = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    x_trial = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
+    x = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    xl = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    xu = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    zl = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    zu = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    f = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    x_trial = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
 
-    d = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    p = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w1 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w2 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w3 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w4 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
+    d = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
+    p = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
+    _w1 = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
+    _w2 = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
+    _w3 = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
+    _w4 = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
 
     jacl = VT(undef,n)
     c_trial = VT(undef, m)
@@ -219,16 +223,16 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
     rhs = VT(undef, m)
 
     c_slk = view(c,cb.ind_ineq)
-    x_lr = view(full(x), cb.ind_lb)
-    x_ur = view(full(x), cb.ind_ub)
-    xl_r = view(full(xl), cb.ind_lb)
-    xu_r = view(full(xu), cb.ind_ub)
-    zl_r = view(full(zl), cb.ind_lb)
-    zu_r = view(full(zu), cb.ind_ub)
-    x_trial_lr = view(full(x_trial), cb.ind_lb)
-    x_trial_ur = view(full(x_trial), cb.ind_ub)
-    dx_lr = view(d.xp, cb.ind_lb) # TODO
-    dx_ur = view(d.xp, cb.ind_ub) # TODO
+    x_lr = view(full(x), cb.ind_lb, :)
+    x_ur = view(full(x), cb.ind_ub, :)
+    xl_r = view(full(xl), cb.ind_lb, :)
+    xu_r = view(full(xu), cb.ind_ub, :)
+    zl_r = view(full(zl), cb.ind_lb, :)
+    zu_r = view(full(zu), cb.ind_ub, :)
+    x_trial_lr = view(full(x_trial), cb.ind_lb, :)
+    x_trial_ur = view(full(x_trial), cb.ind_ub, :)
+    dx_lr = view(d.xp, cb.ind_lb, :) # TODO
+    dx_ur = view(d.xp, cb.ind_ub, :) # TODO
 
     inertia_correction_method = if ipm_opt.inertia_correction_method == InertiaAuto
         is_inertia(kkt.linear_solver)::Bool ? InertiaBased : InertiaFree

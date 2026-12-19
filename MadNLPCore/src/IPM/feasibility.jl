@@ -101,7 +101,7 @@ function feasibility_fallback!(solver::AbstractMadNLPSolver{T}, theta_ref) where
         jtprod!(g, kkt, c)
         # projected gradient, for a stationarity test
         full(xt) .= full(x) .- clamp.(full(x) .- g, _fallback_lo.(l, u), _fallback_hi.(l, u))
-        norm(full(xt), Inf) <= 1.0e-12 * max(one(T), norm(c, Inf)) && break
+        onecolumn(norm, full(xt), Inf) <= 1.0e-12 * max(one(T), norm(c, Inf)) && break
         if opt.feasibility_fallback_method === :gauss_newton
             # Gauss-Newton step over the variables not held at a bound by the gradient.
             free = RR.w_fb
@@ -152,7 +152,7 @@ function feasibility_fallback!(solver::AbstractMadNLPSolver{T}, theta_ref) where
                 full(xt) .= clamp.(full(x) .- alpha .* tau .* g, _fallback_lo.(l, u), _fallback_hi.(l, u))
                 eval_cons_wrapper!(solver, ct, xt)
                 phi_t = dot(ct, ct) / 2
-                if isfinite(phi_t) && phi_t <= ref - T(1.0e-4) * (gx - dot(g, full(xt)))
+                if isfinite(phi_t) && phi_t <= ref - T(1.0e-4) * (gx - onecolumn(dot, g, full(xt)))
                     accepted = true
                     phi = phi_t
                     break
@@ -169,7 +169,7 @@ function feasibility_fallback!(solver::AbstractMadNLPSolver{T}, theta_ref) where
     theta = get_theta(c)
     set_obj_val!(solver, eval_f_wrapper(solver, x))
     mu = get_mu(solver)
-    varphi = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), mu)
+    varphi = onecolumn(get_varphi, get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), mu)
     ok = is_filter_acceptable(get_filter(solver), theta, varphi) &&
         theta <= opt.required_infeasibility_reduction * theta_ref
     @debug(get_logger(solver), "Feasibility fallback: $iter iterations, theta $theta, accepted $ok.")
@@ -202,7 +202,7 @@ function gauss_newton_step!(solver::AbstractMadNLPSolver{T}, d, g, free, lambda;
     gamma0 > 0 || return d
     for _ in 1:maxcg
         # q = J (free .* p) by a forward difference
-        h = sqrt(eps(T)) * (one(T) + norm(full(x), Inf)) / max(norm(p, Inf), eps(T))
+        h = sqrt(eps(T)) * (one(T) + onecolumn(norm, full(x), Inf)) / max(norm(p, Inf), eps(T))
         full(xt) .= full(x) .+ h .* free .* p
         eval_cons_wrapper!(solver, ct, xt)
         q .= (ct .- c) ./ h

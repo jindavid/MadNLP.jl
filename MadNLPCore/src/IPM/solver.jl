@@ -39,25 +39,29 @@ function initialize!(solver::AbstractMadNLPSolver{T}) where T
 
     # Initializing variables
     @trace(get_logger(solver),"Initializing variables.")
-    initialize!(
-        get_cb(solver),
-        get_x(solver),
-        get_xl(solver),
-        get_xu(solver),
-        get_y(solver),
-        get_rhs(solver),
-        get_ind_ineq(solver);
-        tol=opt.bound_relax_factor,
-        bound_push=opt.bound_push,
-        bound_fac=opt.bound_fac,
-    )
+    foreach_column(allcolumns(solver), get_x(solver), get_xl(solver), get_xu(solver)) do x, xl, xu
+        initialize!(
+            get_cb(solver),
+            x,
+            xl,
+            xu,
+            get_y(solver),
+            get_rhs(solver),
+            get_ind_ineq(solver);
+            tol = opt.bound_relax_factor,
+            bound_push = opt.bound_push,
+            bound_fac = opt.bound_fac,
+        )
+    end
     fill!(get_jacl(solver), zero(T))
     fill!(get_zl_r(solver), T(opt.bound_mult_init_val))
     fill!(get_zu_r(solver), T(opt.bound_mult_init_val))
 
     # Initializing scaling factors
     if opt.nlp_scaling
-        set_scaling!(
+        foreach_column(
+            set_scaling!,
+            allcolumns(solver),
             get_cb(solver),
             get_x(solver),
             get_xl(solver),
@@ -110,7 +114,7 @@ function initialize_dual(solver::AbstractMadNLPSolver{T}, ::Type{DualInitializeL
     is_solved = solve_refine_wrapper!(
         get_d(solver), solver, get_p(solver), get__w4(solver)
     )
-    ny = norm(dual(get_d(solver)), T(Inf))
+    ny = onecolumn(norm, dual(get_d(solver)), T(Inf))
     return if !is_solved || !isfinite(ny) || ny > get_opt(solver).constr_mult_init_max
         fill!(get_y(solver), zero(T))
     else
@@ -347,7 +351,7 @@ end
 function direction_stage!(solver::AbstractMadNLPSolver{T}) where {T}
     cnt = get_cnt(solver)
     # the scaling of the termination tests, from the multipliers that evaluate_stage! used
-    sc = get_sc(get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
+    sc = onecolumn(get_sc, get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
     @phase_region cnt :barrier_time _update_barrier_parameter!(solver, sc)
 
     # factorize the KKT system and solve Newton step
@@ -389,11 +393,12 @@ end
 # residuals, printing and termination tests; a status to stop with (or nothing) and sc
 function _check_convergence!(solver::AbstractMadNLPSolver{T}) where {T}
     jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver))
-    sd = get_sd(get_y(solver), get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
-    sc = get_sc(get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
+    sd = onecolumn(get_sd, get_y(solver), get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
+    sc = onecolumn(get_sc, get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
     set_inf_pr!(solver, get_inf_pr(get_c(solver)))
     set_inf_du!(
-        solver, get_inf_du(
+        solver, onecolumn(
+            get_inf_du,
             full(get_f(solver)),
             full(get_zl(solver)),
             full(get_zu(solver)),
@@ -419,7 +424,7 @@ function _check_convergence!(solver::AbstractMadNLPSolver{T}) where {T}
     # A watchdog trial step may blow up the iterate before the rollback, so the test waits
     # until the watchdog ends.
     !watchdog_active(solver) &&
-        norm(variable(get_x(solver)), Inf) > get_opt(solver).diverging_iterates_tol && return (DIVERGING_ITERATES, sc)
+        onecolumn(norm, variable(get_x(solver)), Inf) > get_opt(solver).diverging_iterates_tol && return (DIVERGING_ITERATES, sc)
     get_cnt(solver).k >= get_opt(solver).max_iter && return (MAXIMUM_ITERATIONS_EXCEEDED, sc)
     _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return (MAXIMUM_WALLTIME_EXCEEDED, sc)
     return (nothing, sc)
@@ -496,19 +501,23 @@ function _update_iterate!(solver::AbstractMadNLPSolver{T}) where {T}
     copyto!(full(get_x(solver)), full(get_x_trial(solver)))
     copyto!(get_c(solver), get_c_trial(solver))
     set_obj_val!(solver, get_obj_val_trial(solver))
-    adjust_boundary!(get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
+    foreach_column(adjust_boundary!, allcolumns(solver), get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
 
-    axpy!(get_alpha(solver), dual(get_d(solver)), get_y(solver))
+    foreach_column(axpy!, allcolumns(solver), get_alpha(solver), dual(get_d(solver)), get_y(solver))
 
     get_zl_r(solver) .+= get_alpha_z(solver) .* dual_lb(get_d(solver))
     get_zu_r(solver) .+= get_alpha_z(solver) .* dual_ub(get_d(solver))
-    reset_bound_dual!(
+    foreach_column(
+        reset_bound_dual!,
+        allcolumns(solver),
         primal(get_zl(solver)),
         primal(get_x(solver)),
         primal(get_xl(solver)),
         get_mu(solver), get_opt(solver).kappa_sigma,
     )
-    reset_bound_dual!(
+    foreach_column(
+        reset_bound_dual!,
+        allcolumns(solver),
         primal(get_zu(solver)),
         primal(get_xu(solver)),
         primal(get_x(solver)),
@@ -536,7 +545,8 @@ function start_restore!(solver::AbstractMadNLPSolver{T}) where {T}
     copyto!(dual(get__w1(solver)), get_y(solver))
     copyto!(dual(get__w2(solver)), get_c(solver))
 
-    F = get_F(
+    F = onecolumn(
+        get_F,
         get_c(solver),
         primal(get_f(solver)),
         primal(get_zl(solver)),
@@ -560,7 +570,8 @@ end
 # the new iterate, and the next direction. Returns the status that ends the phase, or `nothing`;
 # the error of the phase at its iterate is kept in `resto_error`.
 function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
-    alpha_max = get_alpha_max(
+    alpha_max = onecolumn(
+        get_alpha_max,
         primal(get_x(solver)),
         primal(get_xl(solver)),
         primal(get_xu(solver)),
@@ -570,12 +581,12 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     set_alpha!(
         solver, min(
             alpha_max,
-            get_alpha_z(get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), get_tau(solver)),
+            onecolumn(get_alpha_z, get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), get_tau(solver)),
         )
     )
 
-    axpy!(get_alpha(solver), primal(get_d(solver)), full(get_x(solver)))
-    axpy!(get_alpha(solver), dual(get_d(solver)), get_y(solver))
+    foreach_column(axpy!, allcolumns(solver), get_alpha(solver), primal(get_d(solver)), full(get_x(solver)))
+    foreach_column(axpy!, allcolumns(solver), get_alpha(solver), dual(get_d(solver)), get_y(solver))
     get_zl_r(solver) .+= get_alpha(solver) .* dual_lb(get_d(solver))
     get_zu_r(solver) .+= get_alpha(solver) .* dual_ub(get_d(solver))
 
@@ -586,7 +597,8 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     !get_opt(solver).jacobian_constant && eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
     jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver))
 
-    F_trial = get_F(
+    F_trial = onecolumn(
+        get_F,
         get_c(solver),
         primal(get_f(solver)),
         primal(get_zl(solver)),
@@ -608,12 +620,12 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
         return ROBUST
     end
 
-    adjust_boundary!(get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
+    foreach_column(adjust_boundary!, allcolumns(solver), get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
 
     set_resto_error!(solver, F_trial)
 
     theta = get_theta(get_c(solver))
-    varphi = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
+    varphi = onecolumn(get_varphi, get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
 
     get_cnt(solver).k += 1
     !(get_intermediate_callback(solver)(solver, UserCallbackRestore())::Bool) && return USER_REQUESTED_STOP
@@ -623,11 +635,12 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
 
 
-    sd = get_sd(get_y(solver), get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
-    sc = get_sc(get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    sd = onecolumn(get_sd, get_y(solver), get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    sc = onecolumn(get_sc, get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
     set_inf_pr!(solver, get_inf_pr(get_c(solver)))
     set_inf_du!(
-        solver, get_inf_du(
+        solver, onecolumn(
+            get_inf_du,
             primal(get_f(solver)),
             primal(get_zl(solver)),
             primal(get_zu(solver)),
@@ -636,8 +649,8 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
         )
     )
 
-    set_inf_compl!(solver, get_inf_compl(get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), sc))
-    set_inf_compl_mu!(solver, get_inf_compl(get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), get_mu(solver), sc))
+    set_inf_compl!(solver, onecolumn(get_inf_compl, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), sc))
+    set_inf_compl_mu!(solver, onecolumn(get_inf_compl, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), get_mu(solver), sc))
     print_iter(solver)
 
     !get_opt(solver).hessian_constant && eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
@@ -650,7 +663,7 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     # problem) goes to the robust restoration phase
     solve_refine_wrapper!(
         get_d(solver), solver, get_p(solver), get__w4(solver)
-    ) && all(isfinite, full(get_d(solver))) || return ROBUST
+    ) && onecolumn(Base.Fix1(all, isfinite), full(get_d(solver))) || return ROBUST
 
     set_ftype!(solver, "f")
     return nothing
@@ -669,7 +682,7 @@ function return_to_regular!(solver::AbstractMadNLPSolver{T}) where {T}
     is_solved = solve_refine_wrapper!(
         get_d(solver), solver, get_p(solver), get__w4(solver)
     )
-    ny = norm(dual(get_d(solver)), Inf)
+    ny = onecolumn(norm, dual(get_d(solver)), Inf)
     if !is_solved || !isfinite(ny) || ny > get_opt(solver).constr_mult_init_max
         fill!(get_y(solver), zero(T))
     else
@@ -727,11 +740,12 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
 
     # evaluate termination criteria
     @trace(get_logger(solver), "Evaluating restoration phase termination criteria.")
-    sd = get_sd(get_y(solver), get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
-    sc = get_sc(get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    sd = onecolumn(get_sd, get_y(solver), get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    sc = onecolumn(get_sc, get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
     set_inf_pr!(solver, get_inf_pr(get_c(solver)))
     set_inf_du!(
-        solver, get_inf_du(
+        solver, onecolumn(
+            get_inf_du,
             primal(get_f(solver)),
             primal(get_zl(solver)),
             primal(get_zu(solver)),
@@ -739,12 +753,13 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
             sd,
         )
     )
-    set_inf_compl!(solver, get_inf_compl(get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), sc))
+    set_inf_compl!(solver, onecolumn(get_inf_compl, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), sc))
 
     # Robust restoration phase error
     RR.inf_pr_R = get_inf_pr_R(get_c(solver), RR.pp, RR.nn)
-    RR.inf_du_R = get_inf_du_R(RR.f_R, get_y(solver), primal(get_zl(solver)), primal(get_zu(solver)), get_jacl(solver), RR.zp, RR.zn, get_opt(solver).rho, sd)
-    RR.inf_compl_R = get_inf_compl_R(
+    RR.inf_du_R = onecolumn(get_inf_du_R, RR.f_R, get_y(solver), primal(get_zl(solver)), primal(get_zu(solver)), get_jacl(solver), RR.zp, RR.zn, get_opt(solver).rho, sd)
+    RR.inf_compl_R = onecolumn(
+        get_inf_compl_R,
         get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), RR.pp, RR.zp, RR.nn, RR.zn, zero(T), sc
     )
 
@@ -803,20 +818,24 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     RR.obj_val_R = RR.obj_val_R_trial
     set_f_RR!(solver, RR)
 
-    axpy!(get_alpha(solver), dual(get_d(solver)), get_y(solver))
+    foreach_column(axpy!, allcolumns(solver), get_alpha(solver), dual(get_d(solver)), get_y(solver))
     axpy!(get_alpha_z(solver), RR.dzp, RR.zp)
     axpy!(get_alpha_z(solver), RR.dzn, RR.zn)
 
     get_zl_r(solver) .+= get_alpha_z(solver) .* dual_lb(get_d(solver))
     get_zu_r(solver) .+= get_alpha_z(solver) .* dual_ub(get_d(solver))
 
-    reset_bound_dual!(
+    foreach_column(
+        reset_bound_dual!,
+        allcolumns(solver),
         primal(get_zl(solver)),
         primal(get_x(solver)),
         primal(get_xl(solver)),
         RR.mu_R, get_opt(solver).kappa_sigma,
     )
-    reset_bound_dual!(
+    foreach_column(
+        reset_bound_dual!,
+        allcolumns(solver),
         primal(get_zu(solver)),
         primal(get_xu(solver)),
         primal(get_x(solver)),
@@ -825,14 +844,14 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     reset_bound_dual!(RR.zp, RR.pp, RR.mu_R, get_opt(solver).kappa_sigma)
     reset_bound_dual!(RR.zn, RR.nn, RR.mu_R, get_opt(solver).kappa_sigma)
 
-    adjust_boundary!(get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
+    foreach_column(adjust_boundary!, allcolumns(solver), get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
 
     # check if going back to regular phase
     @trace(get_logger(solver), "Checking if going back to regular phase.")
     set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
     theta = get_theta(get_c(solver))
-    varphi = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
+    varphi = onecolumn(get_varphi, get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
 
     if is_filter_acceptable(get_filter(solver), theta, varphi) &&
             theta <= get_opt(solver).required_infeasibility_reduction * RR.theta_ref
@@ -858,7 +877,7 @@ function second_order_correction(solver::AbstractMadNLPSolver,alpha_max,theta,va
     wx = primal(get__w1(solver))
     c_soc = dual(get__w2(solver))
     copyto!(c_soc, get_c_trial(solver))
-    axpy!(alpha_max, get_c(solver), c_soc)
+    foreach_column(axpy!, allcolumns(solver), alpha_max, get_c(solver), c_soc)
 
     theta_soc_old = theta_trial
     for p=1:get_opt(solver).max_soc
@@ -871,7 +890,8 @@ function second_order_correction(solver::AbstractMadNLPSolver,alpha_max,theta,va
         solve_refine_wrapper!(
             get__w1(solver), solver, get_p(solver), get__w4(solver)
         )
-        alpha_soc = get_alpha_max(
+        alpha_soc = onecolumn(
+            get_alpha_max,
             primal(get_x(solver)),
             primal(get_xl(solver)),
             primal(get_xu(solver)),
@@ -879,12 +899,12 @@ function second_order_correction(solver::AbstractMadNLPSolver,alpha_max,theta,va
         )
 
         copyto!(primal(get_x_trial(solver)), primal(get_x(solver)))
-        axpy!(alpha_soc, wx, primal(get_x_trial(solver)))
+        foreach_column(axpy!, allcolumns(solver), alpha_soc, wx, primal(get_x_trial(solver)))
         eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver))
         set_obj_val_trial!(solver, eval_f_wrapper(solver, get_x_trial(solver)))
 
         theta_soc = get_theta(get_c_trial(solver))
-        varphi_soc= get_varphi(get_obj_val_trial(solver),get_x_trial_lr(solver),get_xl_r(solver),get_xu_r(solver),get_x_trial_ur(solver),get_mu(solver))
+        varphi_soc = onecolumn(get_varphi, get_obj_val_trial(solver), get_x_trial_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_trial_ur(solver), get_mu(solver))
 
         !is_filter_acceptable(get_filter(solver),theta_soc,varphi_soc) && break
 
@@ -929,10 +949,10 @@ function accurate_solve(solver::AbstractMadNLPSolver{T}) where {T}
     iterator isa RichardsonIterator || return true
     d, p, w = get_d(solver), get_p(solver), get__w3(solver)
     copyto!(full(w), full(p))
-    mul!(w, get_kkt(solver), d, -one(T), one(T))
-    norm_p = norm(full(p), Inf)
+    mul!(w, get_kkt(solver), d, -one(T), one(T), allcolumns(solver))
+    norm_p = onecolumn(norm, full(p), Inf)
     norm_p == zero(T) && return true
-    ratio = norm(full(w), Inf) / (min(norm(full(d), Inf), T(1.0e6) * norm_p) + norm_p)
+    ratio = onecolumn(norm, full(w), Inf) / (min(onecolumn(norm, full(d), Inf), T(1.0e6) * norm_p) + norm_p)
     return ratio < iterator.opt.richardson_tol
 end
 
@@ -1083,9 +1103,9 @@ function inertia_correction!(
         get_d(solver), solver, get_p(solver), get__w4(solver),
     )
     copyto!(t,dx)
-    axpy!(-one(eltype(t)), n, t)
+    foreach_column(axpy!, allcolumns(solver), -one(eltype(t)), n, t)
 
-    while !curv_test(t,n,g,get_kkt(solver),wx,get_opt(solver).inertia_free_tol) || !solve_status
+    while !onecolumn(curv_test, t, n, g, get_kkt(solver), wx, get_opt(solver).inertia_free_tol) || !solve_status
         @debug(get_logger(solver),"Primal-dual perturbed.")
         if n_trial == 0
             set_del_w!(solver, get_del_w_last(solver)==.0 ? get_opt(solver).first_hessian_perturbation :
@@ -1111,7 +1131,7 @@ function inertia_correction!(
             get_d(solver), solver, get_p(solver), get__w4(solver)
         )
         copyto!(t,dx)
-        axpy!(-one(eltype(t)), n, t)
+        foreach_column(axpy!, allcolumns(solver), -one(eltype(t)), n, t)
 
         n_trial += 1
     end

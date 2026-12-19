@@ -135,14 +135,14 @@ end
     # Build the affine and centering steps as in `get_adaptive_mu`
     step_aff, step_cen = solver._w3, solver._w4
     MadNLP.set_aug_rhs!(solver, solver.kkt, solver.c, 0.0)
-    res_primal = norm(MadNLP.dual(solver.p))
-    res_dual = norm(MadNLP.primal(solver.p))
+    res_primal = MadNLP.onecolumn(norm, MadNLP.dual(solver.p))
+    res_dual = MadNLP.onecolumn(norm, MadNLP.primal(solver.p))
     copyto!(MadNLP.full(step_aff), MadNLP.full(solver.p))
-    MadNLP.solve_kkt!(solver.kkt, step_aff)
+    MadNLP.solve_kkt!(solver.kkt, step_aff, MadNLP.allcolumns(solver))
     mu = MadNLP.get_average_complementarity(solver)
     MadNLP.set_centering_aug_rhs!(solver, solver.kkt, mu)
     copyto!(MadNLP.full(step_cen), MadNLP.full(solver.p))
-    MadNLP.solve_kkt!(solver.kkt, step_cen)
+    MadNLP.solve_kkt!(solver.kkt, step_cen, MadNLP.allcolumns(solver))
 
     q(sigma) = MadNLP._evaluate_quality_function(solver, sigma, step_aff, step_cen, res_primal, res_dual)
     barrier = MadNLP.QualityFunctionUpdate(; max_gs_iter = 100, sigma_tol = 1e-10)

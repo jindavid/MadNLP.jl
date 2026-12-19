@@ -51,7 +51,8 @@ function _update_monotone_RR!(
     sc::T
 ) where T
     RR = get_RR(solver)
-    inf_compl_mu_R = get_inf_compl_R(
+    inf_compl_mu_R = onecolumn(
+        get_inf_compl_R,
         get_x_lr(solver),
         get_xl_r(solver),
         get_zl_r(solver),
@@ -78,7 +79,8 @@ function _update_monotone_RR!(
         # At the floor, μ cannot decrease further
         mu_R == RR.mu_R && break
         RR.mu_R = mu_R
-        inf_compl_mu_R = get_inf_compl_R(
+        inf_compl_mu_R = onecolumn(
+            get_inf_compl_R,
             get_x_lr(solver),
             get_xl_r(solver),
             get_zl_r(solver),
@@ -126,7 +128,7 @@ function _check_progress(barrier::AbstractAdaptiveUpdate{T}, solver::AbstractMad
     kappa_2 = T(1.0)  # filter margin maximum width
     # Check current progress using filter line search
     theta = get_theta(get_c(solver))
-    varphi = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
+    varphi = onecolumn(get_varphi, get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
     kkt_error = max(get_inf_pr(solver), get_inf_du(solver), get_inf_compl(solver))
     delta = kappa_1 * min(kappa_2, kkt_error)
     return is_filter_acceptable(get_filter(solver), theta + delta, varphi + delta)
@@ -189,7 +191,8 @@ function _evaluate_quality_function(solver::AbstractMadNLPSolver{T}, sigma, step
     # Δ(σ) = Δ_aff + σ Δ_cen
     full(d) .= full(step_aff) .+ sigma .* full(step_cen)
     # Primal step
-    alpha_pr = get_alpha_max(
+    alpha_pr = onecolumn(
+        get_alpha_max,
         primal(get_x(solver)),
         primal(get_xl(solver)),
         primal(get_xu(solver)),
@@ -197,7 +200,8 @@ function _evaluate_quality_function(solver::AbstractMadNLPSolver{T}, sigma, step
         tau,
     )
     # Dual step
-    alpha_du = get_alpha_z(
+    alpha_du = onecolumn(
+        get_alpha_z,
         get_zl_r(solver),
         get_zu_r(solver),
         dual_lb(d),
@@ -205,20 +209,24 @@ function _evaluate_quality_function(solver::AbstractMadNLPSolver{T}, sigma, step
         tau,
     )
     # ||(X + αp ΔX - Xl) (Zl + αd ΔZl)||^2
-    inf_compl_lb = mapreduce(
-        (x, xl, dx, z, dz) -> ((x + alpha_pr * dx - xl) * (z + alpha_du * dz))^2,
-        +,
-        get_x_lr(solver), get_xl_r(solver), get_dx_lr(solver), get_zl_r(solver), dual_lb(d);
-        init=zero(T),
-    )
+    inf_compl_lb = onecolumn(get_x_lr(solver), get_xl_r(solver), get_dx_lr(solver), get_zl_r(solver), dual_lb(d)) do args...
+        mapreduce(
+            (x, xl, dx, z, dz) -> ((x + alpha_pr * dx - xl) * (z + alpha_du * dz))^2,
+            +,
+            args...;
+            init = zero(T),
+        )
+    end
 
     # ||(Xu - X - αp ΔX) (Zu + αd ΔZu)||^2
-    inf_compl_ub = mapreduce(
-        (x, xu, dx, z, dz) -> ((xu - x - alpha_pr * dx) * (z + alpha_du * dz))^2,
-        +,
-        get_x_ur(solver), get_xu_r(solver), get_dx_ur(solver), get_zu_r(solver), dual_ub(d);
-        init=zero(T),
-    )
+    inf_compl_ub = onecolumn(get_x_ur(solver), get_xu_r(solver), get_dx_ur(solver), get_zu_r(solver), dual_ub(d)) do args...
+        mapreduce(
+            (x, xu, dx, z, dz) -> ((xu - x - alpha_pr * dx) * (z + alpha_du * dz))^2,
+            +,
+            args...;
+            init = zero(T),
+        )
+    end
     # Primal infeasibility
     inf_pr = (m > 0) ? (one(T) - alpha_pr)^2 * res_primal^2 / m : zero(T)
     # Dual infeasibility
@@ -306,11 +314,11 @@ function get_adaptive_mu(solver::AbstractMadNLPSolver{T}, barrier::QualityFuncti
     # Affine step
     set_aug_rhs!(solver, get_kkt(solver), get_c(solver), zero(T))
     # Get primal and dual infeasibility directly from the values in RHS p
-    res_primal = norm(dual(get_p(solver)))
-    res_dual = norm(primal(get_p(solver)))
+    res_primal = onecolumn(norm, dual(get_p(solver)))
+    res_dual = onecolumn(norm, primal(get_p(solver)))
     # Get approximate solution without iterative refinement
     copyto!(full(step_aff), full(get_p(solver)))
-    @timed_region get_cnt(solver) :linear_solver_time @timed_region get_cnt(solver) :solve_time solve_kkt!(get_kkt(solver), step_aff)
+    @timed_region get_cnt(solver) :linear_solver_time @timed_region get_cnt(solver) :solve_time solve_kkt!(get_kkt(solver), step_aff, allcolumns(solver))
     # Get average complementarity
     mu = get_average_complementarity(solver)
     # Centering step
@@ -319,7 +327,7 @@ function get_adaptive_mu(solver::AbstractMadNLPSolver{T}, barrier::QualityFuncti
     dual_inf_perturbation!(primal(get_p(solver)),get_ind_llb(solver),get_ind_uub(solver),mu,get_opt(solver).kappa_d)
     # Get (again) approximate solution without iterative refinement
     copyto!(full(step_cen), full(get_p(solver)))
-    @timed_region get_cnt(solver) :linear_solver_time @timed_region get_cnt(solver) :solve_time solve_kkt!(get_kkt(solver), step_cen)
+    @timed_region get_cnt(solver) :linear_solver_time @timed_region get_cnt(solver) :solve_time solve_kkt!(get_kkt(solver), step_cen, allcolumns(solver))
     # Refine the search interval using Ipopt's heuristics
     # First, check if sigma is greater than 1.
     phi1 = _evaluate_quality_function(solver, one(T), step_aff, step_cen, res_primal, res_dual)
