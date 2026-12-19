@@ -40,6 +40,9 @@ import SparseArrays: sparse
         include("madnlp_quasi_newton.jl")
         include("regression_test.jl")
     end
+    @testset "Batches of several instances" begin
+        include("batch_test.jl")
+    end
 
     @testset "Schur complement" begin
         include("schur_test.jl")
