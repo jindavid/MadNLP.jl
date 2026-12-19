@@ -20,7 +20,7 @@ const PUBLIC_NAMES = (
     :mask!, :var"@masked", :nbatch, :similar_batch,
     # Callbacks
     :AbstractCallback, :AbstractEqualityTreatment, :AbstractFixedVariableTreatment,
-    :AbstractUserCallback, :create_array, :create_callback, :create_sparse_fixed_handler,
+    :AbstractUserCallback, :BatchCallback, :BatchedModels, :create_array, :create_callback, :create_sparse_fixed_handler,
     :DenseCallback, :EnforceEquality, :eval_cons_callback!, :eval_cons_wrapper!,
     :eval_f_callback, :eval_f_wrapper, :eval_f_wrapper!, :eval_grad_f_callback!, :eval_grad_f_wrapper!,
     :eval_jac_callback!, :eval_jac_wrapper!, :eval_lag_hess_callback!,
@@ -33,7 +33,8 @@ const PUBLIC_NAMES = (
     # Linear solvers
     :AbstractIterator, :AbstractLinearSolver, :BUNCHKAUFMAN, :default_options, :EVD,
     :factorize!, :factorize_wrapper!, :inertia, :introduce, :is_supported, :LapackOptions,
-    :LDLSolver, :LinearFactorization, :LinearSolverException, :LU, :member, :MumpsSolver, :QR,
+    :LDLSolver, :LinearFactorization, :LinearSolverException, :LU, :member, :member_error, :MumpsSolver, :QR,
+    :record_error!,
     :RichardsonIterator, :set_block_structure!, :solve_linear_system!, :SolveException,
     # Quasi-Newton
     :AbstractHessian, :AbstractQuasiNewton, :BFGS, :BFGSInitStrategy, :create_quasi_newton,

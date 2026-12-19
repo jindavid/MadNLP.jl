@@ -116,6 +116,11 @@ function UnreducedKKTVector(
 ) where {T, VT <: AbstractVector{T}}
     values = VT(undef,n+m+nlb+nub)
     fill!(values, zero(T))
+    return UnreducedKKTVector(values, n, m, nlb, nub, ind_lb, ind_ub)
+end
+
+# The KKT vector whose values are `values`
+function UnreducedKKTVector(values::AbstractVector, n::Int, m::Int, nlb::Int, nub::Int, ind_lb, ind_ub)
     # Wrap directly array x to avoid dealing with views
     x = _madnlp_unsafe_wrap(values, n + m) # Primal-Dual
     xp = _madnlp_unsafe_wrap(values, n) # Primal
@@ -160,8 +165,32 @@ function batch(v::UnreducedKKTVector{T, VT, VI, VS, Nothing}) where {T, VT, VI, 
         batch(v.values), batch(v.x), batch(v.xp), batch(v.xp_lr), batch(v.xp_ur), batch(v.xl), batch(v.xzl), batch(v.xzu), [v],
     )
 end
+"""
+    batch(v::AbstractKKTVector, B)
+
+A batch of `B` instances of the KKT vector `v` of one instance, each with the values of `v`: a
+batch of one is `batch(v)`; a batch of several holds its values in a matrix, column `b` the
+values of the KKT vector of instance `b`.
+"""
+function batch(v::UnreducedKKTVector{T, VT, VI, VS, Nothing}, B::Integer) where {T, VT, VI, VS}
+    B == 1 && return batch(v)
+    values = batch(full(v), B)
+    n, m, nlb, nub = length(v.xp), length(v.xl), length(v.xzl), length(v.xzu)
+    ind_lb, ind_ub = parentindices(v.xp_lr)[1], parentindices(v.xp_ur)[1]
+    cols = [UnreducedKKTVector(column(values, b), n, m, nlb, nub, ind_lb, ind_ub) for b in 1:B]
+    rows(r, f) = BatchMatrix(view(values.data, r, :), [f(c) for c in cols])
+    xp = rows(1:n, primal)
+    xp_lr = BatchMatrix(view(xp.data, ind_lb, :), [c.xp_lr for c in cols])
+    xp_ur = BatchMatrix(view(xp.data, ind_ub, :), [c.xp_ur for c in cols])
+    return UnreducedKKTVector{T, typeof(xp), VI, typeof(xp_lr), typeof(cols)}(
+        rows(1:(n + m + nlb + nub), full), rows(1:(n + m), primal_dual), xp, xp_lr, xp_ur,
+        rows((n + 1):(n + m), dual), rows((n + m + 1):(n + m + nlb), dual_lb), rows((n + m + nlb + 1):(n + m + nlb + nub), dual_ub),
+        cols,
+    )
+end
 column(v::UnreducedKKTVector, b) = v.cols === nothing ? v : v.cols[b]
-Base.copy(rhs::UnreducedKKTVector{T, <:BatchMatrix}) where {T} = batch(copy(only(rhs.cols)))
+Base.copy(rhs::UnreducedKKTVector{T, <:BatchOfOne}) where {T} = batch(copy(only(rhs.cols)))
+Base.copy(rhs::UnreducedKKTVector{T, <:BatchMatrix}) where {T} = batch(copy(first(rhs.cols)), length(rhs.cols))
 
 full(rhs::UnreducedKKTVector) = rhs.values
 primal(rhs::UnreducedKKTVector) = rhs.xp
@@ -195,6 +224,11 @@ end
 function PrimalVector(::Type{VT}, nx::Int, ns::Int, ind_lb, ind_ub) where {T, VT <: AbstractVector{T}}
     values = VT(undef, nx+ns)
     fill!(values, zero(T))
+    return PrimalVector(values, nx, ns, ind_lb, ind_ub)
+end
+
+# The primal vector whose values are `values`
+function PrimalVector(values::AbstractVector, nx::Int, ns::Int, ind_lb, ind_ub)
     x = _madnlp_unsafe_wrap(values, nx)
     s = _madnlp_unsafe_wrap(values, ns, nx + 1)
     values_lr = view(values, ind_lb)
@@ -208,6 +242,20 @@ end
 function batch(v::PrimalVector{T, VT, VI, VS, Nothing}) where {T, VT, VI, VS}
     return PrimalVector{T, BatchMatrix{T, VT, Nothing}, VI, BatchMatrix{T, VS, Nothing}, Vector{typeof(v)}}(
         batch(v.values), batch(v.values_lr), batch(v.values_ur), batch(v.x), batch(v.s), [v],
+    )
+end
+function batch(v::PrimalVector{T, VT, VI, VS, Nothing}, B::Integer) where {T, VT, VI, VS}
+    B == 1 && return batch(v)
+    values = batch(full(v), B)
+    nx, ns = length(v.x), length(v.s)
+    ind_lb, ind_ub = parentindices(v.values_lr)[1], parentindices(v.values_ur)[1]
+    cols = [PrimalVector(column(values, b), nx, ns, ind_lb, ind_ub) for b in 1:B]
+    rows(r, f) = BatchMatrix(view(values.data, r, :), [f(c) for c in cols])
+    x = rows(1:(nx + ns), full)
+    x_lr = BatchMatrix(view(values.data, ind_lb, :), [c.values_lr for c in cols])
+    x_ur = BatchMatrix(view(values.data, ind_ub, :), [c.values_ur for c in cols])
+    return PrimalVector{T, typeof(x), VI, typeof(x_lr), typeof(cols)}(
+        x, x_lr, x_ur, rows(1:nx, variable), rows((nx + 1):(nx + ns), slack), cols,
     )
 end
 column(v::PrimalVector, b) = v.cols === nothing ? v : v.cols[b]

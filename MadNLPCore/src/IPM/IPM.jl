@@ -6,8 +6,8 @@ mutable struct MadNLPSolver{
     VT <: AbstractVector{T},
     VI <: AbstractVector{Int},
     KKTSystem <: AbstractKKTSystem{T},
-    Model <: AbstractNLPModel{T,VT},
-    CB <: AbstractCallback{T},
+        Model, # an AbstractNLPModel{T, VT}, or the batch of the models of the instances
+        CB <: AbstractCallback{T, VT},
     Iterator <: AbstractIterator{T},
     IC <: AbstractInertiaCorrector,
         KKTVec <: AbstractKKTVector{T},
@@ -231,11 +231,15 @@ algorithm, so the main algorithm remains allocation free.
 function MadNLPSolver(nlp::AbstractNLPModel; kwargs...)
     return build_solver(nlp, load_options(nlp; kwargs...))
 end
+# The solver of the batch of the instances `nlp`, with the options of a solve of instance 1. (The
+# interface for batches is to come; this constructor is internal.)
+MadNLPSolver(nlp::BatchedModels; kwargs...) = build_solver(nlp, load_options(column(nlp, 1); kwargs...))
 
 # The solver for loaded options. Separate from the keyword constructor so that it is
 # compiled once per model and option types, not again for every set of keyword names and
-# value types a caller passes.
-function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T, VT}
+# value types a caller passes. `nlp` is one model, or the batch of models of the instances.
+build_solver(nlp, options::NamedTuple) = build_solver(nlp, column(nlp, 1), options)
+function build_solver(nlp, nlp1::AbstractNLPModel{T, VT}, options::NamedTuple) where {T, VT}
 
     ipm_opt = options.interior_point
     logger = options.logger
@@ -255,70 +259,83 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
     set_blas_num_threads(ipm_opt.blas_num_threads; permanent=true)
     @trace(logger,"Initializing variables.")
 
-    ind_lb = cb.ind_lb
-    ind_ub = cb.ind_ub
+    # A batch of several instances has a callback per instance (`BatchCallback`); the structure
+    # is that of instance 1.
+    B = nbatch(cb)
+    batch_of_instances(x) = cb isa BatchCallback ? batch(x, B) : batch(x)
+    cb1 = column(cb, 1)
+    ind_lb = cb1.ind_lb
+    ind_ub = cb1.ind_ub
 
-    ns = length(cb.ind_ineq)
-    nx = n_variables(cb)
+    ns = length(cb1.ind_ineq)
+    nx = n_variables(cb1)
     n = nx+ns
-    m = n_constraints(cb)
+    m = n_constraints(cb1)
     nlb = length(ind_lb)
     nub = length(ind_ub)
 
     @trace(logger,"Initializing KKT system.")
-    kkt = batch(
-        create_kkt_system(
+    # the top-level kkt_scaler, primal_shift, dual_shift and kkt_ordering take precedence over kkt_options
+    kkt_options = (; ipm_opt.kkt_options..., factorization_options(ipm_opt)...)
+    kkt = create_kkt_system(
         ipm_opt.kkt_system,
-        cb,
+        cb1,
         ipm_opt.linear_solver;
         hessian_approximation=ipm_opt.hessian_approximation,
         opt_linear_solver=options.linear_solver,
         qn_options=ipm_opt.quasi_newton_options,
-        # the top-level kkt_scaler, primal_shift, dual_shift and kkt_ordering take precedence over kkt_options
-        (; ipm_opt.kkt_options..., factorization_options(ipm_opt)...)...,
-        )
+        kkt_options...,
     )
+    # in a batch of several instances, the linear solver of each instance, as the KKT system builds it
+    member_solver(A, n_primal) = create_kkt_linear_solver(
+        ipm_opt.linear_solver, A, n_primal; opt = options.linear_solver,
+        (k => v for (k, v) in pairs(kkt_options) if k in (:kkt_scaler, :primal_shift, :dual_shift, :kkt_ordering))...,
+    )
+    kkt = cb isa BatchCallback ? batch(kkt, B, member_solver) : batch(kkt)
 
     # the counters of each instance
-    B = nbatch(kkt)
     icnt = BatchVector(B == 1 ? [cnt] : [MadNLPCounters(start_time = cnt.start_time) for _ in 1:B])
-    hasproperty(kkt, :linear_solver) && attach_counters!(kkt.linear_solver, cnt)
+    if hasproperty(kkt, :linear_solver)
+        for b in 1:B
+            attach_counters!(member(kkt.linear_solver, b), icnt[b])
+        end
+    end
 
     @trace(logger,"Initializing iterative solver.")
     iterator = ipm_opt.iterator(kkt; cnt, icnt, logger, opt = options.iterative_refinement)
 
-    x = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
-    xl = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
-    xu = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
-    zl = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
-    zu = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
-    f = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
-    x_trial = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    x = batch_of_instances(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    xl = batch_of_instances(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    xu = batch_of_instances(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    zl = batch_of_instances(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    zu = batch_of_instances(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    f = batch_of_instances(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
+    x_trial = batch_of_instances(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
 
-    d = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
-    p = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
-    _w1 = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
-    _w2 = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
-    _w3 = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
-    _w4 = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
+    d = batch_of_instances(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
+    p = batch_of_instances(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
+    _w1 = batch_of_instances(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
+    _w2 = batch_of_instances(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
+    _w3 = batch_of_instances(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
+    _w4 = batch_of_instances(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
 
-    jacl = batch(VT(undef, n))
-    c_trial = batch(VT(undef, m))
-    y = batch(VT(undef, m))
-    c = batch(VT(undef, m))
-    rhs = batch(VT(undef, m))
+    jacl = batch_of_instances(VT(undef, n))
+    c_trial = batch_of_instances(VT(undef, m))
+    y = batch_of_instances(VT(undef, m))
+    c = batch_of_instances(VT(undef, m))
+    rhs = batch_of_instances(VT(undef, m))
 
-    c_slk = view(c, cb.ind_ineq, :)
-    x_lr = view(full(x), cb.ind_lb, :)
-    x_ur = view(full(x), cb.ind_ub, :)
-    xl_r = view(full(xl), cb.ind_lb, :)
-    xu_r = view(full(xu), cb.ind_ub, :)
-    zl_r = view(full(zl), cb.ind_lb, :)
-    zu_r = view(full(zu), cb.ind_ub, :)
-    x_trial_lr = view(full(x_trial), cb.ind_lb, :)
-    x_trial_ur = view(full(x_trial), cb.ind_ub, :)
-    dx_lr = view(d.xp, cb.ind_lb, :) # TODO
-    dx_ur = view(d.xp, cb.ind_ub, :) # TODO
+    c_slk = view(c, cb1.ind_ineq, :)
+    x_lr = view(full(x), cb1.ind_lb, :)
+    x_ur = view(full(x), cb1.ind_ub, :)
+    xl_r = view(full(xl), cb1.ind_lb, :)
+    xu_r = view(full(xu), cb1.ind_ub, :)
+    zl_r = view(full(zl), cb1.ind_lb, :)
+    zu_r = view(full(zu), cb1.ind_ub, :)
+    x_trial_lr = view(full(x_trial), cb1.ind_lb, :)
+    x_trial_ur = view(full(x_trial), cb1.ind_ub, :)
+    dx_lr = view(d.xp, cb1.ind_lb, :) # TODO
+    dx_ur = view(d.xp, cb1.ind_ub, :) # TODO
 
     inertia_correction_method = if ipm_opt.inertia_correction_method == InertiaAuto
         is_inertia(kkt.linear_solver)::Bool ? InertiaBased : InertiaFree
@@ -326,11 +343,7 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
         ipm_opt.inertia_correction_method
     end
 
-    inertia_corrector = build_inertia_corrector(
-        inertia_correction_method,
-        VT,
-        n, m, nlb, nub, ind_lb, ind_ub
-    )
+    inertia_corrector = build_inertia_corrector(inertia_correction_method, d, y)
 
     cnt.init_time = _now() - cnt.start_time
 
@@ -346,7 +359,7 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
         d, p,
         _w1, _w2, _w3, _w4,
         x_trial, c_trial, each(zero(T)), c_slk, rhs,
-        cb.ind_ineq, cb.ind_fixed, cb.ind_llb, cb.ind_uub,
+        cb1.ind_ineq, cb1.ind_fixed, cb1.ind_llb, cb1.ind_uub,
         x_lr, x_ur, xl_r, xu_r, zl_r, zu_r, dx_lr, dx_ur, x_trial_lr, x_trial_ur,
         iterator,
         each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)),

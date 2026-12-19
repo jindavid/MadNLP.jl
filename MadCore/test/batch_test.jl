@@ -137,6 +137,15 @@ bits(x) = reinterpret(UInt64, vec(collect(Float64, x)))
         @test (@allocated h(allcolumns(Y), Z, Y)) == 0
     end
 
+    @testset "A batch of several instances of a vector" begin
+        v = randn(5)
+        A = batch(v, 3)
+        @test nbatch(A) == 3 && all(b -> column(A, b) == v, 1:3)
+        column(A, 2)[1] = 7.0
+        @test A[1, 2] == 7.0 && A[1, 1] == v[1]
+        @test batch(v, 1) isa typeof(batch(v))
+    end
+
     @testset "The linear solver of a batch of one is the solver" begin
         n = 8
         A = Matrix(Symmetric(randn(n, n) + 2n * I))

@@ -370,6 +370,7 @@ function get_adaptive_mu!(solver::AbstractMadNLPSolver{T}, barrier::QualityFunct
     # Get (again) approximate solution without iterative refinement
     foreach_column(copyto!, M, full(step_cen), full(get_p(solver)))
     @timed_region get_cnt(solver) :linear_solver_time @timed_region get_cnt(solver) :solve_time solve_kkt!(get_kkt(solver), step_cen, M)
+    _check_linear_solver!(solver, M)
     # The search of each instance, on its vectors
     for b in M
         solver.mu[b] = _quality_function_mu(

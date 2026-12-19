@@ -178,6 +178,15 @@ is_factorized(ls::AbstractLinearSolver, b) = is_factorized(member(ls, b))
 inertia(ls::AbstractLinearSolver, b) = inertia(member(ls, b))
 improve!(ls::AbstractLinearSolver, b) = improve!(member(ls, b))
 
+"""
+    member_error(ls::AbstractLinearSolver, b)
+
+The exception that the last factorization or a solve of member `b` threw, in a batch of several
+instances, where the exception of a member ends only its instance; otherwise `nothing`. A linear
+solver of one instance throws its exceptions.
+"""
+member_error(::AbstractLinearSolver, b) = nothing
+
 # Default function for AbstractKKTVector
 function solve_linear_system!(s::AbstractLinearSolver, x::AbstractKKTVector)
     solve_linear_system!(s, full(x))
@@ -211,15 +220,64 @@ Once [`attach_counters!`](@ref) has given the barrier a `MadNLPCounters`, every
 struct LinearSolverBarrier{T} <: AbstractLinearSolver{T}
     wrapped::AbstractLinearSolver{T}
     counters::Base.RefValue{Union{Nothing, MadNLPCounters}}
+    # The linear solvers of the instances of a batch of several instances, each the barrier of
+    # one solver; empty for one solver. `wrapped` is then that of member 1.
+    members::Vector{LinearSolverBarrier{T}}
+    error::Base.RefValue{Any} # the exception of a member, see member_error
 end
 LinearSolverBarrier(s::AbstractLinearSolver{T}) where {T} =
-    LinearSolverBarrier{T}(s, Ref{Union{Nothing, MadNLPCounters}}(nothing))
+    LinearSolverBarrier{T}(s, Ref{Union{Nothing, MadNLPCounters}}(nothing), LinearSolverBarrier{T}[], Ref{Any}(nothing))
 LinearSolverBarrier(s::LinearSolverBarrier) = s
+"""
+    LinearSolverBarrier(members::Vector{LinearSolverBarrier{T}})
+
+The linear solver of a batch of several instances, member `b` the linear solver of instance `b`.
+The exception of a member, in its factorization ([`factorize!`](@ref)`(ls, M)`) or in a solve of
+the KKT system of its instance, is caught and kept ([`member_error`](@ref)): it ends only that
+instance.
+"""
+LinearSolverBarrier(members::Vector{LinearSolverBarrier{T}}) where {T} =
+    LinearSolverBarrier{T}(first(members).wrapped, Ref{Union{Nothing, MadNLPCounters}}(nothing), members, Ref{Any}(nothing))
 
 Base.getproperty(s::LinearSolverBarrier, name::Symbol) =
     name === :wrapped ? getfield(s, :wrapped) : getproperty(getfield(s, :wrapped), name)
 Base.hasproperty(s::LinearSolverBarrier, name::Symbol) =
     name === :wrapped || hasproperty(getfield(s, :wrapped), name)
+
+_members(s::LinearSolverBarrier) = getfield(s, :members)
+nbatch(s::LinearSolverBarrier) = max(1, length(_members(s)))
+member(s::LinearSolverBarrier, b) = isempty(_members(s)) ? (b == 1 || throw(BoundsError(s, b)); s) : _members(s)[b]
+member_error(s::LinearSolverBarrier, b) = getfield(member(s, b), :error)[]
+function factorize!(s::LinearSolverBarrier, M)
+    if isempty(_members(s))
+        for b in M
+            factorize!(member(s, b))
+        end
+        return s
+    end
+    for b in M
+        m = _members(s)[b]
+        getfield(m, :error)[] = nothing
+        try
+            factorize!(m)
+        catch e
+            record_error!(m, e)
+        end
+    end
+    return s
+end
+
+"""
+    record_error!(ls, e)
+
+Keep the exception `e` of a solve with the linear solver `ls` of an instance of a batch of
+several instances ([`member_error`](@ref)). An interrupt is thrown again.
+"""
+function record_error!(s::LinearSolverBarrier, e)
+    e isa InterruptException && throw(e)
+    getfield(s, :error)[] = e
+    return
+end
 
 """
     attach_counters!(linear_solver, cnt::MadNLPCounters)

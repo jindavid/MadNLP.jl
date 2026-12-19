@@ -76,10 +76,22 @@ end
 default_options(::Type{KrylovState}, tol) =
     KrylovOptions(krylov_tol = tol^(5 / 4), krylov_acceptable_tol = tol^(5 / 8))
 
-# The solve of each instance of the mask `M`, by GMRES on its own vectors
+# The solve of each instance of the mask `M`, by GMRES on its own vectors. In a batch of several
+# instances, an exception of a solve with the linear solver of an instance ends only that
+# instance (record_error!).
 function solve_refine!(x::VT, it::KrylovState{T}, b::VT, w::VT, M; max_iter_factor::Integer = 1) where {T, VT <: AbstractKKTVector{T}}
     for i in M
-        it.solved[i] = _solve_refine!(column(x, i), it.cols[i], it, it.icnt[i], column(b, i), column(w, i); max_iter_factor)
+        col = it.cols[i]
+        if nbatch(x) == 1
+            it.solved[i] = _solve_refine!(column(x, i), col, it, it.icnt[i], column(b, i), column(w, i); max_iter_factor)
+        else
+            try
+                it.solved[i] = _solve_refine!(column(x, i), col, it, it.icnt[i], column(b, i), column(w, i); max_iter_factor)
+            catch e
+                record_error!(col.kkt.linear_solver, e)
+                it.solved[i] = false
+            end
+        end
     end
     return it.solved
 end

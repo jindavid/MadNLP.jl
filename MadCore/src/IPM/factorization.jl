@@ -25,6 +25,7 @@ function solve_refine_wrapper!(d, solver, p, w, M; max_iter_factor::Integer = 1)
             _count_backsolves!(solver, retry)
         end
     end
+    _check_linear_solver!(solver, M)
     return solved
 end
 solve_refine_wrapper!(d, solver, p, w; max_iter_factor::Integer = 1) =
@@ -34,6 +35,17 @@ function _count_backsolves!(solver, M)
     for b in M
         cnt = get_cnt(solver, b)
         cnt.backsolve_cnt += cnt.ir
+    end
+    return
+end
+
+# In a batch of several instances, an exception of the linear solver of instance `b`, caught in
+# its factorization or its solves, ends that instance.
+function _check_linear_solver!(solver, M)
+    ls = get_kkt(solver).linear_solver
+    for b in M
+        e = member_error(ls, b)
+        e === nothing || fail!(solver, b, e)
     end
     return
 end
@@ -55,6 +67,7 @@ function factorize_wrapper!(solver::AbstractMadNLPSolver, M = allcolumns(solver)
         end
         @timed_region cnt :factorization_time factorize!(ls, M)
     end
+    _check_linear_solver!(solver, M)
     for b in M
         get_cnt(solver, b).factorization_cnt += 1
     end

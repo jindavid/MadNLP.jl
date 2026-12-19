@@ -326,13 +326,111 @@ function batch(kkt::K) where {K <: SparseBatchKKTSystem}
     end
     return K.name.wrapper(fields...)
 end
-column(kkt::SparseBatchKKTSystem, b) = kkt.cols === nothing ? kkt : kkt.cols[b]
-nbatch(kkt::SparseBatchKKTSystem) = kkt.cols === nothing ? 1 : length(kkt.cols)
+"""
+    batch(kkt::AbstractKKTSystem, B, linear_solver)
+
+A batch of `B` instances of the KKT system `kkt` of one instance; a batch of one is `batch(kkt)`.
+In a batch of several, each array of values of `kkt` (its fields of the vector type, the values
+of its sparse matrices) becomes a matrix with a column per instance. The KKT system of instance
+`b`, `column(kkt, b)`, has the type of `kkt`: its arrays of values are views of column `b` (an
+array that is a part of another one, such as the diagonal in the values of the augmented
+matrix, is the same part of its column), its structure is that of `kkt`, its equality shift its
+own, and its linear solver `linear_solver(A, n_primal)`, of its matrix `A` with `n_primal` rows
+in the primal block. The batch of several instances is one of CPU arrays.
+"""
+batch(kkt::AbstractKKTSystem, B::Integer, linear_solver) =
+    B == 1 ? batch(kkt) : throw(ArgumentError("$(nameof(typeof(kkt))) has no batch of several instances"))
+function batch(kkt::K, B::Integer, linear_solver) where {K <: SparseBatchKKTSystem}
+    B == 1 && return batch(kkt)
+    kkt.cols === nothing || throw(ArgumentError("batch takes the KKT system of one instance"))
+    kkt.quasi_newton isa ExactHessian || throw(ArgumentError("a batch of several instances needs the exact Hessian"))
+    VT = _vector_type(kkt)
+    VT <: Vector || throw(ArgumentError("a batch of several instances of $(nameof(K)) needs CPU arrays"))
+    n_primal = first(block_structure(kkt))
+    # the arrays of values that are not a part of another one, and their matrices of the batch
+    roots = _value_roots(kkt, VT)
+    store = IdDict{Any, Any}(r => repeat(r, 1, B) for r in roots)
+    # where the array `a` of values lies: its root and its offset there
+    function place(a)
+        r = roots[findfirst(r -> _within(a, r), roots)]
+        return r, (UInt(pointer(a)) - UInt(pointer(r))) ÷ sizeof(eltype(a))
+    end
+    # array `a` of values in instance `b`
+    function relocate(a, b)
+        a isa VT || return a
+        r, offset = place(a)
+        return unsafe_wrap(VT, pointer(store[r], (b - 1) * length(r) + offset + 1), length(a))
+    end
+    relocate(f::SparseMatrixCOO, b) = SparseMatrixCOO(f.m, f.n, f.I, f.J, relocate(f.V, b))
+    relocate(f::SparseMatrixCSC, b) = SparseMatrixCSC(f.m, f.n, f.colptr, f.rowval, relocate(nonzeros(f), b))
+    relocate(f::EqualityShift, b) = deepcopy(f)
+    cols = map(1:B) do b
+        fields = Any[relocate(getfield(kkt, i), b) for i in 1:fieldcount(K)]
+        fields[Base.fieldindex(K, :linear_solver)] = LinearSolverBarrier(linear_solver(fields[Base.fieldindex(K, :aug_com)], n_primal))
+        fields[Base.fieldindex(K, :cols)] = nothing
+        K(fields...)
+    end
+    # the batch: its arrays of values with a column per instance; its structure that of instance 1
+    fields = ntuple(Val(fieldcount(K))) do i
+        name, f = fieldname(K, i), getfield(kkt, i)
+        if name === :cols
+            (; systems = cols, storage = collect(values(store)))
+        elseif name === :linear_solver
+            LinearSolverBarrier([c.linear_solver for c in cols])
+        elseif f isa VT
+            r, offset = place(f)
+            BatchMatrix(view(store[r], (offset + 1):(offset + length(f)), :), [getfield(c, i) for c in cols])
+        else
+            getfield(cols[1], i)
+        end
+    end
+    return K.name.wrapper(fields...)
+end
+
+# The arrays of values of the KKT system `kkt` of one instance (of type `VT`) that are not a part
+# of another one
+function _value_roots(kkt, VT)
+    arrays = []
+    for i in 1:fieldcount(typeof(kkt))
+        f = getfield(kkt, i)
+        a = f isa SparseMatrixCOO ? f.V : f isa SparseMatrixCSC ? nonzeros(f) : f
+        a isa VT && push!(arrays, a)
+    end
+    roots = []
+    for a in sort!(unique(objectid, arrays); by = length, rev = true)
+        any(r -> _within(a, r), roots) || push!(roots, a)
+    end
+    return roots
+end
+# whether the array `a` lies in the memory of the array `r`
+_within(a, r) = a === r || (
+    !isempty(a) && UInt(pointer(r)) <= UInt(pointer(a)) && UInt(pointer(a)) + sizeof(a) <= UInt(pointer(r)) + sizeof(r)
+)
+# `cols` holds the KKT systems of the instances; in a batch of several instances, with the
+# matrices of their values, which their arrays view and which the batch keeps alive
+_systems(cols::AbstractVector) = cols
+_systems(cols::NamedTuple) = cols.systems
+column(kkt::SparseBatchKKTSystem, b) = kkt.cols === nothing ? kkt : _systems(kkt.cols)[b]
+nbatch(kkt::SparseBatchKKTSystem) = kkt.cols === nothing ? 1 : length(_systems(kkt.cols))
 _vector_type(::AbstractKKTSystem{T, VT}) where {T, VT} = VT
 
 # The operations of a batch of KKT systems on the instances of a mask `M`: each on the KKT system
 # and vectors of an instance.
-solve_kkt!(kkt::AbstractKKTSystem, w::AbstractKKTVector, M) = (foreach_column(solve_kkt!, M, kkt, w); w)
+# In a batch of several instances, the exception of a solve is kept by the linear solver of its
+# instance (`record_error!`), and ends only that instance. (A batch of one is known from the type
+# of `w`, so that its code has no such handler.)
+function solve_kkt!(kkt::AbstractKKTSystem, w::AbstractKKTVector, M)
+    nbatch(w) == 1 && return (foreach_column(solve_kkt!, M, kkt, w); w)
+    for b in M
+        kkt_b = column(kkt, b)
+        try
+            solve_kkt!(kkt_b, column(w, b))
+        catch e
+            record_error!(kkt_b.linear_solver, e)
+        end
+    end
+    return w
+end
 mul!(w::AbstractKKTVector, kkt::AbstractKKTSystem, x::AbstractKKTVector, alpha, beta, M) =
     (foreach_column(mul!, M, w, kkt, x, alpha, beta); w)
 jtprod!(y, kkt::AbstractKKTSystem, x, M) = (foreach_column(jtprod!, M, y, kkt, x); y)

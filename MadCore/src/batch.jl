@@ -122,6 +122,13 @@ The batch of one instance whose column is `x`, sharing its memory: `column(batch
 batch(v::AbstractVector) = BatchMatrix(v)
 
 """
+    batch(x, B)
+
+A batch of `B` instances of `x`, each with the values of `x`: a batch of one is `batch(x)`.
+"""
+batch(v::AbstractVector, B::Integer) = B == 1 ? batch(v) : BatchMatrix(repeat(v, 1, B))
+
+"""
     allcolumns(x)
 
 The mask of all columns of the batch `x`.
