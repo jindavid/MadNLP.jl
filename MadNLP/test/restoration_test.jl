@@ -60,8 +60,8 @@ end
     end
     @test one_step
     @test phases == Set((MadNLP.REGULAR, MadNLP.RESTORE, MadNLP.ROBUST))
-    stats = MadNLP.MadNLPExecutionStats(solver)
-    MadNLP.update!(stats, solver)
+    stats = MadNLP.MadNLPExecutionStats(MadNLP.instance(solver))
+    MadNLP.update!(stats, MadNLP.instance(solver))
     reference = MadNLP.madnlp(lootsma_resto_model(); opts...)
     @test stats.status == reference.status
     @test stats.iter == reference.iter

@@ -190,7 +190,7 @@ end
     n, m = NLPModels.get_nvar(nlp), NLPModels.get_ncon(nlp)
     solver = MadNLP.MadNLPSolver(nlp; print_level=MadNLP.ERROR)
     MadNLP.solve!(solver)
-    @test solver.status == MadNLP.SOLVE_SUCCEEDED
+    @test MadNLP.instance(solver).status == MadNLP.SOLVE_SUCCEEDED
 end
 
 @testset "ModelBarrier" begin
@@ -225,7 +225,7 @@ end
     @test hasproperty(a.kkt.linear_solver, :csc) && !hasproperty(a.kkt.linear_solver, :tril)
     @test MadNLP.LinearSolverBarrier(a.kkt.linear_solver) === a.kkt.linear_solver
     @test MadNLP.solve!(a).status == MadNLP.solve!(b).status == MadNLP.SOLVE_SUCCEEDED
-    @test a.obj_val ≈ b.obj_val
+    @test MadNLP.instance(a).obj_val ≈ MadNLP.instance(b).obj_val
 end
 
 @testset "bound_mult_init_val" begin
@@ -236,7 +236,7 @@ end
     @test all(==(1e-4), MadNLP.get_zu_r(solver))
     solver = MadNLP.MadNLPSolver(nlp; print_level=MadNLP.ERROR, bound_mult_init_val=1e-4)
     MadNLP.solve!(solver)
-    @test solver.status == MadNLP.SOLVE_SUCCEEDED
+    @test MadNLP.instance(solver).status == MadNLP.SOLVE_SUCCEEDED
 end
 
 @testset "MadNLP scaling" begin
@@ -281,12 +281,12 @@ end
     y0 = NLPModels.get_y0(nlp)
 
     solver = MadNLP.MadNLPSolver(nlp; print_level=MadNLP.ERROR)
-    @test solver.status == MadNLP.INITIAL
+    @test MadNLP.instance(solver).status == MadNLP.INITIAL
     MadNLP.solve!(solver; x=x0, y=y0)
-    @test solver.status == MadNLP.SOLVE_SUCCEEDED
+    @test MadNLP.instance(solver).status == MadNLP.SOLVE_SUCCEEDED
     # Update barrier term and solve again
     MadNLP.solve!(solver; x=x0, y=y0, mu_init=1e-5)
-    @test solver.status == MadNLP.SOLVE_SUCCEEDED
+    @test MadNLP.instance(solver).status == MadNLP.SOLVE_SUCCEEDED
 end
 
 
@@ -294,7 +294,7 @@ end
     nlp = MadNLPTests.NLSModel()
     solver = MadNLPSolver(nlp; print_level=MadNLP.ERROR)
     MadNLP.solve!(solver)
-    @test solver.status == MadNLP.SOLVE_SUCCEEDED
+    @test MadNLP.instance(solver).status == MadNLP.SOLVE_SUCCEEDED
 end
 
 @testset "MadNLP callback allocations" begin
@@ -304,13 +304,13 @@ end
     kkt = solver.kkt
     x, f, c = solver.x, solver.f, solver.c
     # Precompile
-    MadNLP.eval_f_wrapper(solver, x)
+    MadNLP.eval_f_wrapper!(solver, solver.obj_val, x)
     MadNLP.eval_grad_f_wrapper!(solver, f, x)
     MadNLP.eval_cons_wrapper!(solver, c, x)
     MadNLP.eval_jac_wrapper!(solver, kkt, x)
     MadNLP.eval_lag_hess_wrapper!(solver, kkt, x, solver.y)
 
-    n_allocs = @allocated MadNLP.eval_f_wrapper(solver, x)
+    n_allocs = @allocated MadNLP.eval_f_wrapper!(solver, solver.obj_val, x)
     @test n_allocs == 0
     n_allocs = @allocated MadNLP.eval_grad_f_wrapper!(solver, f, x)
     @test n_allocs == 0
@@ -522,16 +522,16 @@ end
 
     solver = solved()
     @test MadNLP.robust!(solver) == MadNLP.REGULAR
-    @test solver.RR.n_feasible_returns == 1
+    @test solver.RR.n_feasible_returns[1] == 1
 
     # the limit applies to one solve
     MadNLP.reinitialize!(solver)
-    @test solver.RR.n_feasible_returns == 0
+    @test solver.RR.n_feasible_returns[1] == 0
 
     # past the limit, such a phase ends the solve
     solver = solved()
     MadNLP.initialize_robust_restorer!(solver)
-    solver.RR.n_feasible_returns = MadNLP.MAX_FEASIBLE_RETURNS
+    solver.RR.n_feasible_returns[1] = MadNLP.MAX_FEASIBLE_RETURNS
     @test MadNLP.robust!(solver) == MadNLP.INFEASIBLE_PROBLEM_DETECTED
 end
 
@@ -627,16 +627,16 @@ end
     @test results.status == MadNLP.SOLVE_SUCCEEDED
     @test sum(results.solution) ≈ 1 atol = 1.0e-6
     # the dual block needed regularization at every iteration, so the Jacobian is taken as degenerate
-    @test solver.inertia_corrector.jac_degenerate
+    @test solver.inertia_corrector.jac_degenerate[1]
     # and the Hessian was never perturbed
-    @test solver.del_w_last == 0
+    @test MadNLP.instance(solver).del_w_last == 0
 
     # a full-rank Jacobian is not taken as degenerate, on the augmented and the condensed system
     for kkt_system in (MadNLP.SparseKKTSystem, MadNLP.SparseCondensedKKTSystem)
         nlp = MadNLP.SparseWrapperModel(Array, MadNLPTests.HS15Model(; x0 = [1.0, 1.0]))
         solver = MadNLPSolver(nlp; print_level = MadNLP.ERROR, kkt_system)
         @test MadNLP.solve!(solver).status == MadNLP.SOLVE_SUCCEEDED
-        @test !solver.inertia_corrector.jac_degenerate
+        @test !solver.inertia_corrector.jac_degenerate[1]
     end
 
     # a failed Cholesky factorization of the condensed system is not a singular dual block
@@ -649,7 +649,7 @@ end
         )
         results = MadNLP.solve!(solver)
         @test results.status == MadNLP.SOLVE_SUCCEEDED
-        @test !solver.inertia_corrector.jac_degenerate
+        @test !solver.inertia_corrector.jac_degenerate[1]
         @test results.solution ≈ reference.solution atol = 1.0e-6
     end
 end
@@ -689,10 +689,10 @@ end
     wd = MadNLP.WatchdogState(solver)
     MadNLP.save_watchdog_iterate!(solver, wd)
     # the reference values follow μ: at the saved μ they are unchanged
-    varphi_ref, varphi_d_ref = wd.varphi_ref, wd.varphi_d_ref
-    MadNLP.update_watchdog_reference!(wd, MadNLP.get_mu(solver))
-    @test wd.varphi_ref ≈ varphi_ref
-    @test wd.varphi_d_ref ≈ varphi_d_ref
+    varphi_ref, varphi_d_ref = wd.varphi_ref[1], wd.varphi_d_ref[1]
+    MadNLP.update_watchdog_reference!(wd, 1, MadNLP.get_mu(solver))
+    @test wd.varphi_ref[1] ≈ varphi_ref
+    @test wd.varphi_d_ref[1] ≈ varphi_d_ref
     x = copy(MadNLP.full(MadNLP.get_x(solver)))
     y = copy(MadNLP.get_y(solver))
     MadNLP.full(MadNLP.get_x(solver)) .+= 1.0
@@ -732,27 +732,28 @@ end
 @testset "Original constraint violation" begin
     solver = MadNLPSolver(MadNLPTests.HS15Model(; x0 = [1.0, 1.0]); print_level = MadNLP.ERROR)
     @test MadNLP.solve!(solver).status == MadNLP.SOLVE_SUCCEEDED
-    c = MadNLP.get_c(solver)
-    cs = view(c, MadNLP.get_ind_ineq(solver))
-    s = MadNLP.slack(MadNLP.get_x(solver))
+    inst = MadNLP.instance(solver)
+    c = MadNLP.get_c(inst)
+    cs = view(c, MadNLP.get_ind_ineq(inst))
+    s = MadNLP.slack(MadNLP.get_x(inst))
 
     # a slack moved away from g(x) inside the bounds on a row with no multiplier: a slack
     # residual, no violation
-    y = view(MadNLP.get_y(solver), MadNLP.get_ind_ineq(solver))
+    y = view(MadNLP.get_y(inst), MadNLP.get_ind_ineq(inst))
     y .= 0
     s .+= 1.0e-3
     cs .-= 1.0e-3
     @test MadNLP.get_inf_pr(c) >= 1.0e-3
-    @test MadNLP.get_inf_pr_orig(solver) < 1.0e-6
+    @test MadNLP.get_inf_pr_orig(inst) < 1.0e-6
 
     # with a multiplier the residual counts, weighted by it
     y .= 2.0
-    @test MadNLP.get_inf_pr_orig(solver) ≈ 2.0e-3
+    @test MadNLP.get_inf_pr_orig(inst) ≈ 2.0e-3
     y .= 0
 
     # g(x) below its lower bound: a violation
     cs .-= 2.0
-    @test MadNLP.get_inf_pr_orig(solver) > 1.0
+    @test MadNLP.get_inf_pr_orig(inst) > 1.0
 end
       
 @testset "Filter margins" begin

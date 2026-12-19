@@ -175,17 +175,6 @@ the per-column BLAS-1, sparse and linear-solver calls.
     return
 end
 
-"""
-    onecolumn(f, args...)
-
-`f` of the columns of `args`, which form a batch of one: the value that `colmap!` stores for
-it. For the reductions whose results are still scalars of the solver, which has one instance.
-"""
-@inline function onecolumn(f::F, args::Vararg{Any, N}) where {F, N}
-    all(a -> nbatch(a) == 1, args) || throw(ArgumentError("onecolumn takes a batch of one"))
-    return f(map(a -> column(a, 1), args)...)
-end
-
 # The `Broadcasted` of a dotted expression (`f.(args...)`, `a .+ b`), its dotted arguments
 # included, with the batches among its arguments kept as batches (`broadcasted` would take
 # their data), so that it can be split into columns.

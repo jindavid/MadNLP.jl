@@ -1,4 +1,4 @@
-using MadCore: BatchMatrix, BatchVector, Mask, @masked, allcolumns, batch, colmap!, column, foreach_column, nbatch, onecolumn, similar_batch
+using MadCore: BatchMatrix, BatchVector, Mask, @masked, allcolumns, batch, colmap!, column, foreach_column, nbatch, similar_batch
 
 # the bits of an array, to compare results bit for bit
 bits(x) = reinterpret(UInt64, vec(collect(Float64, x)))
@@ -49,8 +49,6 @@ bits(x) = reinterpret(UInt64, vec(collect(Float64, x)))
         f(out, X, Y) = colmap!(out, dot, allcolumns(X), X, Y)
         f(out, X, Y)
         @test (@allocated f(out, X, Y)) == 0
-        @test onecolumn(norm, batch(X[:, 1]), 1) === norm(X[:, 1], 1)
-        @test_throws ArgumentError onecolumn(norm, X)
         # a value per instance: each column gets its own, into a value per instance
         v = BatchVector([1.0, 2.0, 3.0, 4.0])
         @test nbatch(v) == 4 && column(v, 3) === 3.0

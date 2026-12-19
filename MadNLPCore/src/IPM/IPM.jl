@@ -13,6 +13,8 @@ mutable struct MadNLPSolver{
         KKTVec <: AbstractKKTVector{T},
         PV <: PrimalVector{T},
         SV <: AbstractMatrix{T},
+        BM <: AbstractMatrix{T},
+        W <: NamedTuple,
     ICB
     } <: AbstractMadNLPSolver{T}
 
@@ -21,7 +23,8 @@ mutable struct MadNLPSolver{
     kkt::KKTSystem
 
     opt::MadNLPOptions{T}
-    cnt::MadNLPCounters
+    cnt::MadNLPCounters # the counters and timers of the batch
+    icnt::BatchVector{MadNLPCounters} # the counters of each instance; for a batch of one, `cnt`
     logger::MadNLPLogger
 
     n::Int # number of variables (after reformulation)
@@ -29,20 +32,21 @@ mutable struct MadNLPSolver{
     nlb::Int
     nub::Int
 
-    # The KKT vectors are batches of one instance (`BatchMatrix` blocks); `column(x, 1)` is the
-    # vector of the instance.
+    # The vectors are batches (`BatchMatrix`, KKT vectors with `BatchMatrix` blocks) with a
+    # column per instance, and the numbers, flags and small objects of the instances are
+    # `BatchVector`s: `column(x, b)` and `mu[b]` are those of instance `b`.
     x::PV # primal (after reformulation)
-    y::VT # dual
+    y::BM # dual
     zl::PV # dual (after reformulation)
     zu::PV # dual (after reformulation)
     xl::PV # primal lower bound (after reformulation)
     xu::PV # primal upper bound (after reformulation)
 
-    obj_val::T
+    obj_val::BatchVector{T}
     f::PV
-    c::VT
+    c::BM
 
-    jacl::VT
+    jacl::BM
 
     d::KKTVec
     p::KKTVec
@@ -53,11 +57,11 @@ mutable struct MadNLPSolver{
     _w4::KKTVec
 
     x_trial::PV
-    c_trial::VT
-    obj_val_trial::T
+    c_trial::BM
+    obj_val_trial::BatchVector{T}
 
-    c_slk::SubVector{T,VT,VI}
-    rhs::VT
+    c_slk::SV
+    rhs::BM
 
     ind_ineq::VI
     ind_fixed::VI
@@ -77,39 +81,41 @@ mutable struct MadNLPSolver{
 
     iterator::Iterator
 
-    inf_pr::T
-    inf_du::T
-    inf_compl::T
-    inf_compl_mu::T
+    inf_pr::BatchVector{T}
+    inf_du::BatchVector{T}
+    inf_compl::BatchVector{T}
+    inf_compl_mu::BatchVector{T}
 
-    theta_min::T
-    theta_max::T
-    mu::T
-    tau::T
+    theta_min::BatchVector{T}
+    theta_max::BatchVector{T}
+    mu::BatchVector{T}
+    tau::BatchVector{T}
 
-    alpha::T
-    alpha_z::T
-    ftype::String
+    alpha::BatchVector{T}
+    alpha_z::BatchVector{T}
+    ftype::BatchVector{String}
 
-    del_w::T
-    del_w_last::T
-    del_c::T
+    del_w::BatchVector{T}
+    del_w_last::BatchVector{T}
+    del_c::BatchVector{T}
 
-    filter::Vector{Tuple{T,T}}
+    filter::BatchVector{Vector{Tuple{T, T}}}
 
     inertia_corrector::IC
-    RR::Union{Nothing,RobustRestorer{T,VT}}
-    watchdog::Union{Nothing, WatchdogState{T, VT}}
-    barrier_state::AdaptiveBarrierState
+    RR::RobustRestorer{T, BM} # its arrays are sized at their first use
+    watchdog::WatchdogState{T, BM} # its vectors are sized at their first use
+    barrier_state::BatchVector{AdaptiveBarrierState}
     intermediate_callback::ICB
-    status::Status
-    output::Dict
+    status::BatchVector{Status}
+    output::BatchVector{Dict}
 
     # The state that the phases keep between the sweeps of the solve loop (solver.jl)
-    ended::Bool # the iteration of this sweep is over: the later steps of the sweep skip it
-    rescue::Bool # the regular phase failed in this sweep; the feasibility rescue follows
-    resto_phase::Status # RESTORE or ROBUST once the start of that phase has run, REGULAR otherwise
-    resto_error::T # the error of the soft restoration phase at its iterate (get_F)
+    ended::BatchVector{Bool} # the iteration of this sweep is over: the later steps of the sweep skip it
+    rescue::BatchVector{Bool} # the regular phase failed in this sweep; the feasibility rescue follows
+    resto_phase::BatchVector{Status} # RESTORE or ROBUST once the start of that phase has run, REGULAR otherwise
+    resto_error::BatchVector{T} # the error of the soft restoration phase at its iterate (get_F)
+
+    _work::W # scratch values of each instance (`WORK_VALUES`)
 end
 
 # Fields of `MadNLPSolver` beyond `MadCore.SOLVER_FIELDS`, with their getters and setters.
@@ -117,18 +123,68 @@ const NLP_SOLVER_FIELDS = (
     :_w3, :_w4, :x_trial, :c_trial, :obj_val_trial, :c_slk, :x_trial_lr, :x_trial_ur,
     :iterator, :inf_compl_mu, :tau, :alpha, :alpha_z, :del_w_last, :inertia_corrector,
     :barrier_state,
-    :intermediate_callback, :output,
+    :intermediate_callback, :output, :icnt, :_work,
 )
-
-define_solver_accessors(@__MODULE__, MadNLPSolver, NLP_SOLVER_FIELDS)
 
 # Fields of the phases of the solve loop.
 const PHASE_FIELDS = (:ended, :rescue, :resto_phase, :resto_error)
 
-define_solver_accessors(@__MODULE__, MadNLPSolver, PHASE_FIELDS)
+# The fields with a value per instance (`BatchVector`s). Their getters and setters, like those of
+# a solver of one instance, read and write the value of a batch of one; the solver reads the
+# batch vectors (`solver.mu[b]`), and `instance(solver, b)` gives the values of instance `b`.
+const INSTANCE_FIELDS = (
+    :obj_val, :inf_pr, :inf_du, :inf_compl, :mu, :del_w, :del_c, :status, :obj_val_trial,
+    :inf_compl_mu, :tau, :alpha, :alpha_z, :del_w_last, :barrier_state, :output, :icnt,
+    :theta_min, :theta_max, :ftype, :filter, :ended, :rescue, :resto_phase, :resto_error,
+)
+
+# Scratch values of each instance (`MadNLPSolver._work`): the measures that a step of the iteration
+# computes on the columns (`colmap!`) and then tests, instance by instance.
+const WORK_VALUES = (
+    :theta, :varphi, :varphi_d, :theta_trial, :varphi_trial, :alpha_max, :alpha_du, :alpha_soc,
+    :theta_soc, :varphi_soc, :sc, :sd, :inf_pr_orig, :inf_compl_mu_R, :resto_error_trial,
+    :mu_prev, :mu_avg, :min_compl, :res_primal, :res_dual, :varphi0, :varphi1, :varphi_d0,
+    :varphi_d1, :norm, :norm_p, :norm_w, :norm_d,
+)
+work_values(::Type{T}, B) where {T} = (;
+    NamedTuple{WORK_VALUES}(ntuple(_ -> BatchVector{T}(B), Val(length(WORK_VALUES))))...,
+    flag = BatchVector{Bool}(B),
+)
+
+"""
+    instance(solver::MadNLPSolver, b = 1)
+
+Instance `b` of the batch `solver`, as a solver of one instance: its fields
+(`instance(solver, b).mu`) and its getters (`get_x(instance(solver, b))`) are the values and the
+vectors of instance `b`, of the types of a solver of one instance (numbers, the columns of the
+batches). The intermediate callback is called with the instance it is called for, and the
+statistics and the summary of a solve are those of its instance.
+"""
+instance(solver::MadNLPSolver, b::Integer = 1) = InstanceView(solver, Int(b))
+
+struct InstanceView{T, S <: MadNLPSolver{T}} <: AbstractMadNLPSolver{T}
+    solver::S
+    b::Int
+end
+
+@inline Base.getproperty(v::InstanceView, name::Symbol) =
+    _instance_field(getfield(v, :solver), name, getfield(v, :b))
+@inline _instance_field(solver::MadNLPSolver, name::Symbol, b) =
+    name === :cnt ? solver.icnt[b] : column(getfield(solver, name), b)
+Base.propertynames(v::InstanceView) = fieldnames(typeof(getfield(v, :solver)))
 
 include("kernels.jl")
-define_solver_accessors(@__MODULE__, MadNLPSolver, FILTER_FIELDS)
+for fields in (NLP_SOLVER_FIELDS, PHASE_FIELDS, FILTER_FIELDS)
+    define_solver_accessors(@__MODULE__, MadNLPSolver, filter(∉(INSTANCE_FIELDS), fields))
+end
+define_solver_accessors(@__MODULE__, MadNLPSolver, INSTANCE_FIELDS; per_instance = true)
+for field in (MadCore.SOLVER_FIELDS..., NLP_SOLVER_FIELDS..., PHASE_FIELDS..., FILTER_FIELDS...)
+    @eval @inline $(Symbol("get_", field))(v::InstanceView) = getproperty(v, $(QuoteNode(field)))
+end
+for field in INSTANCE_FIELDS
+    @eval @inline $(Symbol("set_", field, "!"))(v::InstanceView, x) =
+        (getfield(getfield(v, :solver), $(QuoteNode(field)))[getfield(v, :b)] = x)
+end
 include("restoration.jl")
 include("feasibility.jl")
 include("inertiacorrector.jl")
@@ -216,13 +272,13 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
     _w3 = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
     _w4 = batch(UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub))
 
-    jacl = VT(undef,n)
-    c_trial = VT(undef, m)
-    y = VT(undef, m)
-    c = VT(undef, m)
-    rhs = VT(undef, m)
+    jacl = batch(VT(undef, n))
+    c_trial = batch(VT(undef, m))
+    y = batch(VT(undef, m))
+    c = batch(VT(undef, m))
+    rhs = batch(VT(undef, m))
 
-    c_slk = view(c,cb.ind_ineq)
+    c_slk = view(c, cb.ind_ineq, :)
     x_lr = view(full(x), cb.ind_lb, :)
     x_ur = view(full(x), cb.ind_ub, :)
     xl_r = view(full(xl), cb.ind_lb, :)
@@ -248,27 +304,33 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
 
     cnt.init_time = _now() - cnt.start_time
 
+    # the values of the instances
+    B = nbatch(x)
+    icnt = BatchVector(B == 1 ? [cnt] : [MadNLPCounters(start_time = cnt.start_time) for _ in 1:B])
+    each(v) = BatchVector(fill(v, B))
     return MadNLPSolver(
         nlp, cb, kkt,
-        ipm_opt, cnt, options.logger,
+        ipm_opt, cnt, icnt, options.logger,
         n, m, nlb, nub,
         x, y, zl, zu, xl, xu,
-        zero(T), f, c,
+        each(zero(T)), f, c,
         jacl,
         d, p,
         _w1, _w2, _w3, _w4,
-        x_trial, c_trial, zero(T), c_slk, rhs,
+        x_trial, c_trial, each(zero(T)), c_slk, rhs,
         cb.ind_ineq, cb.ind_fixed, cb.ind_llb, cb.ind_uub,
         x_lr, x_ur, xl_r, xu_r, zl_r, zu_r, dx_lr, dx_ur, x_trial_lr, x_trial_ur,
         iterator,
-        zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), zero(T),
-        " ",
-        zero(T), zero(T), zero(T),
-        Tuple{T, T}[],
-        inertia_corrector, nothing, nothing, AdaptiveBarrierState(),
+        each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)),
+        each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)),
+        each(" "),
+        each(zero(T)), each(zero(T)), each(zero(T)),
+        BatchVector([Tuple{T, T}[] for _ in 1:B]),
+        inertia_corrector, RobustRestorer(y), WatchdogState(y), BatchVector([AdaptiveBarrierState() for _ in 1:B]),
         options.intermediate_callback,
-        INITIAL, Dict(),
-        false, false, REGULAR, zero(T),
+        each(INITIAL), BatchVector{Dict}([Dict() for _ in 1:B]),
+        each(false), each(false), each(REGULAR), each(zero(T)),
+        work_values(T, B),
     )
 
 end

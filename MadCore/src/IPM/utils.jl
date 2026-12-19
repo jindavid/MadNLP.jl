@@ -28,9 +28,9 @@ function MadNLPExecutionStats(solver::AbstractMadNLPSolver{T}) where {T}
     zu = similar(VT, n)
     c = similar(VT, m)
     unpack_cons!(c, get_cb(solver), get_c(solver))
-    foreach_column(unpack_x!, allcolumns(solver), x, get_cb(solver), variable(get_x(solver)))
-    foreach_column(unpack_z!, allcolumns(solver), zl, get_cb(solver), variable(get_zl(solver)))
-    foreach_column(unpack_z!, allcolumns(solver), zu, get_cb(solver), variable(get_zu(solver)))
+    unpack_x!(x, get_cb(solver), variable(get_x(solver)))
+    unpack_z!(zl, get_cb(solver), variable(get_zl(solver)))
+    unpack_z!(zu, get_cb(solver), variable(get_zu(solver)))
     return MadNLPExecutionStats(
         get_opt(solver),
         get_status(solver),
@@ -49,10 +49,10 @@ end
 
 function update!(stats::MadNLPExecutionStats, solver::AbstractMadNLPSolver)
     stats.status = get_status(solver)
-    foreach_column(unpack_x!, allcolumns(solver), stats.solution, get_cb(solver), variable(get_x(solver)))
+    unpack_x!(stats.solution, get_cb(solver), variable(get_x(solver)))
     unpack_y!(stats.multipliers, get_cb(solver), get_y(solver))
-    foreach_column(unpack_z!, allcolumns(solver), stats.multipliers_L, get_cb(solver), variable(get_zl(solver)))
-    foreach_column(unpack_z!, allcolumns(solver), stats.multipliers_U, get_cb(solver), variable(get_zu(solver)))
+    unpack_z!(stats.multipliers_L, get_cb(solver), variable(get_zl(solver)))
+    unpack_z!(stats.multipliers_U, get_cb(solver), variable(get_zu(solver)))
     stats.objective = unpack_obj(get_cb(solver), get_obj_val(solver))
     # rhs and slacks are stored in the scaled space: add them before unscaling
     stats.constraints .= get_c(solver) .+ get_rhs(solver)

@@ -178,8 +178,7 @@ function get_average_complementarity(x_lr::AbstractVector{T}, xl_r::AbstractVect
     return (cc_lb + cc_ub) / (n_lb + n_ub)
 end
 function get_average_complementarity(solver::AbstractMadNLPSolver)
-    return onecolumn(
-        get_average_complementarity,
+    return get_average_complementarity(
         get_x_lr(solver), get_xl_r(solver), get_zl_r(solver),
         get_x_ur(solver), get_xu_r(solver), get_zu_r(solver),
     )
@@ -198,8 +197,7 @@ function get_min_complementarity(x_lr::AbstractVector{T}, xl_r::AbstractVector{T
 end
 
 function get_min_complementarity(solver::AbstractMadNLPSolver)
-    return onecolumn(
-        get_min_complementarity,
+    return get_min_complementarity(
         get_x_lr(solver), get_xl_r(solver), get_zl_r(solver),
         get_x_ur(solver), get_xu_r(solver), get_zu_r(solver),
     )

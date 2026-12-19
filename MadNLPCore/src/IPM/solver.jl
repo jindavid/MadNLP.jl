@@ -36,17 +36,18 @@ function initialize!(solver::AbstractMadNLPSolver{T}) where T
 
     nlp = get_nlp(solver)
     opt = get_opt(solver)
+    M = allcolumns(solver)
 
     # Initializing variables
     @trace(get_logger(solver),"Initializing variables.")
-    foreach_column(allcolumns(solver), get_x(solver), get_xl(solver), get_xu(solver)) do x, xl, xu
+    foreach_column(M, get_x(solver), get_xl(solver), get_xu(solver), get_y(solver), get_rhs(solver)) do x, xl, xu, y, rhs
         initialize!(
             get_cb(solver),
             x,
             xl,
             xu,
-            get_y(solver),
-            get_rhs(solver),
+            y,
+            rhs,
             get_ind_ineq(solver);
             tol = opt.bound_relax_factor,
             bound_push = opt.bound_push,
@@ -61,7 +62,7 @@ function initialize!(solver::AbstractMadNLPSolver{T}) where T
     if opt.nlp_scaling
         foreach_column(
             set_scaling!,
-            allcolumns(solver),
+            M,
             get_cb(solver),
             get_x(solver),
             get_xl(solver),
@@ -87,16 +88,18 @@ function initialize!(solver::AbstractMadNLPSolver{T}) where T
     end
 
     # Initializing
-    set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
+    eval_f_wrapper!(solver, solver.obj_val, get_x(solver))
     eval_cons_wrapper!(solver, get_c(solver), get_x(solver))
     eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
 
-    theta = get_theta(get_c(solver))
-    set_theta_max!(solver, T(1e4)*max(one(T),theta))
-    set_theta_min!(solver, T(1e-4)*max(one(T),theta))
-    set_mu!(solver, get_opt(solver).barrier.mu_init)
-    set_tau!(solver, max(get_opt(solver).tau_min,one(T)-get_opt(solver).barrier.mu_init))
-    push!(get_filter(solver), (get_theta_max(solver),-T(Inf)))
+    theta = colmap!(solver._work.theta, get_theta, M, get_c(solver))
+    for b in M
+        solver.theta_max[b] = T(1.0e4) * max(one(T), theta[b])
+        solver.theta_min[b] = T(1.0e-4) * max(one(T), theta[b])
+        solver.mu[b] = get_opt(solver).barrier.mu_init
+        solver.tau[b] = max(get_opt(solver).tau_min, one(T) - get_opt(solver).barrier.mu_init)
+        push!(solver.filter[b], (solver.theta_max[b], -T(Inf)))
+    end
 
     return REGULAR
 end
@@ -114,38 +117,50 @@ function initialize_dual(solver::AbstractMadNLPSolver{T}, ::Type{DualInitializeL
     is_solved = solve_refine_wrapper!(
         get_d(solver), solver, get_p(solver), get__w4(solver)
     )
-    ny = onecolumn(norm, dual(get_d(solver)), T(Inf))
-    return if !is_solved || !isfinite(ny) || ny > get_opt(solver).constr_mult_init_max
-        fill!(get_y(solver), zero(T))
-    else
-        copyto!(get_y(solver), dual(get_d(solver)))
+    return set_multipliers!(solver, is_solved)
+end
+
+# The multipliers of the equality constraints from the least-squares estimate in `d`, or zero
+# where the estimate is not finite, is too large, or its solve failed (`is_solved`).
+function set_multipliers!(solver::AbstractMadNLPSolver{T}, is_solved) where {T}
+    M = allcolumns(solver)
+    ny = colmap!(solver._work.norm, norm, M, dual(get_d(solver)), T(Inf))
+    for b in M
+        if !is_solved || !isfinite(ny[b]) || ny[b] > get_opt(solver).constr_mult_init_max
+            fill!(column(get_y(solver), b), zero(T))
+        else
+            copyto!(column(get_y(solver), b), column(dual(get_d(solver)), b))
+        end
     end
+    return
 end
 
 function reinitialize!(solver::AbstractMadNLPSolver{T}) where T
+    M = allcolumns(solver)
     variable(get_x(solver)) .= get_x0(get_nlp(solver))
 
-    set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
+    eval_f_wrapper!(solver, solver.obj_val, get_x(solver))
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
     eval_cons_wrapper!(solver, get_c(solver), get_x(solver))
     eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
     eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
 
-    theta = get_theta(get_c(solver))
-    set_theta_max!(solver, T(1e4)*max(one(T),theta))
-    set_theta_min!(solver, T(1e-4)*max(one(T),theta))
-    set_mu!(solver, get_opt(solver).barrier.mu_init)
-    set_tau!(solver, max(get_opt(solver).tau_min,one(T)-get_opt(solver).barrier.mu_init))
-    empty!(get_filter(solver))
-    if get_RR(solver) !== nothing
-        get_RR(solver).n_feasible_returns = 0
-        get_RR(solver).n_rescues = 0
-        get_RR(solver).infeasible_seen = false
+    theta = colmap!(solver._work.theta, get_theta, M, get_c(solver))
+    RR = get_RR(solver)
+    for b in M
+        solver.theta_max[b] = T(1.0e4) * max(one(T), theta[b])
+        solver.theta_min[b] = T(1.0e-4) * max(one(T), theta[b])
+        solver.mu[b] = get_opt(solver).barrier.mu_init
+        solver.tau[b] = max(get_opt(solver).tau_min, one(T) - get_opt(solver).barrier.mu_init)
+        empty!(solver.filter[b])
+        RR.n_feasible_returns[b] = 0
+        RR.n_rescues[b] = 0
+        RR.infeasible_seen[b] = false
+        solver.icnt[b].tiny_step = false
+        # an earlier solve may have stopped inside a restoration phase
+        solver.resto_phase[b] = REGULAR
+        push!(solver.filter[b], (solver.theta_max[b], -T(Inf)))
     end
-    get_cnt(solver).tiny_step = false
-    # an earlier solve may have stopped inside a restoration phase
-    set_resto_phase!(solver, REGULAR)
-    push!(get_filter(solver), (get_theta_max(solver),-T(Inf)))
 
     return REGULAR
 end
@@ -162,7 +177,7 @@ Solve the problem formulated inside `solver`. Return the solution
 in `stats` by modifying inplace the values. The options are specified in `kwargs`.
 
 """
-solve!(solver::AbstractMadNLPSolver; kwargs...) = solve!(solver, MadNLPExecutionStats(solver); kwargs...)
+solve!(solver::AbstractMadNLPSolver; kwargs...) = solve!(solver, MadNLPExecutionStats(instance(solver)); kwargs...)
 function solve!(
     solver::AbstractMadNLPSolver,
     stats::MadNLPExecutionStats;
@@ -175,21 +190,21 @@ function solve!(
 
     # If the problem has no free variable, do nothing
     if get_n(solver) == 0
-        update!(stats, solver)
+        update!(stats, instance(solver))
         return stats
     end
 
     _reset_regions!(get_cnt(solver))
     try
-        if get_status(solver) == INITIAL
+        if all(==(INITIAL), solver.status)
             @notice(get_logger(solver),"This is $(introduce()), running with $(introduce(get_kkt(solver).linear_solver))\n")
             print_init(solver)
-            set_status!(solver, @phase_region get_cnt(solver) :initialize_time initialize!(solver))
+            fill!(solver.status, @phase_region get_cnt(solver) :initialize_time initialize!(solver))
         else # resolving the problem
-            set_status!(solver, reinitialize!(solver))
+            fill!(solver.status, reinitialize!(solver))
         end
 
-        while get_status(solver) >= REGULAR
+        while any(>=(REGULAR), solver.status)
             sweep!(solver)
         end
     catch e
@@ -222,15 +237,16 @@ function solve!(
     finally
         timer_flush!(get_cnt(solver).timer, get_cnt(solver))
         get_cnt(solver).total_time = _now() - get_cnt(solver).start_time
-        if !(get_status(solver) < SOLVE_SUCCEEDED)
-            print_summary(solver)
+        s = instance(solver)
+        if !(get_status(s) < SOLVE_SUCCEEDED)
+            print_summary(s)
         end
-        @notice(get_logger(solver),"$(Base.text_colors[color_status(get_status(solver))])EXIT: $(get_status_output(get_status(solver), get_opt(solver)))$(Base.text_colors[:normal])")
+        @notice(get_logger(solver), "$(Base.text_colors[color_status(get_status(s))])EXIT: $(get_status_output(get_status(s), get_opt(solver)))$(Base.text_colors[:normal])")
         get_opt(solver).disable_garbage_collector &&
             (GC.enable(true); @warn(get_logger(solver),"Julia garbage collector is turned back on"))
         finalize(get_logger(solver))
 
-        update!(stats,solver)
+        update!(stats, s)
     end
 
 
@@ -248,7 +264,7 @@ color_status(status::Status) =
 # restoration phase, end the iteration of the sweep (`ended`): the later steps skip it, so that a
 # phase entered in a sweep starts in the next one.
 function sweep!(solver::AbstractMadNLPSolver)
-    set_ended!(solver, false)
+    fill!(solver.ended, false)
     regular_stage!(evaluate_stage!, solver)
     regular_stage!(direction_stage!, solver)
     regular_stage!(step_stage!, solver)
@@ -263,43 +279,45 @@ end
 # returned by the stage leaves the regular phase, unless it is REGULAR (the second chance of the
 # line search, which starts a new iteration).
 function regular_stage!(stage!::F, solver::AbstractMadNLPSolver) where {F}
-    (get_status(solver) == REGULAR && !get_ended(solver)) || return
+    b = only(allcolumns(solver))
+    (solver.status[b] == REGULAR && !solver.ended[b]) || return
     status = stage!(solver)
     status === nothing && return
-    set_ended!(solver, true)
-    set_status!(solver, status)
+    solver.ended[b] = true
+    solver.status[b] = status
     # A failed regular phase gets the rescue from where it stopped.
     if status in (SEARCH_DIRECTION_BECOMES_TOO_SMALL, DIVERGING_ITERATES) && get_opt(solver).feasibility_fallback
-        set_rescue!(solver, true)
+        solver.rescue[b] = true
     end
     return
 end
 
 # The feasibility rescue of a regular phase that failed in this sweep.
 function rescue_step!(solver::AbstractMadNLPSolver)
-    get_rescue(solver) || return
-    set_rescue!(solver, false)
-    get_cnt(solver).restoration_cnt += 1
-    set_status!(solver, @phase_region get_cnt(solver) :restoration_time feasibility_rescue!(solver, get_status(solver); from_entry = false))
+    b = only(allcolumns(solver))
+    solver.rescue[b] || return
+    solver.rescue[b] = false
+    solver.icnt[b].restoration_cnt += 1
+    solver.status[b] = @phase_region get_cnt(solver) :restoration_time feasibility_rescue!(solver, solver.status[b]; from_entry = false)
     return
 end
 
 # An iteration of the soft restoration phase, after the start of the phase in its first one.
 function restore_step!(solver::AbstractMadNLPSolver)
-    (get_status(solver) == RESTORE && !get_ended(solver)) || return
-    set_ended!(solver, true)
-    cnt = get_cnt(solver)
-    status = @phase_region cnt :restoration_time begin
-        if get_resto_phase(solver) != RESTORE
-            cnt.restoration_cnt += 1
+    b = only(allcolumns(solver))
+    (solver.status[b] == RESTORE && !solver.ended[b]) || return
+    solver.ended[b] = true
+    status = @phase_region get_cnt(solver) :restoration_time begin
+        if solver.resto_phase[b] != RESTORE
+            solver.icnt[b].restoration_cnt += 1
             start_restore!(solver)
-            set_resto_phase!(solver, RESTORE)
+            solver.resto_phase[b] = RESTORE
         end
         restore_iteration!(solver)
     end
     if status !== nothing
-        set_resto_phase!(solver, REGULAR)
-        set_status!(solver, status)
+        solver.resto_phase[b] = REGULAR
+        solver.status[b] = status
     end
     return
 end
@@ -307,21 +325,21 @@ end
 # An iteration of the robust restoration phase, after the start of the phase in its first one,
 # and with the end of the phase in its last one.
 function robust_step!(solver::AbstractMadNLPSolver)
-    (get_status(solver) == ROBUST && !get_ended(solver)) || return
-    set_ended!(solver, true)
-    cnt = get_cnt(solver)
-    status = @phase_region cnt :restoration_time begin
-        if get_resto_phase(solver) != ROBUST
-            cnt.restoration_cnt += 1
+    b = only(allcolumns(solver))
+    (solver.status[b] == ROBUST && !solver.ended[b]) || return
+    solver.ended[b] = true
+    status = @phase_region get_cnt(solver) :restoration_time begin
+        if solver.resto_phase[b] != ROBUST
+            solver.icnt[b].restoration_cnt += 1
             start_robust!(solver)
-            set_resto_phase!(solver, ROBUST)
+            solver.resto_phase[b] = ROBUST
         end
         status = robust_iteration!(solver)
         status === nothing ? nothing : finish_robust!(solver, status)
     end
     if status !== nothing
-        set_resto_phase!(solver, REGULAR)
-        set_status!(solver, status)
+        solver.resto_phase[b] = REGULAR
+        solver.status[b] = status
     end
     return
 end
@@ -331,12 +349,12 @@ end
 
 # The derivatives at the iterate and the termination tests.
 function evaluate_stage!(solver::AbstractMadNLPSolver)
-    cnt = get_cnt(solver)
+    cnt = solver.icnt[only(allcolumns(solver))]
     if (cnt.k != 0 && !get_opt(solver).jacobian_constant)
         eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
     end
 
-    status, _ = @phase_region cnt :convergence_time _check_convergence!(solver)
+    status = @phase_region get_cnt(solver) :convergence_time _check_convergence!(solver)
     status === nothing || return status
 
     # evaluate Hessian
@@ -350,16 +368,17 @@ end
 # correction, and solved.
 function direction_stage!(solver::AbstractMadNLPSolver{T}) where {T}
     cnt = get_cnt(solver)
+    M = allcolumns(solver)
     # the scaling of the termination tests, from the multipliers that evaluate_stage! used
-    sc = onecolumn(get_sc, get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
+    sc = colmap!(solver._work.sc, get_sc, M, get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
     @phase_region cnt :barrier_time _update_barrier_parameter!(solver, sc)
 
     # factorize the KKT system and solve Newton step
     @trace(get_logger(solver), "Computing the Newton step.")
     @phase_region cnt :step_setup_time begin
         set_aug_diagonal!(get_kkt(solver), solver)
-        set_aug_rhs!(solver, get_kkt(solver), get_c(solver), get_mu(solver))
-        dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), get_mu(solver), get_opt(solver).kappa_d)
+        set_aug_rhs!(solver, get_kkt(solver), get_c(solver), solver.mu)
+        foreach_column(dual_inf_perturbation!, M, primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), solver.mu, get_opt(solver).kappa_d)
     end
     (@phase_region cnt :inertia_time inertia_correction!(get_inertia_corrector(solver), solver)) || return ROBUST
     return nothing
@@ -373,117 +392,131 @@ end
 
 # The accepted step: the next iterate.
 function update_stage!(solver::AbstractMadNLPSolver)
-    cnt = get_cnt(solver)
-    @phase_region cnt :update_time _update_iterate!(solver)
+    @phase_region get_cnt(solver) :update_time _update_iterate!(solver)
 
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
 
-    # count consecutive shortened steps outside a watchdog
-    if get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && !wd.in_watchdog
-        wd.shortened_iter = cnt.l == 1 ? 0 : wd.shortened_iter + 1
+    wd = watchdog_state(solver)
+    for b in allcolumns(solver)
+        cnt = solver.icnt[b]
+        # count consecutive shortened steps outside a watchdog
+        if get_opt(solver).watchdog && wd !== nothing && !wd.in_watchdog[b]
+            wd.shortened_iter[b] = cnt.l == 1 ? 0 : wd.shortened_iter[b] + 1
+        end
+        cnt.k += 1
     end
-
-    cnt.k += 1
     @trace(get_logger(solver), "Proceeding to the next interior point iteration.")
     return nothing
 end
 
 # The parts of the stages, each timed in its own field of the counters.
 
-# residuals, printing and termination tests; a status to stop with (or nothing) and sc
+# residuals, printing and termination tests; a status to stop with, or nothing
 function _check_convergence!(solver::AbstractMadNLPSolver{T}) where {T}
-    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver))
-    sd = onecolumn(get_sd, get_y(solver), get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
-    sc = onecolumn(get_sc, get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
-    set_inf_pr!(solver, get_inf_pr(get_c(solver)))
-    set_inf_du!(
-        solver, onecolumn(
-            get_inf_du,
-            full(get_f(solver)),
-            full(get_zl(solver)),
-            full(get_zu(solver)),
-            get_jacl(solver),
-            sd,
-        )
+    M = allcolumns(solver)
+    w = solver._work
+    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver), M)
+    colmap!(w.sd, get_sd, M, get_y(solver), get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
+    colmap!(w.sc, get_sc, M, get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
+    colmap!(solver.inf_pr, get_inf_pr, M, get_c(solver))
+    colmap!(
+        solver.inf_du,
+        get_inf_du,
+        M,
+        full(get_f(solver)),
+        full(get_zl(solver)),
+        full(get_zu(solver)),
+        get_jacl(solver),
+        w.sd,
     )
-    set_inf_compl!(solver, get_inf_compl(solver, sc; mu = zero(T)))
+    colmap!(solver.inf_compl, get_inf_compl, M, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), w.sc)
 
     print_iter(solver)
 
     # evaluate termination criteria
     @trace(get_logger(solver), "Evaluating termination criteria.")
-    !(get_intermediate_callback(solver)(solver, UserCallbackRegular())::Bool) && return (USER_REQUESTED_STOP, sc)
-    inf_total = get_inf_total(solver)
-    inf_total <= get_opt(solver).tol && return (SOLVE_SUCCEEDED, sc)
+    b = only(M)
+    cnt = solver.icnt[b]
+    !(get_intermediate_callback(solver)(instance(solver, b), UserCallbackRegular())::Bool) && return USER_REQUESTED_STOP
+    # The convergence test uses this measure in place of the slack residual; the filter and the
+    # barrier sub-problem keep the slack residual.
+    get_inf_pr_orig!(w.inf_pr_orig, solver, M)
+    inf_total = max(w.inf_pr_orig[b], solver.inf_du[b], solver.inf_compl[b])
+    inf_total <= get_opt(solver).tol && return SOLVE_SUCCEEDED
     inf_total <= get_opt(solver).acceptable_tol ?
         (
-            get_cnt(solver).acceptable_cnt < get_opt(solver).acceptable_iter ?
-            get_cnt(solver).acceptable_cnt += 1 : return (SOLVED_TO_ACCEPTABLE_LEVEL, sc)
-        ) : (get_cnt(solver).acceptable_cnt = 0)
+            cnt.acceptable_cnt < get_opt(solver).acceptable_iter ?
+            cnt.acceptable_cnt += 1 : return SOLVED_TO_ACCEPTABLE_LEVEL
+        ) : (cnt.acceptable_cnt = 0)
     # As in Ipopt, the iterates diverge when the primal variables grow past the tolerance.
     # A watchdog trial step may blow up the iterate before the rollback, so the test waits
     # until the watchdog ends.
-    !watchdog_active(solver) &&
-        onecolumn(norm, variable(get_x(solver)), Inf) > get_opt(solver).diverging_iterates_tol && return (DIVERGING_ITERATES, sc)
-    get_cnt(solver).k >= get_opt(solver).max_iter && return (MAXIMUM_ITERATIONS_EXCEEDED, sc)
-    _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return (MAXIMUM_WALLTIME_EXCEEDED, sc)
-    return (nothing, sc)
+    if !watchdog_active(solver, b)
+        colmap!(w.norm, norm, M, variable(get_x(solver)), Inf)
+        w.norm[b] > get_opt(solver).diverging_iterates_tol && return DIVERGING_ITERATES
+    end
+    cnt.k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
+    _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
+    return nothing
 end
 
 function _update_barrier_parameter!(solver::AbstractMadNLPSolver{T}, sc) where {T}
     @trace(get_logger(solver), "Updating the barrier parameter.")
-    mu_prev = get_mu(solver)
+    mu_prev = copyto!(solver._work.mu_prev, solver.mu)
     update_barrier!(get_opt(solver).barrier, solver, sc)
-    # The tiny-step flag is about the last step only: clear it whichever barrier rule ran.
-    get_cnt(solver).tiny_step = false
-    # A change of the barrier parameter keeps a watchdog going, with the reference values
-    # re-evaluated at the new μ: the barrier objective and its directional derivative are
-    # affine in μ. This deviates from Ipopt, which resets the watchdog here. A later rollback
-    # restores the direction computed for the old μ, which need not be a descent direction
-    # for the new barrier objective; the filter and θ tests still guard acceptance.
-    if watchdog_active(solver) && get_mu(solver) != mu_prev
-        update_watchdog_reference!(watchdog_state(solver), get_mu(solver))
+    for b in allcolumns(solver)
+        # The tiny-step flag is about the last step only: clear it whichever barrier rule ran.
+        solver.icnt[b].tiny_step = false
+        # A change of the barrier parameter keeps a watchdog going, with the reference values
+        # re-evaluated at the new μ: the barrier objective and its directional derivative are
+        # affine in μ. This deviates from Ipopt, which resets the watchdog here. A later rollback
+        # restores the direction computed for the old μ, which need not be a descent direction
+        # for the new barrier objective; the filter and θ tests still guard acceptance.
+        if watchdog_active(solver, b) && solver.mu[b] != mu_prev[b]
+            update_watchdog_reference!(watchdog_state(solver), b, solver.mu[b])
+        end
     end
     return
 end
 
 # the watchdog, the filter line search and the slack reset; the line search status
 function _line_search_step!(solver::AbstractMadNLPSolver{T}) where {T}
+    b = only(allcolumns(solver))
     # After watchdog_shortened_iter_trigger consecutive shortened steps, the watchdog saves the
     # iterate and takes up to watchdog_trial_iter_max full steps, as in Ipopt.
     if get_opt(solver).watchdog && hasfield(typeof(solver), :watchdog)
-        get_watchdog(solver) === nothing && set_watchdog!(solver, WatchdogState(solver))
         wd = get_watchdog(solver)
-        if !wd.in_watchdog && wd.shortened_iter >= get_opt(solver).watchdog_shortened_iter_trigger
+        isempty(wd.d_ref) && size_watchdog!(wd, solver)
+        if !wd.in_watchdog[b] && wd.shortened_iter[b] >= get_opt(solver).watchdog_shortened_iter_trigger
             save_watchdog_iterate!(solver, wd)
-            wd.in_watchdog = true
-            wd.trial_iter = 0
-            wd.shortened_iter = 0
+            wd.in_watchdog[b] = true
+            wd.trial_iter[b] = 0
+            wd.shortened_iter[b] = 0
         end
     end
 
     @trace(get_logger(solver), "Backtracking line search initiated.")
     status = filter_line_search!(solver)
-    if watchdog_active(solver)
+    if watchdog_active(solver, b)
         wd = watchdog_state(solver)
-        if status == LINESEARCH_SUCCEEDED && get_ftype(solver) != "w"
+        if status == LINESEARCH_SUCCEEDED && solver.ftype[b] != "w"
             # a step accepted relative to the reference ends the watchdog
-            wd.in_watchdog = false
+            wd.in_watchdog[b] = false
         elseif status == LINESEARCH_SUCCEEDED
             # a tentative full step, not acceptable relative to the reference
-            wd.trial_iter += 1
-            if wd.trial_iter > get_opt(solver).watchdog_trial_iter_max
+            wd.trial_iter[b] += 1
+            if wd.trial_iter[b] > get_opt(solver).watchdog_trial_iter_max
                 # no progress: roll back and take the usual line search from the reference.
                 # A second-order correction there solves with the KKT system factorized at
                 # the tentative point; the filter still vets any step it produces.
                 restore_watchdog_iterate!(solver, wd)
-                wd.in_watchdog = false
+                wd.in_watchdog[b] = false
                 status = filter_line_search!(solver)
             end
         else
             # the watchdog failed: roll back and take the usual line search from the reference
             restore_watchdog_iterate!(solver, wd)
-            wd.in_watchdog = false
+            wd.in_watchdog[b] = false
             status = filter_line_search!(solver)
         end
     end
@@ -498,30 +531,31 @@ end
 
 function _update_iterate!(solver::AbstractMadNLPSolver{T}) where {T}
     @trace(get_logger(solver), "Updating primal-dual variables.")
+    M = allcolumns(solver)
     copyto!(full(get_x(solver)), full(get_x_trial(solver)))
     copyto!(get_c(solver), get_c_trial(solver))
-    set_obj_val!(solver, get_obj_val_trial(solver))
-    foreach_column(adjust_boundary!, allcolumns(solver), get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
+    copyto!(solver.obj_val, solver.obj_val_trial)
+    foreach_column(adjust_boundary!, M, get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), solver.mu)
 
-    foreach_column(axpy!, allcolumns(solver), get_alpha(solver), dual(get_d(solver)), get_y(solver))
+    foreach_column(axpy!, M, solver.alpha, dual(get_d(solver)), get_y(solver))
 
-    get_zl_r(solver) .+= get_alpha_z(solver) .* dual_lb(get_d(solver))
-    get_zu_r(solver) .+= get_alpha_z(solver) .* dual_ub(get_d(solver))
+    foreach_column(_add_scaled!, M, get_zl_r(solver), solver.alpha_z, dual_lb(get_d(solver)))
+    foreach_column(_add_scaled!, M, get_zu_r(solver), solver.alpha_z, dual_ub(get_d(solver)))
     foreach_column(
         reset_bound_dual!,
-        allcolumns(solver),
+        M,
         primal(get_zl(solver)),
         primal(get_x(solver)),
         primal(get_xl(solver)),
-        get_mu(solver), get_opt(solver).kappa_sigma,
+        solver.mu, get_opt(solver).kappa_sigma,
     )
     foreach_column(
         reset_bound_dual!,
-        allcolumns(solver),
+        M,
         primal(get_zu(solver)),
         primal(get_xu(solver)),
         primal(get_x(solver)),
-        get_mu(solver), get_opt(solver).kappa_sigma,
+        solver.mu, get_opt(solver).kappa_sigma,
     )
     return
 end
@@ -539,14 +573,16 @@ end
 
 # The start of the soft restoration phase: the backup of the iterate, and the error there.
 function start_restore!(solver::AbstractMadNLPSolver{T}) where {T}
-    set_del_w!(solver, zero(T))
+    M = allcolumns(solver)
     # Backup the previous primal iterate
     copyto!(primal(get__w1(solver)), full(get_x(solver)))
     copyto!(dual(get__w1(solver)), get_y(solver))
     copyto!(dual(get__w2(solver)), get_c(solver))
 
-    F = onecolumn(
+    colmap!(
+        solver.resto_error,
         get_F,
+        M,
         get_c(solver),
         primal(get_f(solver)),
         primal(get_zl(solver)),
@@ -558,11 +594,13 @@ function start_restore!(solver::AbstractMadNLPSolver{T}) where {T}
         get_xu_r(solver),
         get_x_ur(solver),
         get_zu_r(solver),
-        get_mu(solver),
+        solver.mu,
     )
-    set_resto_error!(solver, F)
-    set_alpha_z!(solver, zero(T))
-    set_ftype!(solver, "R")
+    for b in M
+        solver.del_w[b] = zero(T)
+        solver.alpha_z[b] = zero(T)
+        solver.ftype[b] = "R"
+    end
     return
 end
 
@@ -570,35 +608,38 @@ end
 # the new iterate, and the next direction. Returns the status that ends the phase, or `nothing`;
 # the error of the phase at its iterate is kept in `resto_error`.
 function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
-    alpha_max = onecolumn(
+    M = allcolumns(solver)
+    b = only(M)
+    w = solver._work
+    alpha_max = colmap!(
+        w.alpha_max,
         get_alpha_max,
+        M,
         primal(get_x(solver)),
         primal(get_xl(solver)),
         primal(get_xu(solver)),
         primal(get_d(solver)),
-        get_tau(solver),
+        solver.tau,
     )
-    set_alpha!(
-        solver, min(
-            alpha_max,
-            onecolumn(get_alpha_z, get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), get_tau(solver)),
-        )
-    )
+    alpha_du = colmap!(w.alpha_du, get_alpha_z, M, get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), solver.tau)
+    solver.alpha[b] = min(alpha_max[b], alpha_du[b])
 
-    foreach_column(axpy!, allcolumns(solver), get_alpha(solver), primal(get_d(solver)), full(get_x(solver)))
-    foreach_column(axpy!, allcolumns(solver), get_alpha(solver), dual(get_d(solver)), get_y(solver))
-    get_zl_r(solver) .+= get_alpha(solver) .* dual_lb(get_d(solver))
-    get_zu_r(solver) .+= get_alpha(solver) .* dual_ub(get_d(solver))
+    foreach_column(axpy!, M, solver.alpha, primal(get_d(solver)), full(get_x(solver)))
+    foreach_column(axpy!, M, solver.alpha, dual(get_d(solver)), get_y(solver))
+    foreach_column(_add_scaled!, M, get_zl_r(solver), solver.alpha, dual_lb(get_d(solver)))
+    foreach_column(_add_scaled!, M, get_zu_r(solver), solver.alpha, dual_ub(get_d(solver)))
 
     eval_cons_wrapper!(solver, get_c(solver), get_x(solver))
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
-    set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
+    eval_f_wrapper!(solver, solver.obj_val, get_x(solver))
 
     !get_opt(solver).jacobian_constant && eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
-    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver))
+    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver), M)
 
-    F_trial = onecolumn(
+    F_trial = colmap!(
+        w.resto_error_trial,
         get_F,
+        M,
         get_c(solver),
         primal(get_f(solver)),
         primal(get_zl(solver)),
@@ -610,62 +651,63 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
         get_xu_r(solver),
         get_x_ur(solver),
         get_zu_r(solver),
-        get_mu(solver),
+        solver.mu,
     )
     # a trial point whose error is not finite (an evaluation at it failed) falls back too
-    if !(F_trial <= get_opt(solver).soft_resto_pderror_reduction_factor * get_resto_error(solver))
+    if !(F_trial[b] <= get_opt(solver).soft_resto_pderror_reduction_factor * solver.resto_error[b])
         copyto!(primal(get_x(solver)), primal(get__w1(solver)))
         copyto!(get_y(solver), dual(get__w1(solver)))
         copyto!(get_c(solver), dual(get__w2(solver))) # restore the previous primal iterate
         return ROBUST
     end
 
-    foreach_column(adjust_boundary!, allcolumns(solver), get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
+    foreach_column(adjust_boundary!, M, get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), solver.mu)
 
-    set_resto_error!(solver, F_trial)
+    solver.resto_error[b] = F_trial[b]
 
-    theta = get_theta(get_c(solver))
-    varphi = onecolumn(get_varphi, get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
+    theta = colmap!(w.theta, get_theta, M, get_c(solver))
+    varphi = colmap!(w.varphi, get_varphi, M, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu)
 
-    get_cnt(solver).k += 1
-    !(get_intermediate_callback(solver)(solver, UserCallbackRestore())::Bool) && return USER_REQUESTED_STOP
+    cnt = solver.icnt[b]
+    cnt.k += 1
+    !(get_intermediate_callback(solver)(instance(solver, b), UserCallbackRestore())::Bool) && return USER_REQUESTED_STOP
 
-    is_filter_acceptable(get_filter(solver), theta, varphi) ? (return REGULAR) : (get_cnt(solver).t += 1)
-    get_cnt(solver).k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
+    is_filter_acceptable(solver.filter[b], theta[b], varphi[b]) ? (return REGULAR) : (cnt.t += 1)
+    cnt.k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
     _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
 
 
-    sd = onecolumn(get_sd, get_y(solver), get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
-    sc = onecolumn(get_sc, get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
-    set_inf_pr!(solver, get_inf_pr(get_c(solver)))
-    set_inf_du!(
-        solver, onecolumn(
-            get_inf_du,
-            primal(get_f(solver)),
-            primal(get_zl(solver)),
-            primal(get_zu(solver)),
-            get_jacl(solver),
-            sd,
-        )
+    colmap!(w.sd, get_sd, M, get_y(solver), get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    colmap!(w.sc, get_sc, M, get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    colmap!(solver.inf_pr, get_inf_pr, M, get_c(solver))
+    colmap!(
+        solver.inf_du,
+        get_inf_du,
+        M,
+        primal(get_f(solver)),
+        primal(get_zl(solver)),
+        primal(get_zu(solver)),
+        get_jacl(solver),
+        w.sd,
     )
 
-    set_inf_compl!(solver, onecolumn(get_inf_compl, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), sc))
-    set_inf_compl_mu!(solver, onecolumn(get_inf_compl, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), get_mu(solver), sc))
+    colmap!(solver.inf_compl, get_inf_compl, M, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), w.sc)
+    colmap!(solver.inf_compl_mu, get_inf_compl, M, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), solver.mu, w.sc)
     print_iter(solver)
 
     !get_opt(solver).hessian_constant && eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
     set_aug_diagonal!(get_kkt(solver), solver)
-    set_aug_rhs!(solver, get_kkt(solver), get_c(solver), get_mu(solver))
+    set_aug_rhs!(solver, get_kkt(solver), get_c(solver), solver.mu)
 
-    dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), get_mu(solver), get_opt(solver).kappa_d)
+    foreach_column(dual_inf_perturbation!, M, primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), solver.mu, get_opt(solver).kappa_d)
     factorize_wrapper!(solver)
     # a failed refinement or a non-finite step (a failed Cholesky factorization of a nonconvex
     # problem) goes to the robust restoration phase
     solve_refine_wrapper!(
         get_d(solver), solver, get_p(solver), get__w4(solver)
-    ) && onecolumn(Base.Fix1(all, isfinite), full(get_d(solver))) || return ROBUST
+    ) && colmap!(w.flag, Base.Fix1(all, isfinite), M, full(get_d(solver)))[b] || return ROBUST
 
-    set_ftype!(solver, "f")
+    solver.ftype[b] = "f"
     return nothing
 end
 
@@ -682,15 +724,12 @@ function return_to_regular!(solver::AbstractMadNLPSolver{T}) where {T}
     is_solved = solve_refine_wrapper!(
         get_d(solver), solver, get_p(solver), get__w4(solver)
     )
-    ny = onecolumn(norm, dual(get_d(solver)), Inf)
-    if !is_solved || !isfinite(ny) || ny > get_opt(solver).constr_mult_init_max
-        fill!(get_y(solver), zero(T))
-    else
-        copyto!(get_y(solver), dual(get_d(solver)))
-    end
+    set_multipliers!(solver, is_solved)
 
-    get_cnt(solver).k += 1
-    get_cnt(solver).t += 1
+    for b in allcolumns(solver)
+        solver.icnt[b].k += 1
+        solver.icnt[b].t += 1
+    end
     return
 end
 
@@ -707,13 +746,14 @@ end
 
 # The start of the robust restoration phase.
 function start_robust!(solver::AbstractMadNLPSolver)
+    b = only(allcolumns(solver))
     # The watchdog belongs to the regular phase. Restoration entered from a tentative point
     # starts from the reference instead.
     if (wd = watchdog_state(solver)) !== nothing
-        wd.in_watchdog && restore_watchdog_iterate!(solver, wd)
-        wd.in_watchdog = false
-        wd.shortened_iter = 0
-        wd.trial_iter = 0
+        wd.in_watchdog[b] && restore_watchdog_iterate!(solver, wd)
+        wd.in_watchdog[b] = false
+        wd.shortened_iter[b] = 0
+        wd.trial_iter[b] = 0
     end
     initialize_robust_restorer!(solver)
     return
@@ -725,67 +765,74 @@ function finish_robust!(solver::AbstractMadNLPSolver, status::Status)
     get_opt(solver).feasibility_fallback || return status
     status in (RESTORATION_FAILED, SEARCH_DIRECTION_BECOMES_TOO_SMALL, INFEASIBLE_PROBLEM_DETECTED) || return status
     RR::RobustRestorer = get_RR(solver)
-    status == INFEASIBLE_PROBLEM_DETECTED && (RR.infeasible_seen = true)
-    return restoration_verdict(RR, feasibility_rescue!(solver, status; from_entry = true))
+    b = only(allcolumns(solver))
+    status == INFEASIBLE_PROBLEM_DETECTED && (RR.infeasible_seen[b] = true)
+    return restoration_verdict(RR, b, feasibility_rescue!(solver, status; from_entry = true))
 end
 
 # One iteration of the robust restoration phase. Returns the status that ends the phase, or
 # `nothing`.
 function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     RR = get_RR(solver)
+    M = allcolumns(solver)
+    b = only(M)
+    w = solver._work
     if !get_opt(solver).jacobian_constant
         eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
     end
-    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver))
+    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver), M)
 
     # evaluate termination criteria
     @trace(get_logger(solver), "Evaluating restoration phase termination criteria.")
-    sd = onecolumn(get_sd, get_y(solver), get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
-    sc = onecolumn(get_sc, get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
-    set_inf_pr!(solver, get_inf_pr(get_c(solver)))
-    set_inf_du!(
-        solver, onecolumn(
-            get_inf_du,
-            primal(get_f(solver)),
-            primal(get_zl(solver)),
-            primal(get_zu(solver)),
-            get_jacl(solver),
-            sd,
-        )
+    colmap!(w.sd, get_sd, M, get_y(solver), get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    colmap!(w.sc, get_sc, M, get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    colmap!(solver.inf_pr, get_inf_pr, M, get_c(solver))
+    colmap!(
+        solver.inf_du,
+        get_inf_du,
+        M,
+        primal(get_f(solver)),
+        primal(get_zl(solver)),
+        primal(get_zu(solver)),
+        get_jacl(solver),
+        w.sd,
     )
-    set_inf_compl!(solver, onecolumn(get_inf_compl, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), sc))
+    colmap!(solver.inf_compl, get_inf_compl, M, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), w.sc)
 
     # Robust restoration phase error
-    RR.inf_pr_R = get_inf_pr_R(get_c(solver), RR.pp, RR.nn)
-    RR.inf_du_R = onecolumn(get_inf_du_R, RR.f_R, get_y(solver), primal(get_zl(solver)), primal(get_zu(solver)), get_jacl(solver), RR.zp, RR.zn, get_opt(solver).rho, sd)
-    RR.inf_compl_R = onecolumn(
+    colmap!(RR.inf_pr_R, get_inf_pr_R, M, get_c(solver), RR.pp, RR.nn)
+    colmap!(RR.inf_du_R, get_inf_du_R, M, RR.f_R, get_y(solver), primal(get_zl(solver)), primal(get_zu(solver)), get_jacl(solver), RR.zp, RR.zn, get_opt(solver).rho, w.sd)
+    colmap!(
+        RR.inf_compl_R,
         get_inf_compl_R,
-        get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), RR.pp, RR.zp, RR.nn, RR.zn, zero(T), sc
+        M,
+        get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), RR.pp, RR.zp, RR.nn, RR.zn, zero(T), w.sc
     )
 
     print_iter(solver; is_resto = true)
-    !(get_intermediate_callback(solver)(solver, UserCallbackRobust())::Bool) && return USER_REQUESTED_STOP
+    !(get_intermediate_callback(solver)(instance(solver, b), UserCallbackRobust())::Bool) && return USER_REQUESTED_STOP
 
-    if max(RR.inf_pr_R, RR.inf_du_R, RR.inf_compl_R) <= get_opt(solver).tol
+    if max(RR.inf_pr_R[b], RR.inf_du_R[b], RR.inf_compl_R[b]) <= get_opt(solver).tol
         # A feasible point is not evidence of infeasibility: the regular phase takes over,
         # with a filter that no longer blocks the point.
-        if get_inf_pr(get_c(solver)) <= get_opt(solver).tol && RR.n_feasible_returns < MAX_FEASIBLE_RETURNS
-            RR.n_feasible_returns += 1
-            empty!(get_filter(solver))
-            push!(get_filter(solver), (get_theta_max(solver), -T(Inf)))
-            set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
+        if solver.inf_pr[b] <= get_opt(solver).tol && RR.n_feasible_returns[b] < MAX_FEASIBLE_RETURNS
+            RR.n_feasible_returns[b] += 1
+            empty!(solver.filter[b])
+            push!(solver.filter[b], (solver.theta_max[b], -T(Inf)))
+            eval_f_wrapper!(solver, solver.obj_val, get_x(solver))
             eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
             return_to_regular!(solver)
             return REGULAR
         end
         return INFEASIBLE_PROBLEM_DETECTED
     end
-    get_cnt(solver).k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
+    cnt = solver.icnt[b]
+    cnt.k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
     _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
 
     # update the barrier parameter
     @trace(get_logger(solver), "Updating restoration phase barrier parameter.")
-    _update_monotone_RR!(get_opt(solver).barrier, solver, sc)
+    _update_monotone_RR!(get_opt(solver).barrier, solver, w.sc)
 
     # compute the Newton step
     if !get_opt(solver).hessian_constant
@@ -797,7 +844,8 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     set_aug_RR!(get_kkt(solver), solver, RR)
     set_aug_rhs_RR!(solver, get_kkt(solver), RR, get_opt(solver).rho)
     inertia_correction!(get_inertia_corrector(solver), solver) || return RESTORATION_FAILED
-    finish_aug_solve_RR!(
+    foreach_column(
+        finish_aug_solve_RR!, M,
         RR.dpp, RR.dnn, RR.dzp, RR.dzn, get_y(solver), dual(get_d(solver)),
         RR.pp, RR.nn, RR.zp, RR.zn, RR.mu_R, get_opt(solver).rho
     )
@@ -815,19 +863,19 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     copyto!(RR.pp, RR.pp_trial)
     copyto!(RR.nn, RR.nn_trial)
 
-    RR.obj_val_R = RR.obj_val_R_trial
+    copyto!(RR.obj_val_R, RR.obj_val_R_trial)
     set_f_RR!(solver, RR)
 
-    foreach_column(axpy!, allcolumns(solver), get_alpha(solver), dual(get_d(solver)), get_y(solver))
-    axpy!(get_alpha_z(solver), RR.dzp, RR.zp)
-    axpy!(get_alpha_z(solver), RR.dzn, RR.zn)
+    foreach_column(axpy!, M, solver.alpha, dual(get_d(solver)), get_y(solver))
+    foreach_column(axpy!, M, solver.alpha_z, RR.dzp, RR.zp)
+    foreach_column(axpy!, M, solver.alpha_z, RR.dzn, RR.zn)
 
-    get_zl_r(solver) .+= get_alpha_z(solver) .* dual_lb(get_d(solver))
-    get_zu_r(solver) .+= get_alpha_z(solver) .* dual_ub(get_d(solver))
+    foreach_column(_add_scaled!, M, get_zl_r(solver), solver.alpha_z, dual_lb(get_d(solver)))
+    foreach_column(_add_scaled!, M, get_zu_r(solver), solver.alpha_z, dual_ub(get_d(solver)))
 
     foreach_column(
         reset_bound_dual!,
-        allcolumns(solver),
+        M,
         primal(get_zl(solver)),
         primal(get_x(solver)),
         primal(get_xl(solver)),
@@ -835,101 +883,110 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     )
     foreach_column(
         reset_bound_dual!,
-        allcolumns(solver),
+        M,
         primal(get_zu(solver)),
         primal(get_xu(solver)),
         primal(get_x(solver)),
         RR.mu_R, get_opt(solver).kappa_sigma,
     )
-    reset_bound_dual!(RR.zp, RR.pp, RR.mu_R, get_opt(solver).kappa_sigma)
-    reset_bound_dual!(RR.zn, RR.nn, RR.mu_R, get_opt(solver).kappa_sigma)
+    foreach_column(reset_bound_dual!, M, RR.zp, RR.pp, RR.mu_R, get_opt(solver).kappa_sigma)
+    foreach_column(reset_bound_dual!, M, RR.zn, RR.nn, RR.mu_R, get_opt(solver).kappa_sigma)
 
-    foreach_column(adjust_boundary!, allcolumns(solver), get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
+    foreach_column(adjust_boundary!, M, get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), solver.mu)
 
     # check if going back to regular phase
     @trace(get_logger(solver), "Checking if going back to regular phase.")
-    set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
+    eval_f_wrapper!(solver, solver.obj_val, get_x(solver))
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
-    theta = get_theta(get_c(solver))
-    varphi = onecolumn(get_varphi, get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
+    theta = colmap!(w.theta, get_theta, M, get_c(solver))
+    varphi = colmap!(w.varphi, get_varphi, M, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu)
 
-    if is_filter_acceptable(get_filter(solver), theta, varphi) &&
-            theta <= get_opt(solver).required_infeasibility_reduction * RR.theta_ref
+    if is_filter_acceptable(solver.filter[b], theta[b], varphi[b]) &&
+            theta[b] <= get_opt(solver).required_infeasibility_reduction * RR.theta_ref[b]
 
         return_to_regular!(solver)
         return REGULAR
     end
 
-    get_cnt(solver).k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
+    cnt.k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
     _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
 
     @trace(get_logger(solver), "Proceeding to the next restoration phase iteration.")
-    get_cnt(solver).k += 1
-    get_cnt(solver).t += 1
+    cnt.k += 1
+    cnt.t += 1
     return nothing
 end
 
+# alpha_max, theta, varphi, theta_trial and varphi_d: the values of the line search, per instance
 function second_order_correction(solver::AbstractMadNLPSolver,alpha_max,theta,varphi,
                                  theta_trial,varphi_d,switching_condition::Bool)
     @trace(get_logger(solver),"Second-order correction started.")
+    M = allcolumns(solver)
+    b = only(M)
+    w = solver._work
 
     # The correction step is solved into _w1; c_soc lives in _w2, which the solve does not overwrite.
     wx = primal(get__w1(solver))
     c_soc = dual(get__w2(solver))
     copyto!(c_soc, get_c_trial(solver))
-    foreach_column(axpy!, allcolumns(solver), alpha_max, get_c(solver), c_soc)
+    foreach_column(axpy!, M, alpha_max, get_c(solver), c_soc)
 
-    theta_soc_old = theta_trial
+    theta_soc_old = theta_trial[b]
     for p=1:get_opt(solver).max_soc
         # compute second order correction
-        set_aug_rhs!(solver, get_kkt(solver), c_soc, get_mu(solver))
-        dual_inf_perturbation!(
+        set_aug_rhs!(solver, get_kkt(solver), c_soc, solver.mu)
+        foreach_column(
+            dual_inf_perturbation!, M,
             primal(get_p(solver)),
-            get_ind_llb(solver),get_ind_uub(solver),get_mu(solver),get_opt(solver).kappa_d,
+            get_ind_llb(solver), get_ind_uub(solver), solver.mu, get_opt(solver).kappa_d,
         )
         solve_refine_wrapper!(
             get__w1(solver), solver, get_p(solver), get__w4(solver)
         )
-        alpha_soc = onecolumn(
+        alpha_soc = colmap!(
+            w.alpha_soc,
             get_alpha_max,
+            M,
             primal(get_x(solver)),
             primal(get_xl(solver)),
             primal(get_xu(solver)),
-            wx,get_tau(solver)
+            wx, solver.tau
         )
 
         copyto!(primal(get_x_trial(solver)), primal(get_x(solver)))
-        foreach_column(axpy!, allcolumns(solver), alpha_soc, wx, primal(get_x_trial(solver)))
+        foreach_column(axpy!, M, alpha_soc, wx, primal(get_x_trial(solver)))
         eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver))
-        set_obj_val_trial!(solver, eval_f_wrapper(solver, get_x_trial(solver)))
+        eval_f_wrapper!(solver, solver.obj_val_trial, get_x_trial(solver))
 
-        theta_soc = get_theta(get_c_trial(solver))
-        varphi_soc = onecolumn(get_varphi, get_obj_val_trial(solver), get_x_trial_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_trial_ur(solver), get_mu(solver))
+        theta_soc = colmap!(w.theta_soc, get_theta, M, get_c_trial(solver))
+        varphi_soc = colmap!(w.varphi_soc, get_varphi, M, solver.obj_val_trial, get_x_trial_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_trial_ur(solver), solver.mu)
 
-        !is_filter_acceptable(get_filter(solver),theta_soc,varphi_soc) && break
+        !is_filter_acceptable(solver.filter[b], theta_soc[b], varphi_soc[b]) && break
 
-        if theta <=get_theta_min(solver) && switching_condition
+        if theta[b] <= solver.theta_min[b] && switching_condition
             # Case I
-            if is_armijo(varphi_soc,varphi,get_opt(solver).eta_phi,get_alpha(solver),varphi_d)
+            if is_armijo(varphi_soc[b], varphi[b], get_opt(solver).eta_phi, solver.alpha[b], varphi_d[b])
                 @trace(get_logger(solver),"Step in second order correction accepted by armijo condition.")
-                set_ftype!(solver, "F")
-                set_alpha!(solver, alpha_soc)
+                solver.ftype[b] = "F"
+                solver.alpha[b] = alpha_soc[b]
                 return true
             end
         else
             # Case II
-            if is_sufficient_progress(theta_soc,theta,get_opt(solver).gamma_theta,varphi_soc,varphi,get_opt(solver).gamma_phi,has_constraints(solver))
+            if is_sufficient_progress(theta_soc[b], theta[b], get_opt(solver).gamma_theta, varphi_soc[b], varphi[b], get_opt(solver).gamma_phi, has_constraints(solver))
                 @trace(get_logger(solver),"Step in second order correction accepted by sufficient progress.")
-                set_ftype!(solver, "H")
-                set_alpha!(solver, alpha_soc)
+                solver.ftype[b] = "H"
+                solver.alpha[b] = alpha_soc[b]
                 return true
             end
         end
 
-        theta_soc>get_opt(solver).kappa_soc*theta_soc_old && break
-        theta_soc_old = theta_soc
+        theta_soc[b] > get_opt(solver).kappa_soc * theta_soc_old && break
+        theta_soc_old = theta_soc[b]
         # c_soc <- alpha_soc * c_soc + c(x_soc), as in Ipopt
-        c_soc .= alpha_soc .* c_soc .+ get_c_trial(solver)
+        foreach_column(M, c_soc, alpha_soc, get_c_trial(solver)) do c_soc, alpha_soc, c_trial
+            c_soc .= alpha_soc .* c_soc .+ c_trial
+        end
     end
     @trace(get_logger(solver),"Second-order correction terminated.")
 
@@ -947,12 +1004,16 @@ const DEGEN_ITERS_MAX = 3
 function accurate_solve(solver::AbstractMadNLPSolver{T}) where {T}
     iterator = get_iterator(solver)
     iterator isa RichardsonIterator || return true
+    M = allcolumns(solver)
+    b = only(M)
     d, p, w = get_d(solver), get_p(solver), get__w3(solver)
     copyto!(full(w), full(p))
-    mul!(w, get_kkt(solver), d, -one(T), one(T), allcolumns(solver))
-    norm_p = onecolumn(norm, full(p), Inf)
+    mul!(w, get_kkt(solver), d, -one(T), one(T), M)
+    norm_p = colmap!(solver._work.norm_p, norm, M, full(p), Inf)[b]
     norm_p == zero(T) && return true
-    ratio = onecolumn(norm, full(w), Inf) / (min(onecolumn(norm, full(d), Inf), T(1.0e6) * norm_p) + norm_p)
+    norm_w = colmap!(solver._work.norm_w, norm, M, full(w), Inf)[b]
+    norm_d = colmap!(solver._work.norm_d, norm, M, full(d), Inf)[b]
+    ratio = norm_w / (min(norm_d, T(1.0e6) * norm_p) + norm_p)
     return ratio < iterator.opt.richardson_tol
 end
 
@@ -961,27 +1022,32 @@ function inertia_correction!(
     solver::AbstractMadNLPSolver{T}
 ) where {T}
 
+    b = only(allcolumns(solver))
+    kkt = column(get_kkt(solver), b)
+    ls = get_kkt(solver).linear_solver
+    opt = get_opt(solver)
+    del_w, del_c, del_w_last = solver.del_w, solver.del_c, solver.del_w_last
     del_w_prev = zero(T)
     del_c_prev = zero(T)
-    set_del_w!(solver, zero(T))
-    set_del_c!(solver, zero(T))
-    dc = get_opt(solver).jacobian_regularization_value * get_mu(solver)^(get_opt(solver).jacobian_regularization_exponent)
+    del_w[b] = zero(T)
+    del_c[b] = zero(T)
+    dc = opt.jacobian_regularization_value * solver.mu[b]^(opt.jacobian_regularization_exponent)
     started_dw = false
 
     @trace(get_logger(solver),"Inertia-based regularization started.")
 
     # Proactive dual regularization once the Jacobian is determined degenerate: apply delta_c from
     # the first factorization WITHOUT perturbing the Hessian (Ipopt IpPDPerturbationHandler).
-    if inertia_corrector.jac_degenerate
-        set_del_c!(solver, dc)
-        regularize_diagonal!(get_kkt(solver), zero(T), get_del_c(solver) - del_c_prev)
-        del_c_prev = get_del_c(solver)
+    if inertia_corrector.jac_degenerate[b]
+        del_c[b] = dc
+        regularize_diagonal!(kkt, zero(T), del_c[b] - del_c_prev)
+        del_c_prev = del_c[b]
     end
 
     factorize_wrapper!(solver)
-    num_pos,num_zero,num_neg = inertia(get_kkt(solver).linear_solver)
+    num_pos, num_zero, num_neg = inertia(ls, b)
 
-    inertia_ok = is_inertia_correct(get_kkt(solver), num_pos, num_zero, num_neg)
+    inertia_ok = is_inertia_correct(kkt, num_pos, num_zero, num_neg)
     solve_status = if inertia_ok
         # Try a backsolve. If the factorization has failed, solve_refine_wrapper returns false.
         solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver))
@@ -994,82 +1060,80 @@ function inertia_correction!(
     # equality_shift_retry_on_refinement also one of the right inertia on which the refinement failed.
     # The retried factorization is further from the unshifted system the refinement targets, so the
     # refinement contracts more slowly and gets equality_shift_retry_refinement times the steps.
-    while !solve_status && (!inertia_ok || get_opt(solver).equality_shift_retry_on_refinement) &&
-            inertia_retry!(get_kkt(solver), get_cnt(solver).k, get_inf_pr(solver), get_opt(solver).tol)
+    while !solve_status && (!inertia_ok || opt.equality_shift_retry_on_refinement) &&
+            inertia_retry!(kkt, solver.icnt[b].k, solver.inf_pr[b], opt.tol)
         factorize_wrapper!(solver)
-        num_pos,num_zero,num_neg = inertia(get_kkt(solver).linear_solver)
-        inertia_ok = is_inertia_correct(get_kkt(solver), num_pos, num_zero, num_neg)
+        num_pos, num_zero, num_neg = inertia(ls, b)
+        inertia_ok = is_inertia_correct(kkt, num_pos, num_zero, num_neg)
         solve_status = if inertia_ok
-            solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver); max_iter_factor = get_opt(solver).equality_shift_retry_refinement)
+            solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver); max_iter_factor = opt.equality_shift_retry_refinement)
         else
             false
         end
     end
     # δ_c alone must give an accurate solve; otherwise the joint schedule takes over
-    if solve_status && get_del_c(solver) != zero(T) && !started_dw
+    if solve_status && del_c[b] != zero(T) && !started_dw
         solve_status = accurate_solve(solver)
     end
 
     while !solve_status
         @debug(get_logger(solver),"Primal-dual perturbed.")
 
-        regularize_dual = should_regularize_dual(get_kkt(solver), num_pos, num_zero, num_neg)
+        regularize_dual = should_regularize_dual(kkt, num_pos, num_zero, num_neg)
         # The dual block alone is singular when the primal block has its full positive inertia
         # and zero eigenvalues remain. A failed Cholesky-type factorization also reports zero
         # eigenvalues, but not with the primal inertia intact, so it takes the joint schedule.
-        n_primal, n_dual = block_structure(get_kkt(solver))
+        n_primal, n_dual = block_structure(kkt)
         dual_singular = num_zero != 0 && n_dual > 0 && num_pos == n_primal
-        if dual_singular && regularize_dual && get_del_c(solver) == zero(T)
+        if dual_singular && regularize_dual && del_c[b] == zero(T)
             # Singular system (rank-deficient Jacobian): regularize the dual block only; do NOT
             # perturb the Hessian (matches Ipopt's separate delta_c path).
-            set_del_c!(solver, dc)
+            del_c[b] = dc
         else
             # KKT systems that always want δ_c with a perturbation (condensed, Schur) keep it.
-            regularize_dual && set_del_c!(solver, dc)
+            regularize_dual && (del_c[b] = dc)
             # Wrong inertia (Hessian), or delta_c alone was insufficient: advance the delta_w schedule.
             if !started_dw
-                set_del_w!(
-                    solver, get_del_w_last(solver) == zero(T) ? get_opt(solver).first_hessian_perturbation :
-                        max(get_opt(solver).min_hessian_perturbation, get_opt(solver).perturb_dec_fact * get_del_w_last(solver))
-                )
+                del_w[b] = del_w_last[b] == zero(T) ? opt.first_hessian_perturbation :
+                    max(opt.min_hessian_perturbation, opt.perturb_dec_fact * del_w_last[b])
                 started_dw = true
             else
-                set_del_w!(solver, get_del_w(solver) * (get_del_w_last(solver) == zero(T) ? get_opt(solver).perturb_inc_fact_first : get_opt(solver).perturb_inc_fact))
-                if get_del_w(solver) > get_opt(solver).max_hessian_perturbation
-                    get_cnt(solver).k += 1
+                del_w[b] = del_w[b] * (del_w_last[b] == zero(T) ? opt.perturb_inc_fact_first : opt.perturb_inc_fact)
+                if del_w[b] > opt.max_hessian_perturbation
+                    solver.icnt[b].k += 1
                     @debug(get_logger(solver), "Primal regularization is too big. Switching to restoration phase.")
                     return false
                 end
             end
         end
-        regularize_diagonal!(get_kkt(solver), get_del_w(solver) - del_w_prev, get_del_c(solver) - del_c_prev)
-        del_w_prev = get_del_w(solver)
-        del_c_prev = get_del_c(solver)
+        regularize_diagonal!(kkt, del_w[b] - del_w_prev, del_c[b] - del_c_prev)
+        del_w_prev = del_w[b]
+        del_c_prev = del_c[b]
 
         factorize_wrapper!(solver)
-        num_pos,num_zero,num_neg = inertia(get_kkt(solver).linear_solver)
+        num_pos, num_zero, num_neg = inertia(ls, b)
 
-        solve_status = if is_inertia_correct(get_kkt(solver), num_pos, num_zero, num_neg)
+        solve_status = if is_inertia_correct(kkt, num_pos, num_zero, num_neg)
             solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver))
         else
             false
         end
-        if solve_status && get_del_c(solver) != zero(T) && !started_dw
+        if solve_status && del_c[b] != zero(T) && !started_dw
             solve_status = accurate_solve(solver)
         end
     end
     # The Jacobian counts as degenerate in this iteration when δ_c alone was enough.
-    needed_dc = get_del_c(solver) != zero(T) && !started_dw
+    needed_dc = del_c[b] != zero(T) && !started_dw
 
     # Update the Jacobian-degeneracy determination (Ipopt degen_iters_max = 3).
     if needed_dc
-        inertia_corrector.degen_iters += 1
-        inertia_corrector.degen_iters >= DEGEN_ITERS_MAX && (inertia_corrector.jac_degenerate = true)
+        inertia_corrector.degen_iters[b] += 1
+        inertia_corrector.degen_iters[b] >= DEGEN_ITERS_MAX && (inertia_corrector.jac_degenerate[b] = true)
     else
-        inertia_corrector.degen_iters = 0
+        inertia_corrector.degen_iters[b] = 0
     end
 
-    get_del_w(solver) != 0 && (set_del_w_last!(solver, get_del_w(solver)))
+    del_w[b] != 0 && (del_w_last[b] = del_w[b])
     return true
 end
 
@@ -1077,11 +1141,16 @@ function inertia_correction!(
     inertia_corrector::InertiaFree,
     solver::AbstractMadNLPSolver{T}
     ) where T
+    M = allcolumns(solver)
+    b = only(M)
+    kkt = column(get_kkt(solver), b)
+    opt = get_opt(solver)
+    del_w, del_c, del_w_last = solver.del_w, solver.del_c, solver.del_w_last
     n_trial = 0
     del_w_prev = zero(T)
     del_c_prev = zero(T)
-    set_del_w!(solver, zero(T))
-    set_del_c!(solver, zero(T))
+    del_w[b] = zero(T)
+    del_c[b] = zero(T)
 
     @trace(get_logger(solver),"Inertia-free regularization started.")
     dx = primal(get_d(solver))
@@ -1103,26 +1172,25 @@ function inertia_correction!(
         get_d(solver), solver, get_p(solver), get__w4(solver),
     )
     copyto!(t,dx)
-    foreach_column(axpy!, allcolumns(solver), -one(eltype(t)), n, t)
+    foreach_column(axpy!, M, -one(eltype(t)), n, t)
 
-    while !onecolumn(curv_test, t, n, g, get_kkt(solver), wx, get_opt(solver).inertia_free_tol) || !solve_status
+    while !colmap!(solver._work.flag, curv_test, M, t, n, g, get_kkt(solver), wx, opt.inertia_free_tol)[b] || !solve_status
         @debug(get_logger(solver),"Primal-dual perturbed.")
         if n_trial == 0
-            set_del_w!(solver, get_del_w_last(solver)==.0 ? get_opt(solver).first_hessian_perturbation :
-                max(get_opt(solver).min_hessian_perturbation,get_opt(solver).perturb_dec_fact*get_del_w_last(solver))
-                    )
+            del_w[b] = del_w_last[b] == 0.0 ? opt.first_hessian_perturbation :
+                max(opt.min_hessian_perturbation, opt.perturb_dec_fact * del_w_last[b])
         else
-            set_del_w!(solver, get_del_w(solver) * (get_del_w_last(solver)==.0 ? get_opt(solver).perturb_inc_fact_first : get_opt(solver).perturb_inc_fact))
-            if get_del_w(solver)>get_opt(solver).max_hessian_perturbation
-                get_cnt(solver).k+=1
+            del_w[b] = del_w[b] * (del_w_last[b] == 0.0 ? opt.perturb_inc_fact_first : opt.perturb_inc_fact)
+            if del_w[b] > opt.max_hessian_perturbation
+                solver.icnt[b].k += 1
                 @debug(get_logger(solver),"Primal regularization is too big. Switching to restoration phase.")
                 return false
             end
         end
-        set_del_c!(solver, get_opt(solver).jacobian_regularization_value * get_mu(solver)^(get_opt(solver).jacobian_regularization_exponent))
-        regularize_diagonal!(get_kkt(solver), get_del_w(solver) - del_w_prev, get_del_c(solver) - del_c_prev)
-        del_w_prev = get_del_w(solver)
-        del_c_prev = get_del_c(solver)
+        del_c[b] = opt.jacobian_regularization_value * solver.mu[b]^(opt.jacobian_regularization_exponent)
+        regularize_diagonal!(kkt, del_w[b] - del_w_prev, del_c[b] - del_c_prev)
+        del_w_prev = del_w[b]
+        del_c_prev = del_c[b]
 
         factorize_wrapper!(solver)
         solve_status = solve_refine_wrapper!(
@@ -1131,12 +1199,12 @@ function inertia_correction!(
             get_d(solver), solver, get_p(solver), get__w4(solver)
         )
         copyto!(t,dx)
-        foreach_column(axpy!, allcolumns(solver), -one(eltype(t)), n, t)
+        foreach_column(axpy!, M, -one(eltype(t)), n, t)
 
         n_trial += 1
     end
 
-    get_del_w(solver) != 0 && (set_del_w_last!(solver, get_del_w(solver)))
+    del_w[b] != 0 && (del_w_last[b] = del_w[b])
     return true
 end
 
@@ -1145,11 +1213,15 @@ function inertia_correction!(
     solver::AbstractMadNLPSolver{T}
     ) where T
 
+    b = only(allcolumns(solver))
+    kkt = column(get_kkt(solver), b)
+    opt = get_opt(solver)
+    del_w, del_c, del_w_last = solver.del_w, solver.del_c, solver.del_w_last
     n_trial = 0
     del_w_prev = zero(T)
     del_c_prev = zero(T)
-    set_del_w!(solver, zero(T))
-    set_del_c!(solver, zero(T))
+    del_w[b] = zero(T)
+    del_c[b] = zero(T)
 
     @trace(get_logger(solver),"Inertia-based regularization started.")
 
@@ -1161,20 +1233,20 @@ function inertia_correction!(
     while !solve_status
         @debug(get_logger(solver),"Primal-dual perturbed.")
         if n_trial == 0
-            set_del_w!(solver, get_del_w_last(solver)==zero(T) ? get_opt(solver).first_hessian_perturbation :
-                max(get_opt(solver).min_hessian_perturbation,get_opt(solver).perturb_dec_fact*get_del_w_last(solver)))
+            del_w[b] = del_w_last[b] == zero(T) ? opt.first_hessian_perturbation :
+                max(opt.min_hessian_perturbation, opt.perturb_dec_fact * del_w_last[b])
         else
-            set_del_w!(solver, get_del_w(solver) * (get_del_w_last(solver)==zero(T) ? get_opt(solver).perturb_inc_fact_first : get_opt(solver).perturb_inc_fact))
-            if get_del_w(solver)>get_opt(solver).max_hessian_perturbation
-                get_cnt(solver).k+=1
+            del_w[b] = del_w[b] * (del_w_last[b] == zero(T) ? opt.perturb_inc_fact_first : opt.perturb_inc_fact)
+            if del_w[b] > opt.max_hessian_perturbation
+                solver.icnt[b].k += 1
                 @debug(get_logger(solver),"Primal regularization is too big. Switching to restoration phase.")
                 return false
             end
         end
-        set_del_c!(solver, get_opt(solver).jacobian_regularization_value * get_mu(solver)^(get_opt(solver).jacobian_regularization_exponent))
-        regularize_diagonal!(get_kkt(solver), get_del_w(solver) - del_w_prev, get_del_c(solver) - del_c_prev)
-        del_w_prev = get_del_w(solver)
-        del_c_prev = get_del_c(solver)
+        del_c[b] = opt.jacobian_regularization_value * solver.mu[b]^(opt.jacobian_regularization_exponent)
+        regularize_diagonal!(kkt, del_w[b] - del_w_prev, del_c[b] - del_c_prev)
+        del_w_prev = del_w[b]
+        del_c_prev = del_c[b]
 
         factorize_wrapper!(solver)
         solve_status = solve_refine_wrapper!(
@@ -1182,7 +1254,7 @@ function inertia_correction!(
         )
         n_trial += 1
     end
-    get_del_w(solver) != 0 && (set_del_w_last!(solver, get_del_w(solver)))
+    del_w[b] != 0 && (del_w_last[b] = del_w[b])
     return true
 end
 

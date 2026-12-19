@@ -67,8 +67,11 @@ end
 default_options(::Type{KrylovState}, tol) =
     KrylovOptions(krylov_tol = tol^(5 / 4), krylov_acceptable_tol = tol^(5 / 8))
 
-solve_refine!(x::VT, it::KrylovState{T}, b::VT, w::VT; max_iter_factor::Integer = 1) where {T, VT <: AbstractKKTVector{T, <:BatchMatrix}} =
-    onecolumn((x, b, w) -> solve_refine!(x, it, b, w; max_iter_factor), x, b, w)
+# the solve of the instance of a batch of one
+function solve_refine!(x::VT, it::KrylovState{T}, b::VT, w::VT; max_iter_factor::Integer = 1) where {T, VT <: AbstractKKTVector{T, <:BatchMatrix}}
+    i = only(allcolumns(x))
+    return solve_refine!(column(x, i), it, column(b, i), column(w, i); max_iter_factor)
+end
 
 # GMRES cycles of at most `krylov_max_iter` steps, each on the true residual of the solution so
 # far: GMRES's own residual estimate can fall far below the true residual when the

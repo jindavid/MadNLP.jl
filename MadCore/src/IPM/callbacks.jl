@@ -13,7 +13,7 @@ function eval_f_wrapper(solver::AbstractMadNLPSolver{T}, x::PrimalVector{T}) whe
         # are the same, between min and max. when showing the objective value
         # to the user (in MadNLPExecutionStats) we flip it back (#517).
         sense = (get_minimize(nlp) ? one(T) : -one(T))
-        obj_val = sense * onecolumn(eval_f_callback, get_cb(solver), variable(x))
+        obj_val = sense * eval_f_callback(get_cb(solver), variable(x))
     end
     cnt.obj_cnt += 1
     if cnt.obj_cnt == 1 && !is_valid(obj_val)
@@ -88,7 +88,7 @@ function eval_cons_wrapper!(solver::AbstractMadNLPSolver, c::AbstractVecOrMat{T}
         variable(x),
         c,
     )
-    view(c,get_ind_ineq(solver)) .-= slack(x)
+    view(c, get_ind_ineq(solver), :) .-= slack(x)
     c .-= get_rhs(solver)
     cnt.con_cnt+=1
     if cnt.con_cnt == 1 && !is_valid_columns(c)

@@ -1,13 +1,14 @@
-# Workspace of the robust restoration phase
+# Workspace of the robust restoration phase: arrays with a column per instance, and the
+# values of each instance
 
 mutable struct RobustRestorer{T, VT}
-    obj_val_R::T
+    obj_val_R::BatchVector{T}
     f_R::VT
     x_ref::VT
 
-    theta_ref::T
+    theta_ref::BatchVector{T}
     D_R::VT
-    obj_val_R_trial::T
+    obj_val_R_trial::BatchVector{T}
 
     pp::VT
     nn::VT
@@ -22,21 +23,21 @@ mutable struct RobustRestorer{T, VT}
     pp_trial::VT
     nn_trial::VT
 
-    inf_pr_R::T
-    inf_du_R::T
-    inf_compl_R::T
+    inf_pr_R::BatchVector{T}
+    inf_du_R::BatchVector{T}
+    inf_compl_R::BatchVector{T}
 
-    mu_R::T
-    tau_R::T
-    zeta::T
+    mu_R::BatchVector{T}
+    tau_R::BatchVector{T}
+    zeta::BatchVector{T}
 
-    filter::Vector{Tuple{T,T}}
+    filter::BatchVector{Vector{Tuple{T, T}}}
 
-    n_feasible_returns::Int
+    n_feasible_returns::BatchVector{Int}
 
     # feasibility fallback
-    n_rescues::Int
-    infeasible_seen::Bool
+    n_rescues::BatchVector{Int}
+    infeasible_seen::BatchVector{Bool}
     x_last::VT
     c_last::VT
     g_fb::VT
@@ -51,12 +52,12 @@ mutable struct RobustRestorer{T, VT}
     r_fb::VT
 end
 
-# State of the watchdog line search: the reference iterate and search direction it rolls back
-# to, the reference values of the acceptance tests, and the step counters.
+# State of the watchdog line search of each instance: the reference iterate and search direction
+# it rolls back to, the reference values of the acceptance tests, and the step counters.
 mutable struct WatchdogState{T, VT}
-    in_watchdog::Bool
-    shortened_iter::Int
-    trial_iter::Int
+    in_watchdog::BatchVector{Bool}
+    shortened_iter::BatchVector{Int}
+    trial_iter::BatchVector{Int}
     x_ref::VT
     y_ref::VT
     zl_ref::VT
@@ -64,29 +65,29 @@ mutable struct WatchdogState{T, VT}
     xl_ref::VT
     xu_ref::VT
     c_ref::VT
-    obj_val_ref::T
-    theta_ref::T
-    varphi_ref::T
-    varphi_d_ref::T
+    obj_val_ref::BatchVector{T}
+    theta_ref::BatchVector{T}
+    varphi_ref::BatchVector{T}
+    varphi_d_ref::BatchVector{T}
     # barrier objective and directional derivative at the reference, as a + μ b
-    varphi_ref_affine::Tuple{T, T}
-    varphi_d_ref_affine::Tuple{T, T}
+    varphi_ref_affine::BatchVector{Tuple{T, T}}
+    varphi_d_ref_affine::BatchVector{Tuple{T, T}}
     d_ref::VT
 end
 
 abstract type AbstractInertiaCorrector end
 struct InertiaAuto <: AbstractInertiaCorrector end
-# After the dual block has needed regularization in 3 consecutive iterations, the Jacobian is
-# taken as degenerate and δ_c is applied from the first factorization, as in Ipopt.
-mutable struct InertiaBased <: AbstractInertiaCorrector
-    degen_iters::Int
-    jac_degenerate::Bool
+# After the dual block of an instance has needed regularization in 3 consecutive iterations, its
+# Jacobian is taken as degenerate and δ_c is applied from the first factorization, as in Ipopt.
+struct InertiaBased <: AbstractInertiaCorrector
+    degen_iters::BatchVector{Int}
+    jac_degenerate::BatchVector{Bool}
 end
-InertiaBased() = InertiaBased(0, false)
+InertiaBased(B::Integer = 1) = InertiaBased(BatchVector(zeros(Int, B)), BatchVector(fill(false, B)))
 struct InertiaIgnore <: AbstractInertiaCorrector end
 struct InertiaFree{
     T,
-    VT <: AbstractVector{T},
+        VT <: AbstractVecOrMat{T},
         KKTVec <: AbstractKKTVector{T},
 } <: AbstractInertiaCorrector
     p0::KKTVec

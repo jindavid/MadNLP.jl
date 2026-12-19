@@ -113,14 +113,15 @@ end
     nlp = MadNLPTests.HS15Model()
     solver = MadNLPSolver(nlp; print_level = MadNLP.ERROR)
     MadNLP.initialize!(solver)
-    step_aff = copy(solver._w3)
-    step_cen = copy(solver._w4)
+    inst = MadNLP.instance(solver)
+    step_aff = copy(inst._w3)
+    step_cen = copy(inst._w4)
     fill!(MadNLP.full(step_aff), 0.0)
     fill!(MadNLP.full(step_cen), 0.0)
     # Blocking primal step (alpha_pr < 1), no dual step (alpha_du = 1):
     # only the primal residual contributes to the quality function.
     MadNLP.primal(step_aff)[1] = 1e3
-    q(res_primal, res_dual) = MadNLP._evaluate_quality_function(solver, 1.0, step_aff, step_cen, res_primal, res_dual)
+    q(res_primal, res_dual) = MadNLP._evaluate_quality_function(inst, 1.0, step_aff, step_cen, res_primal, res_dual)
     q0 = q(0.0, 0.0)
     @test q(1.0, 0.0) > q0
     @test q(0.0, 1.0) ≈ q0
@@ -132,22 +133,23 @@ end
     MadNLP.initialize!(solver)
     MadNLP.set_aug_diagonal!(solver.kkt, solver)
     MadNLP.factorize_wrapper!(solver)
-    # Build the affine and centering steps as in `get_adaptive_mu`
-    step_aff, step_cen = solver._w3, solver._w4
+    # Build the affine and centering steps as in `get_adaptive_mu`, on the vectors of the instance
+    inst = MadNLP.instance(solver)
+    step_aff, step_cen = inst._w3, inst._w4
     MadNLP.set_aug_rhs!(solver, solver.kkt, solver.c, 0.0)
-    res_primal = MadNLP.onecolumn(norm, MadNLP.dual(solver.p))
-    res_dual = MadNLP.onecolumn(norm, MadNLP.primal(solver.p))
-    copyto!(MadNLP.full(step_aff), MadNLP.full(solver.p))
-    MadNLP.solve_kkt!(solver.kkt, step_aff, MadNLP.allcolumns(solver))
-    mu = MadNLP.get_average_complementarity(solver)
+    res_primal = norm(MadNLP.dual(inst.p))
+    res_dual = norm(MadNLP.primal(inst.p))
+    copyto!(MadNLP.full(step_aff), MadNLP.full(inst.p))
+    MadNLP.solve_kkt!(inst.kkt, step_aff)
+    mu = MadNLP.get_average_complementarity(inst)
     MadNLP.set_centering_aug_rhs!(solver, solver.kkt, mu)
-    copyto!(MadNLP.full(step_cen), MadNLP.full(solver.p))
-    MadNLP.solve_kkt!(solver.kkt, step_cen, MadNLP.allcolumns(solver))
+    copyto!(MadNLP.full(step_cen), MadNLP.full(inst.p))
+    MadNLP.solve_kkt!(inst.kkt, step_cen)
 
-    q(sigma) = MadNLP._evaluate_quality_function(solver, sigma, step_aff, step_cen, res_primal, res_dual)
+    q(sigma) = MadNLP._evaluate_quality_function(inst, sigma, step_aff, step_cen, res_primal, res_dual)
     barrier = MadNLP.QualityFunctionUpdate(; max_gs_iter = 100, sigma_tol = 1e-10)
     sigma_lb, sigma_ub = 1e-6, 1.0
-    sigma_gs = MadNLP._run_golden_search!(solver, barrier, sigma_lb, sigma_ub, step_aff, step_cen, res_primal, res_dual)
+    sigma_gs = MadNLP._run_golden_search!(inst, barrier, sigma_lb, sigma_ub, step_aff, step_cen, res_primal, res_dual)
     grid = range(sigma_lb, sigma_ub; length = 10_001)
     q_grid = minimum(q, grid)
     @test q(sigma_gs) <= q_grid + 1e-8 * abs(q_grid)
@@ -158,12 +160,13 @@ end
     # Huge barrier_tol_factor forces several decreases of mu in a single update.
     solver = MadNLPSolver(nlp; print_level = MadNLP.ERROR, tau_min = 0.0, barrier_tol_factor = 1e20)
     MadNLP.initialize!(solver)
-    mu_init = solver.mu
+    inst = MadNLP.instance(solver)
+    mu_init = inst.mu
     sc = 1.0
     MadNLP.update_barrier!(solver.opt.barrier, solver, sc)
-    @test solver.mu < mu_init
-    @test solver.tau == MadNLP.get_tau(solver.mu, solver.opt.tau_min)
-    @test solver.inf_compl_mu == MadNLP.get_inf_compl(solver, sc)
+    @test inst.mu < mu_init
+    @test inst.tau == MadNLP.get_tau(inst.mu, solver.opt.tau_min)
+    @test inst.inf_compl_mu == MadNLP.get_inf_compl(inst, sc)
 end
 
 @kwdef struct FilterLengthCallback <: MadNLP.AbstractUserCallback
