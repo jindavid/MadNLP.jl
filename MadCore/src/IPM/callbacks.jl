@@ -23,6 +23,29 @@ function eval_f_wrapper(solver::AbstractMadNLPSolver{T}, x::PrimalVector{T}) whe
 end
 
 """
+    eval_f_wrapper!(solver::AbstractMadNLPSolver, f, x::PrimalVector)
+
+Store in `f[b]` the objective of [`eval_f_wrapper`](@ref) at column `b` of the batch `x`, for
+each instance `b`.
+"""
+function eval_f_wrapper!(solver::AbstractMadNLPSolver{T}, f::AbstractVector{T}, x::PrimalVector{T}) where {T}
+    nlp = get_nlp(solver)
+    cnt = get_cnt(solver)
+    @trace(get_logger(solver), "Evaluating objective.")
+    @timed_region cnt :eval_function_time @timed_region cnt :eval_obj_time begin
+        sense = (get_minimize(nlp) ? one(T) : -one(T))
+        colmap!(f, _eval_f_signed, allcolumns(x), get_cb(solver), variable(x), sense)
+    end
+    cnt.obj_cnt += 1
+    if cnt.obj_cnt == 1 && !is_valid(f)
+        throw(InvalidNumberException(:obj))
+    end
+    return f
+end
+# the objective of one instance as a minimization objective
+_eval_f_signed(cb, x, sense) = sense * eval_f_callback(cb, x)
+
+"""
     eval_grad_f_wrapper!(solver::AbstractMadNLPSolver, f::PrimalVector, x::PrimalVector)
 
 Store in `f` the gradient of the objective of [`eval_f_wrapper`](@ref) at `x`.
@@ -43,7 +66,7 @@ function eval_grad_f_wrapper!(solver::AbstractMadNLPSolver, f::PrimalVector{T}, 
     end
     cnt.obj_grad_cnt+=1
 
-    if cnt.obj_grad_cnt == 1 && !onecolumn(is_valid, full(f))
+    if cnt.obj_grad_cnt == 1 && !is_valid_columns(full(f))
         throw(InvalidNumberException(:grad))
     end
     return f
@@ -54,7 +77,7 @@ end
 
 Store in `c` the residual of the constraints at `x`, including the slacks and the right-hand side.
 """
-function eval_cons_wrapper!(solver::AbstractMadNLPSolver, c::AbstractVector{T}, x::PrimalVector{T}) where T
+function eval_cons_wrapper!(solver::AbstractMadNLPSolver, c::AbstractVecOrMat{T}, x::PrimalVector{T}) where {T}
     nlp = get_nlp(solver)
     cnt = get_cnt(solver)
     @trace(get_logger(solver), "Evaluating constraints.")
@@ -68,7 +91,7 @@ function eval_cons_wrapper!(solver::AbstractMadNLPSolver, c::AbstractVector{T}, 
     view(c,get_ind_ineq(solver)) .-= slack(x)
     c .-= get_rhs(solver)
     cnt.con_cnt+=1
-    if cnt.con_cnt == 1 && !is_valid(c)
+    if cnt.con_cnt == 1 && !is_valid_columns(c)
         throw(InvalidNumberException(:cons))
     end
     return c
@@ -94,7 +117,7 @@ function eval_jac_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem,
         )
     compress_jacobian!(kkt, allcolumns(x))
     cnt.con_jac_cnt += 1
-    if cnt.con_jac_cnt == 1 && !onecolumn(is_valid, jac)
+    if cnt.con_jac_cnt == 1 && !is_valid_columns(jac)
         throw(InvalidNumberException(:jac))
     end
     @trace(get_logger(solver),"Constraint Jacobian evaluation finished.")
@@ -107,7 +130,7 @@ end
 Evaluate the Hessian of the Lagrangian at `(x, l)` and store it in `kkt`. With
 `is_resto = true`, the objective is dropped, as in the restoration phase.
 """
-function eval_lag_hess_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, x::PrimalVector{T},l::AbstractVector{T};is_resto=false) where T
+function eval_lag_hess_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, x::PrimalVector{T}, l::AbstractVecOrMat{T}; is_resto = false) where {T}
     nlp = get_nlp(solver)
     cnt = get_cnt(solver)
     @trace(get_logger(solver),"Evaluating Lagrangian Hessian.")
@@ -115,13 +138,13 @@ function eval_lag_hess_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSy
     scale = (get_minimize(nlp) ? one(T) : -one(T)) * (is_resto ? zero(T) : one(T))
     cb = get_cb(solver)
     @timed_region cnt :eval_function_time @timed_region cnt :eval_hess_time foreach_column(
-        allcolumns(x), variable(x), hess,
-    ) do x, hess
+        allcolumns(x), variable(x), l, hess,
+    ) do x, l, hess
         eval_lag_hess_callback!(cb, x, l, hess; obj_weight = scale)
     end
     compress_hessian!(kkt, allcolumns(x))
     cnt.lag_hess_cnt += 1
-    if cnt.lag_hess_cnt == 1 && !onecolumn(is_valid, hess)
+    if cnt.lag_hess_cnt == 1 && !is_valid_columns(hess)
         throw(InvalidNumberException(:hess))
     end
     return hess
@@ -131,7 +154,7 @@ function eval_lag_hess_wrapper!(
     solver::AbstractMadNLPSolver,
     kkt::AbstractKKTSystem{T, VT, MT, QN},
     x::PrimalVector{T},
-    l::AbstractVector{T};
+        l::AbstractVecOrMat{T};
     is_resto=false,
 ) where {T, VT, MT<:AbstractMatrix{T}, QN<:AbstractQuasiNewton{T, VT}}
     cb = get_cb(solver)
@@ -143,6 +166,8 @@ function eval_lag_hess_wrapper!(
     Bk = column(kkt.hess, 1)
     x = column(variable(get_x(solver)), 1)
     g = column(variable(get_f(solver)), 1)
+    jacl = column(get_jacl(solver), 1)
+    l = column(l, 1)
     sk, yk = qn.sk, qn.yk
     n = length(qn.sk)
     m = size(kkt.jac, 1)
@@ -155,8 +180,8 @@ function eval_lag_hess_wrapper!(
         copyto!(yk, 1, g, 1, n)   # yₖ = ∇f₊
         axpy!(-one(T), qn.last_g, yk)              # yₖ = ∇f₊ - ∇f
         if m > 0
-            jtprod!(get_jacl(solver), kkt, l)
-            yk .+= @view(get_jacl(solver)[1:n])         # yₖ += J₊ᵀ l₊
+            jtprod!(jacl, kkt, l)
+            yk .+= @view(jacl[1:n])         # yₖ += J₊ᵀ l₊
             _eval_jtprod_wrapper!(cb, qn.last_x, l, qn.last_jv)
             axpy!(-one(T), qn.last_jv, yk)         # yₖ += J₊ᵀ l₊ - Jᵀ l₊
         end

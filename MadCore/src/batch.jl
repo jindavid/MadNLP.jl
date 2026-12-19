@@ -3,7 +3,8 @@
 
 A batch holds B instances of one problem structure; a single solve is a batch of one. An array
 with one column per instance is a `BatchMatrix`, and a KKT vector of a batch has `BatchMatrix`
-blocks. Three kinds of operations run on a batch:
+blocks; a value per instance (a number, a flag, a small object) is an entry of a `BatchVector`.
+Three kinds of operations run on a batch:
 - broadcasts over its arrays, on all columns or, with `@masked`, on the columns of a mask;
 - per-column reductions, `colmap!(out, f, M, args...)`, whose `f` is the function of one instance;
 - per-column calls, `foreach_column(f!, M, args...)`: BLAS-1, sparse products, linear solvers.
@@ -64,6 +65,34 @@ Base.view(A::BatchMatrix, rows::Union{AbstractVector, Colon}, ::Colon) =
 _madnlp_unsafe_wrap(A::BatchOfOne, n, shift = 1) = BatchMatrix(_madnlp_unsafe_wrap(A.data, n, shift))
 
 """
+    similar_batch(A::BatchMatrix, n)
+
+A new batch of as many instances as `A`, with columns of length `n` of the type of `A`'s columns.
+"""
+similar_batch(A::BatchOfOne, n::Integer) = batch(similar(A.data, n))
+similar_batch(A::BatchMatrix, n::Integer) = BatchMatrix(similar(A.data, n, nbatch(A)))
+
+"""
+    BatchVector{T} <: AbstractVector{T}
+
+A value per instance of a batch: entry `b` belongs to instance `b`, and `column(v, b)` is
+`v[b]`, so that [`colmap!`](@ref) and [`foreach_column`](@ref) pass each instance its own value.
+The numbers of a batch solver (its barrier parameter, step lengths, measures), its flags and
+its small objects of one instance (filters, counters) are batch vectors; a batch of one has
+vectors of length one.
+"""
+struct BatchVector{T} <: AbstractVector{T}
+    values::Vector{T}
+end
+BatchVector{T}(B::Integer) where {T} = BatchVector(Vector{T}(undef, B))
+
+Base.size(v::BatchVector) = size(v.values)
+Base.IndexStyle(::Type{<:BatchVector}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(v::BatchVector, b::Int) = v.values[b]
+Base.@propagate_inbounds Base.setindex!(v::BatchVector, x, b::Int) = (v.values[b] = x; v)
+Base.dataids(v::BatchVector) = Base.dataids(v.values)
+
+"""
     nbatch(x)
 
 The number of columns (instances) of the batch `x`; 1 for an object that is not a batch.
@@ -71,17 +100,19 @@ The number of columns (instances) of the batch `x`; 1 for an object that is not 
 nbatch(x) = 1
 nbatch(A::BatchOfOne) = 1
 nbatch(A::BatchMatrix) = size(A.data, 2)
+nbatch(v::BatchVector) = length(v.values)
 
 """
     column(x, b)
 
 The object of column `b` of the batch `x`, of the type a single solve uses and sharing its
-memory: for a `BatchMatrix` a vector, for a KKT vector a KKT vector. An object that is not a
-batch is shared by all columns: `column(x, b) === x`.
+memory: for a `BatchMatrix` a vector, for a KKT vector a KKT vector; for a `BatchVector` the
+value of instance `b`. An object that is not a batch is shared by all columns: `column(x, b) === x`.
 """
 column(x, b) = x
 column(A::BatchOfOne, b) = A.data
 column(A::BatchMatrix, b) = A.cols[b]
+column(v::BatchVector, b) = v.values[b]
 
 """
     batch(x)

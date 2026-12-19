@@ -14,6 +14,12 @@ struct RichardsonIterator{T, KKT <: AbstractKKTSystem{T}} <: AbstractIterator{T}
     opt::RichardsonOptions{T}
     cnt::MadNLPCounters
     logger::MadNLPLogger
+    # of each instance: the residual ratio, and the norms of the right-hand side, the residual
+    # and the solution
+    residual_ratio::BatchVector{T}
+    norm_b::BatchVector{T}
+    norm_w::BatchVector{T}
+    norm_x::BatchVector{T}
 end
 
 function RichardsonIterator(
@@ -22,8 +28,9 @@ function RichardsonIterator(
     logger = MadNLPLogger(),
     cnt = MadNLPCounters()
 ) where {T}
+    B = nbatch(kkt)
     return RichardsonIterator{T, typeof(kkt)}(
-        kkt, opt, cnt, logger
+        kkt, opt, cnt, logger, BatchVector{T}(B), BatchVector{T}(B), BatchVector{T}(B), BatchVector{T}(B),
     )
 end
 
@@ -39,14 +46,15 @@ function solve_refine!(
     @debug(iterator.logger, "Iterative solver initiated")
 
     M = allcolumns(x)
-    norm_b = onecolumn(norm, full(b), Inf)
-    residual_ratio = zero(T)
+    residual_ratio, norm_b, norm_w, norm_x = iterator.residual_ratio, iterator.norm_b, iterator.norm_w, iterator.norm_x
+    colmap!(norm_b, norm, M, full(b), Inf)
+    fill!(residual_ratio, zero(T))
 
     fill!(full(x), zero(T))
     # a zero right-hand side takes no backsolve
     iterator.cnt.ir = 0
 
-    if norm_b != zero(T)
+    if any(!iszero, norm_b)
         copyto!(full(w), full(b))
 
         while true
@@ -57,17 +65,19 @@ function solve_refine!(
             @timed_region iterator.cnt :kkt_mul_time mul!(w, iterator.kkt, x, -one(T), one(T), M)
             iterator.cnt.kkt_mul_cnt += 1
 
-            norm_w = onecolumn(norm, full(w), Inf)
-            norm_x = onecolumn(norm, full(x), Inf)
-            residual_ratio = norm_w / (min(norm_x, 1e6 * norm_b) + norm_b)
+            colmap!(norm_w, norm, M, full(w), Inf)
+            colmap!(norm_x, norm, M, full(x), Inf)
+            for i in M
+                residual_ratio[i] = norm_w[i] / (min(norm_x[i], 1.0e6 * norm_b[i]) + norm_b[i])
+            end
 
             if mod(iterator.cnt.ir, 10)==0
                 @debug(iterator.logger,"iterator.cnt.ir ||res||")
             end
-            @debug(iterator.logger, @sprintf("%4i %6.2e", iterator.cnt.ir, residual_ratio))
+            @debug(iterator.logger, @sprintf("%4i %6.2e", iterator.cnt.ir, maximum(residual_ratio)))
             iterator.cnt.ir += 1
 
-            if (iterator.cnt.ir >= max_iter_factor * iterator.opt.richardson_max_iter) || (residual_ratio < iterator.opt.richardson_tol)
+            if (iterator.cnt.ir >= max_iter_factor * iterator.opt.richardson_max_iter) || all(<(iterator.opt.richardson_tol), residual_ratio)
                 break
             end
         end
@@ -77,10 +87,10 @@ function solve_refine!(
         iterator.logger,
         @sprintf(
             "Iterative solver terminated with %4i refinement steps and residual = %6.2e",
-            iterator.cnt.ir, residual_ratio
+            iterator.cnt.ir, maximum(residual_ratio)
         ),
     )
 
-    return residual_ratio < iterator.opt.richardson_acceptable_tol
+    return all(<(iterator.opt.richardson_acceptable_tol), residual_ratio)
 end
 

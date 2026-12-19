@@ -15,22 +15,36 @@ const SOLVER_FIELDS = (
 )
 
 """
-    define_solver_accessors(mod::Module, S::Type, fields)
+    define_solver_accessors(mod::Module, S::Type, fields; per_instance = false)
 
 Define in `mod`, for each field `x` in `fields`, the getter `get_x(solver::S)` and the setter
 `set_x!(solver::S, val)`, which read and write the field of the same name. A getter or setter
 that `mod` imports from MadCore gets a new method.
+
+With `per_instance = true`, the fields of a batch solver that hold a value per instance (a
+[`BatchVector`](@ref)): the getter and the setter read and write the value of a batch of one,
+which is what they mean for a solver of one instance.
 """
-function define_solver_accessors(mod::Module, S::Type, fields)
+function define_solver_accessors(mod::Module, S::Type, fields; per_instance::Bool = false)
+    get, set = per_instance ? (_get_only, _set_only!) : (getfield, setfield!)
     for attribute in fields
         getter = Symbol("get_", attribute)
         setter = Symbol("set_", attribute, "!")
-        Core.eval(mod, quote
-            @inline $getter(solver::$S) = getfield(solver, $(QuoteNode(attribute)))
-            @inline $setter(solver::$S, rhs) = setfield!(solver, $(QuoteNode(attribute)), rhs)
-        end)
+        accessors = quote
+            @inline $getter(solver::$S) = $get(solver, $(QuoteNode(attribute)))
+            @inline $setter(solver::$S, rhs) = $set(solver, $(QuoteNode(attribute)), rhs)
+        end
+        Core.eval(mod, accessors)
     end
     return
+end
+
+# The value of the field `name` of a batch of one, a `BatchVector`
+@inline _get_only(solver, name::Symbol) = only(getfield(solver, name))
+@inline function _set_only!(solver, name::Symbol, x)
+    v = getfield(solver, name)
+    nbatch(v) == 1 || throw(ArgumentError("the solver holds $(nbatch(v)) instances, not one"))
+    return v[1] = x
 end
 
 define_solver_accessors(@__MODULE__, AbstractMadNLPSolver, SOLVER_FIELDS)

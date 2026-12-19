@@ -16,13 +16,13 @@ const PUBLIC_NAMES = (
     :AbstractKKTVector, :dual, :dual_lb, :dual_ub, :full, :primal, :primal_dual,
     :PrimalVector, :slack, :UnreducedKKTVector, :variable,
     # Batches
-    :allcolumns, :batch, :BatchMatrix, :colmap!, :column, :foreach_column, :Mask, :var"@masked",
-    :nbatch, :onecolumn,
+    :allcolumns, :batch, :BatchMatrix, :BatchVector, :colmap!, :column, :foreach_column, :Mask,
+    :var"@masked", :nbatch, :onecolumn, :similar_batch,
     # Callbacks
     :AbstractCallback, :AbstractEqualityTreatment, :AbstractFixedVariableTreatment,
     :AbstractUserCallback, :create_array, :create_callback, :create_sparse_fixed_handler,
     :DenseCallback, :EnforceEquality, :eval_cons_callback!, :eval_cons_wrapper!,
-    :eval_f_callback, :eval_f_wrapper, :eval_grad_f_callback!, :eval_grad_f_wrapper!,
+    :eval_f_callback, :eval_f_wrapper, :eval_f_wrapper!, :eval_grad_f_callback!, :eval_grad_f_wrapper!,
     :eval_jac_callback!, :eval_jac_wrapper!, :eval_lag_hess_callback!,
     :eval_lag_hess_wrapper!, :hess_sparsity_callback!, :initialize!,
     :jac_sparsity_callback!, :MakeParameter, :n_constraints, :n_variables,

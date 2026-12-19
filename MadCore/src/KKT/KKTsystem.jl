@@ -327,6 +327,7 @@ function batch(kkt::K) where {K <: SparseBatchKKTSystem}
     return K.name.wrapper(fields...)
 end
 column(kkt::SparseBatchKKTSystem, b) = kkt.cols === nothing ? kkt : kkt.cols[b]
+nbatch(kkt::SparseBatchKKTSystem) = kkt.cols === nothing ? 1 : length(kkt.cols)
 _vector_type(::AbstractKKTSystem{T, VT}) where {T, VT} = VT
 
 # The operations of a batch of KKT systems on the instances of a mask `M`: each on the KKT system
@@ -334,6 +335,7 @@ _vector_type(::AbstractKKTSystem{T, VT}) where {T, VT} = VT
 solve_kkt!(kkt::AbstractKKTSystem, w::AbstractKKTVector, M) = (foreach_column(solve_kkt!, M, kkt, w); w)
 mul!(w::AbstractKKTVector, kkt::AbstractKKTSystem, x::AbstractKKTVector, alpha, beta, M) =
     (foreach_column(mul!, M, w, kkt, x, alpha, beta); w)
+jtprod!(y, kkt::AbstractKKTSystem, x, M) = (foreach_column(jtprod!, M, y, kkt, x); y)
 build_kkt!(kkt::AbstractKKTSystem, M) = foreach_column(build_kkt!, M, kkt)
 compress_jacobian!(kkt::AbstractKKTSystem, M) = foreach_column(compress_jacobian!, M, kkt)
 compress_hessian!(kkt::AbstractKKTSystem, M) = foreach_column(compress_hessian!, M, kkt)

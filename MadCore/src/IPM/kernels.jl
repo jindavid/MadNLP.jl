@@ -54,8 +54,16 @@ function set_aug_rhs!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, c::A
 
     px .= .-f .+ zl .- zu .- get_jacl(solver)
     py .= .-c
-    pzl .= (get_xl_r(solver) .- get_x_lr(solver)) .* get_zl_r(solver) .+ mu
-    pzu .= (get_xu_r(solver) .- get_x_ur(solver)) .* get_zu_r(solver) .- mu
+    # mu: one number, or a number per instance
+    foreach_column(
+        _set_compl_rhs!, allcolumns(solver), pzl, pzu,
+        get_xl_r(solver), get_x_lr(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), mu,
+    )
+    return
+end
+function _set_compl_rhs!(pzl, pzu, xl_r, x_lr, zl_r, xu_r, x_ur, zu_r, mu)
+    pzl .= (xl_r .- x_lr) .* zl_r .+ mu
+    pzu .= (xu_r .- x_ur) .* zu_r .- mu
     return
 end
 
@@ -133,6 +141,8 @@ end
 # Kernel functions ---------------------------------------------------------
 is_valid(val::R) where R <: Real = !(isnan(val) || isinf(val))
 is_valid(vec::AbstractArray) = isempty(vec) ? true : mapreduce(is_valid, &, vec)
+# every column of a batch
+is_valid_columns(A) = all(b -> is_valid(column(A, b)), allcolumns(A))
 
 @inline get_inf_pr(c::AbstractVector) = norm(c, Inf)
 

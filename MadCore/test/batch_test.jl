@@ -1,4 +1,4 @@
-using MadCore: BatchMatrix, Mask, @masked, allcolumns, batch, colmap!, column, foreach_column, nbatch, onecolumn
+using MadCore: BatchMatrix, BatchVector, Mask, @masked, allcolumns, batch, colmap!, column, foreach_column, nbatch, onecolumn, similar_batch
 
 # the bits of an array, to compare results bit for bit
 bits(x) = reinterpret(UInt64, vec(collect(Float64, x)))
@@ -29,6 +29,9 @@ bits(x) = reinterpret(UInt64, vec(collect(Float64, x)))
         @test X[1, 2] == 7.0
         R = view(A, [2, 5], :)
         @test nbatch(R) == 3 && column(R, 3) == X[[2, 5], 3]
+        S = similar_batch(A, 4)
+        @test S isa typeof(A) && size(S) == (4, 3)
+        @test similar_batch(batch(randn(5)), 2) isa typeof(batch(randn(2)))
     end
 
     X = BatchMatrix(randn(100, 4))
@@ -48,6 +51,14 @@ bits(x) = reinterpret(UInt64, vec(collect(Float64, x)))
         @test (@allocated f(out, X, Y)) == 0
         @test onecolumn(norm, batch(X[:, 1]), 1) === norm(X[:, 1], 1)
         @test_throws ArgumentError onecolumn(norm, X)
+        # a value per instance: each column gets its own, into a value per instance
+        v = BatchVector([1.0, 2.0, 3.0, 4.0])
+        @test nbatch(v) == 4 && column(v, 3) === 3.0
+        w = BatchVector{Float64}(4)
+        g(w, X, v) = colmap!(w, (x, a) -> a * norm(x, 1), allcolumns(X), X, v)
+        g(w, X, v)
+        @test all(b -> w[b] === v[b] * norm(X[:, b], 1), 1:4)
+        @test (@allocated g(w, X, v)) == 0
     end
 
     @testset "foreach_column calls on the active columns only" begin
