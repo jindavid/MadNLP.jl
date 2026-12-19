@@ -15,6 +15,9 @@ const PUBLIC_NAMES = (
     # KKT vectors
     :AbstractKKTVector, :dual, :dual_lb, :dual_ub, :full, :primal, :primal_dual,
     :PrimalVector, :slack, :UnreducedKKTVector, :variable,
+    # Batches
+    :allcolumns, :batch, :BatchMatrix, :colmap!, :column, :foreach_column, :Mask, :var"@masked",
+    :nbatch, :onecolumn,
     # Callbacks
     :AbstractCallback, :AbstractEqualityTreatment, :AbstractFixedVariableTreatment,
     :AbstractUserCallback, :create_array, :create_callback, :create_sparse_fixed_handler,
@@ -30,7 +33,7 @@ const PUBLIC_NAMES = (
     # Linear solvers
     :AbstractIterator, :AbstractLinearSolver, :BUNCHKAUFMAN, :default_options, :EVD,
     :factorize!, :factorize_wrapper!, :inertia, :introduce, :is_supported, :LapackOptions,
-    :LDLSolver, :LinearFactorization, :LinearSolverException, :LU, :MumpsSolver, :QR,
+    :LDLSolver, :LinearFactorization, :LinearSolverException, :LU, :member, :MumpsSolver, :QR,
     :RichardsonIterator, :set_block_structure!, :solve_linear_system!, :SolveException,
     # Quasi-Newton
     :AbstractHessian, :AbstractQuasiNewton, :BFGS, :BFGSInitStrategy, :create_quasi_newton,

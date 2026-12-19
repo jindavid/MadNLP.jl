@@ -55,6 +55,8 @@ function KrylovState(
     logger = MadNLPLogger(),
     cnt = MadNLPCounters(),
 ) where {T}
+    # GMRES refines the solve of one instance: the KKT system of a batch of one
+    kkt = column(kkt, 1)
     op = KKTOperator(kkt, UnreducedKKTVector(kkt), UnreducedKKTVector(kkt))
     prec = KKTPreconditioner(kkt, UnreducedKKTVector(kkt))
     n = length(full(op.x))
@@ -64,6 +66,9 @@ end
 
 default_options(::Type{KrylovState}, tol) =
     KrylovOptions(krylov_tol = tol^(5 / 4), krylov_acceptable_tol = tol^(5 / 8))
+
+solve_refine!(x::VT, it::KrylovState{T}, b::VT, w::VT; max_iter_factor::Integer = 1) where {T, VT <: AbstractKKTVector{T, <:BatchMatrix}} =
+    onecolumn((x, b, w) -> solve_refine!(x, it, b, w; max_iter_factor), x, b, w)
 
 # GMRES cycles of at most `krylov_max_iter` steps, each on the true residual of the solution so
 # far: GMRES's own residual estimate can fall far below the true residual when the

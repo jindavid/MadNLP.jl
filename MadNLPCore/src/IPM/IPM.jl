@@ -10,7 +10,9 @@ mutable struct MadNLPSolver{
     CB <: AbstractCallback{T},
     Iterator <: AbstractIterator{T},
     IC <: AbstractInertiaCorrector,
-    KKTVec <: AbstractKKTVector{T, VT},
+        KKTVec <: AbstractKKTVector{T},
+        PV <: PrimalVector{T},
+        SV <: AbstractVecOrMat{T},
     ICB
     } <: AbstractMadNLPSolver{T}
 
@@ -27,15 +29,15 @@ mutable struct MadNLPSolver{
     nlb::Int
     nub::Int
 
-    x::PrimalVector{T, VT, VI} # primal (after reformulation)
+    x::PV # primal (after reformulation)
     y::VT # dual
-    zl::PrimalVector{T, VT, VI} # dual (after reformulation)
-    zu::PrimalVector{T, VT, VI} # dual (after reformulation)
-    xl::PrimalVector{T, VT, VI} # primal lower bound (after reformulation)
-    xu::PrimalVector{T, VT, VI} # primal upper bound (after reformulation)
+    zl::PV # dual (after reformulation)
+    zu::PV # dual (after reformulation)
+    xl::PV # primal lower bound (after reformulation)
+    xu::PV # primal upper bound (after reformulation)
 
     obj_val::T
-    f::PrimalVector{T, VT, VI}
+    f::PV
     c::VT
 
     jacl::VT
@@ -48,7 +50,7 @@ mutable struct MadNLPSolver{
     _w3::KKTVec
     _w4::KKTVec
 
-    x_trial::PrimalVector{T, VT, VI}
+    x_trial::PV
     c_trial::VT
     obj_val_trial::T
 
@@ -60,16 +62,16 @@ mutable struct MadNLPSolver{
     ind_llb::VI
     ind_uub::VI
 
-    x_lr::SubVector{T,VT,VI}
-    x_ur::SubVector{T,VT,VI}
-    xl_r::SubVector{T,VT,VI}
-    xu_r::SubVector{T,VT,VI}
-    zl_r::SubVector{T,VT,VI}
-    zu_r::SubVector{T,VT,VI}
-    dx_lr::SubVector{T,VT,VI}
-    dx_ur::SubVector{T,VT,VI}
-    x_trial_lr::SubVector{T,VT,VI}
-    x_trial_ur::SubVector{T,VT,VI}
+    x_lr::SV
+    x_ur::SV
+    xl_r::SV
+    xu_r::SV
+    zl_r::SV
+    zu_r::SV
+    dx_lr::SV
+    dx_ur::SV
+    x_trial_lr::SV
+    x_trial_ur::SV
 
     iterator::Iterator
 

@@ -38,7 +38,8 @@ function solve_refine!(
     ) where {T, VT, R <: RichardsonIterator{T}}
     @debug(iterator.logger, "Iterative solver initiated")
 
-    norm_b = norm(full(b), Inf)
+    M = allcolumns(x)
+    norm_b = onecolumn(norm, full(b), Inf)
     residual_ratio = zero(T)
 
     fill!(full(x), zero(T))
@@ -49,15 +50,15 @@ function solve_refine!(
         copyto!(full(w), full(b))
 
         while true
-            solve_kkt!(iterator.kkt, w)
-            axpy!(one(T), full(w), full(x))
+            solve_kkt!(iterator.kkt, w, M)
+            foreach_column(axpy!, M, one(T), full(w), full(x))
             copyto!(full(w), full(b))
 
-            @timed_region iterator.cnt :kkt_mul_time mul!(w, iterator.kkt, x, -one(T), one(T))
+            @timed_region iterator.cnt :kkt_mul_time mul!(w, iterator.kkt, x, -one(T), one(T), M)
             iterator.cnt.kkt_mul_cnt += 1
 
-            norm_w = norm(full(w), Inf)
-            norm_x = norm(full(x), Inf)
+            norm_w = onecolumn(norm, full(w), Inf)
+            norm_x = onecolumn(norm, full(x), Inf)
             residual_ratio = norm_w / (min(norm_x, 1e6 * norm_b) + norm_b)
 
             if mod(iterator.cnt.ir, 10)==0

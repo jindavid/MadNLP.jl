@@ -130,6 +130,54 @@ function set_block_structure!(opt, n_primal::Integer, n_dual::Integer)
     return opt
 end
 
+#=
+    The linear solver of a batch
+
+The KKT systems of the instances of a batch share their structure; a linear solver of a batch
+has one member per instance, and member `b` factorizes the matrix of instance `b`. A linear
+solver is a batch of one, its own member: on a batch of one, the calls below are the calls of
+a single solve.
+=#
+
+"""
+    member(ls::AbstractLinearSolver, b)
+
+The linear solver of instance `b`. A linear solver is the batch of one solver, itself.
+"""
+member(ls::AbstractLinearSolver, b) = (b == 1 || throw(BoundsError(ls, b)); ls)
+
+"""
+    factorize!(ls::AbstractLinearSolver, M)
+
+Factorize the matrices of the instances of the mask `M`; the other members keep their factors.
+The status of member `b` is then [`is_factorized`](@ref)`(ls, b)` and [`inertia`](@ref)`(ls, b)`.
+"""
+function factorize!(ls::AbstractLinearSolver, M)
+    for b in M
+        factorize!(member(ls, b))
+    end
+    return ls
+end
+
+"""
+    solve!(ls::AbstractLinearSolver, X, M)
+
+For each instance `b` of the mask `M`, overwrite column `b` of the batch `X` with the solution
+of the system of instance `b`, factorized before; the other columns are not changed. (A matrix
+`X` that is not a batch holds several right-hand sides of one system:
+`solve_linear_system!(ls, X)`.)
+"""
+function solve!(ls::AbstractLinearSolver, X, M)
+    for b in M
+        solve_linear_system!(member(ls, b), column(X, b))
+    end
+    return X
+end
+
+is_factorized(ls::AbstractLinearSolver, b) = is_factorized(member(ls, b))
+inertia(ls::AbstractLinearSolver, b) = inertia(member(ls, b))
+improve!(ls::AbstractLinearSolver, b) = improve!(member(ls, b))
+
 # Default function for AbstractKKTVector
 function solve_linear_system!(s::AbstractLinearSolver, x::AbstractKKTVector)
     solve_linear_system!(s, full(x))

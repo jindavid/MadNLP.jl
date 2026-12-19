@@ -300,3 +300,40 @@ include("Sparse/scaled_augmented.jl")
 include("Sparse/utils.jl")
 include("Schur/schur.jl")
 
+#=
+    Batches of KKT systems
+=#
+
+# The sparse KKT systems hold their values in fields of the vector type `VT`: in a batch, these
+# are `BatchMatrix`es, and `cols` holds the KKT system of each instance.
+const SparseBatchKKTSystem = Union{SparseKKTSystem, SparseUnreducedKKTSystem, SparseCondensedKKTSystem, ScaledSparseKKTSystem}
+
+"""
+    batch(kkt::AbstractKKTSystem)
+
+The batch of one KKT system `kkt`, sharing its memory, with `column(batch(kkt), 1) === kkt`: its
+arrays of values (reg, pr_diag, du_diag, ..., the Hessian and Jacobian values) as batches of one;
+its structure, maps and linear solver shared. A KKT system without a batch form (the dense and
+Schur-complement systems) is its own batch of one.
+"""
+batch(kkt::AbstractKKTSystem) = kkt
+function batch(kkt::K) where {K <: SparseBatchKKTSystem}
+    kkt.cols === nothing || throw(ArgumentError("batch takes the KKT system of one instance"))
+    VT = _vector_type(kkt)
+    fields = ntuple(Val(fieldcount(K))) do i
+        f = getfield(kkt, i)
+        fieldname(K, i) === :cols ? [kkt] : (f isa VT ? batch(f) : f)
+    end
+    return K.name.wrapper(fields...)
+end
+column(kkt::SparseBatchKKTSystem, b) = kkt.cols === nothing ? kkt : kkt.cols[b]
+_vector_type(::AbstractKKTSystem{T, VT}) where {T, VT} = VT
+
+# The operations of a batch of KKT systems on the instances of a mask `M`: each on the KKT system
+# and vectors of an instance.
+solve_kkt!(kkt::AbstractKKTSystem, w::AbstractKKTVector, M) = (foreach_column(solve_kkt!, M, kkt, w); w)
+mul!(w::AbstractKKTVector, kkt::AbstractKKTSystem, x::AbstractKKTVector, alpha, beta, M) =
+    (foreach_column(mul!, M, w, kkt, x, alpha, beta); w)
+build_kkt!(kkt::AbstractKKTSystem, M) = foreach_column(build_kkt!, M, kkt)
+compress_jacobian!(kkt::AbstractKKTSystem, M) = foreach_column(compress_jacobian!, M, kkt)
+compress_hessian!(kkt::AbstractKKTSystem, M) = foreach_column(compress_hessian!, M, kkt)

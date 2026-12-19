@@ -28,38 +28,38 @@ end
 Implement the [`AbstractCondensedKKTSystem`](@ref) in sparse COO format.
 
 """
-struct SparseCondensedKKTSystem{T, VT, MT, QN, LS, VI, VI32, VTu1, VTu2, EXT} <: AbstractCondensedKKTSystem{T, VT, MT, QN}
+struct SparseCondensedKKTSystem{T, VT, MT, QN, LS, VI, VI32, VTu1, VTu2, EXT, MV, C} <: AbstractCondensedKKTSystem{T, VT, MT, QN}
     # Hessian
-    hess::VT
+    hess::MV
     hess_raw::SparseMatrixCOO{T, Int32, VT, VI32}
     hess_com::MT
     hess_csc_map::Union{Nothing, VI}
 
     # Jacobian
-    jac::VT
+    jac::MV
     jt_coo::SparseMatrixCOO{T, Int32, VT, VI32}
     jt_csc::MT
     jt_csc_map::Union{Nothing, VI}
 
     quasi_newton::QN
-    reg::VT
-    pr_diag::VT
-    du_diag::VT
-    l_diag::VT
-    u_diag::VT
-    l_lower::VT
-    u_lower::VT
+    reg::MV
+    pr_diag::MV
+    du_diag::MV
+    l_diag::MV
+    u_diag::MV
+    l_lower::MV
+    u_lower::MV
 
     # buffer
-    buffer::VT
-    buffer2::VT
-    buffer3::VT
+    buffer::MV
+    buffer2::MV
+    buffer3::MV
 
     # Augmented system
     aug_com::MT
 
     # slack diagonal buffer
-    diag_buffer::VT
+    diag_buffer::MV
     dptr::VTu1
     hptr::VTu1
     jptr::VTu2
@@ -77,6 +77,7 @@ struct SparseCondensedKKTSystem{T, VT, MT, QN, LS, VI, VI32, VTu1, VTu2, EXT} <:
 
     # extra
     ext::EXT
+    cols::C # the KKT systems of the instances of a batch; `nothing` for one instance
 end
 
 """
@@ -181,7 +182,8 @@ function create_kkt_system(
             window = equality_shift_watchdog_window, hold = equality_shift_watchdog_hold, ratio = equality_shift_watchdog_ratio,
         ),
         cb.ind_lb, cb.ind_ub,
-        ext
+        ext,
+        nothing,
     )
 end
 
@@ -201,7 +203,7 @@ GPU backends add a method; the default is `nothing`.
 """
 get_sparse_condensed_ext(::Type{Vector{T}},args...) where T = nothing
 
-num_variables(kkt::SparseCondensedKKTSystem) = length(kkt.pr_diag)
+num_variables(kkt::SparseCondensedKKTSystem) = size(kkt.pr_diag, 1)
 # the condensed matrix is positive definite
 function is_inertia_correct(kkt::SparseCondensedKKTSystem, num_pos, num_zero, num_neg)
     return (num_zero == 0) && (num_pos == size(kkt.hess_com, 1)) && (num_neg == 0)
@@ -426,7 +428,7 @@ end
 
 # the condensed block H + Σx + Jtᵀ D Jt into aug, from the Jacobian columns Jt and the
 # diagonal D; the symbolic maps dptr/hptr/jptr were built for exactly these arguments
-function build_condensed_aug_coord!(kkt::AbstractCondensedKKTSystem{T,VT,MT}, aug::MT, Jt::MT, D::VT) where {T, VT, MT <: SparseMatrixCSC{T}}
+function build_condensed_aug_coord!(kkt::AbstractCondensedKKTSystem{T, VT, MT}, aug::MT, Jt::MT, D) where {T, VT, MT <: SparseMatrixCSC{T}}
     build_condensed_aug_coord!(aug, kkt.pr_diag, kkt.hess_com, Jt, D, kkt.dptr, kkt.hptr, kkt.jptr)
 end
 

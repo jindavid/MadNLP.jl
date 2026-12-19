@@ -29,21 +29,21 @@ with
 Optimization Methods and Software 37, no. 4 (2022): 1344-1369.
 
 """
-struct ScaledSparseKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractReducedKKTSystem{T, VT, MT, QN}
-    hess::VT
-    jac_callback::VT
-    jac::VT
+struct ScaledSparseKKTSystem{T, VT, MT, QN, LS, VI, VI32, MV, C} <: AbstractReducedKKTSystem{T, VT, MT, QN}
+    hess::MV
+    jac_callback::MV
+    jac::MV
     quasi_newton::QN
-    reg::VT
-    pr_diag::VT
-    du_diag::VT
-    l_diag::VT
-    u_diag::VT
-    l_lower::VT
-    u_lower::VT
-    scaling_factor::VT
-    buffer1::VT
-    buffer2::VT
+    reg::MV
+    pr_diag::MV
+    du_diag::MV
+    l_diag::MV
+    u_diag::MV
+    l_lower::MV
+    u_lower::MV
+    scaling_factor::MV
+    buffer1::MV
+    buffer2::MV
     # Augmented system
     aug_raw::SparseMatrixCOO{T,Int32,VT, VI32}
     aug_com::MT
@@ -63,6 +63,7 @@ struct ScaledSparseKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractReducedKKTS
     ind_ineq::VI
     ind_lb::VI
     ind_ub::VI
+    cols::C # the KKT systems of the instances of a batch; `nothing` for one instance
 end
 
 # Build KKT system directly from SparseCallback
@@ -79,10 +80,11 @@ function create_kkt_system(::Type{ScaledSparseKKTSystem}, cb::SparseCallback{T, 
         d.jac_raw, d.jac_com, d.jac_csc_map,
         d.linear_solver,
         d.ind_ineq, cb.ind_lb, cb.ind_ub,
+        nothing,
     )
 end
 
-num_variables(kkt::ScaledSparseKKTSystem) = length(kkt.pr_diag)
+num_variables(kkt::ScaledSparseKKTSystem) = size(kkt.pr_diag, 1)
 get_jacobian(kkt::ScaledSparseKKTSystem) = kkt.jac_callback
 
 function initialize!(kkt::ScaledSparseKKTSystem{T}) where T

@@ -1,6 +1,8 @@
 using Test, MadCore, SparseArrays, LinearAlgebra
 
 @testset "MadCore" begin
+    include("batch_test.jl")
+
     @testset "Linear solver markers without their backend" begin
         # MUMPS_seq_jll is not a test dependency, so its extension is not loaded.
         err = try

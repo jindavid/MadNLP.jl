@@ -339,9 +339,9 @@ Results are returned inside a named-tuple.
 function timing_linear_solver(ips; ntrials=10)
     t_build, t_factorize, t_backsolve = (0.0, 0.0, 0.0)
     for _ in 1:ntrials
-        t_build     += @elapsed build_kkt!(get_kkt(ips))
-        t_factorize += @elapsed factorize_kkt!(get_kkt(ips))
-        t_backsolve += @elapsed solve_kkt!(get_kkt(ips), get_d(ips))
+        t_build += @elapsed build_kkt!(get_kkt(ips), allcolumns(ips))
+        t_factorize += @elapsed factorize!(get_kkt(ips).linear_solver, allcolumns(ips))
+        t_backsolve += @elapsed solve_kkt!(get_kkt(ips), get_d(ips), allcolumns(ips))
     end
     return (
         time_build_kkt = t_build / ntrials,

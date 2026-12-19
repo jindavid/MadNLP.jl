@@ -4,18 +4,18 @@
 Implement the [`AbstractReducedKKTSystem`](@ref) in sparse COO format.
 
 """
-struct SparseKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractReducedKKTSystem{T, VT, MT, QN}
-    hess::VT
-    jac_callback::VT
-    jac::VT
+struct SparseKKTSystem{T, VT, MT, QN, LS, VI, VI32, MV, C} <: AbstractReducedKKTSystem{T, VT, MT, QN}
+    hess::MV
+    jac_callback::MV
+    jac::MV
     quasi_newton::QN
-    reg::VT
-    pr_diag::VT
-    du_diag::VT
-    l_diag::VT
-    u_diag::VT
-    l_lower::VT
-    u_lower::VT
+    reg::MV
+    pr_diag::MV
+    du_diag::MV
+    l_diag::MV
+    u_diag::MV
+    l_lower::MV
+    u_lower::MV
     # Augmented system
     aug_raw::SparseMatrixCOO{T, Int32, VT, VI32}
     aug_com::MT
@@ -34,6 +34,7 @@ struct SparseKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractReducedKKTSystem{
     ind_ineq::VI
     ind_lb::VI
     ind_ub::VI
+    cols::C # the KKT systems of the instances of a batch; `nothing` for one instance
 end
 
 # The data shared by the sparse augmented KKT systems, built from a SparseCallback
@@ -156,10 +157,11 @@ function create_kkt_system(::Type{SparseKKTSystem}, cb::SparseCallback, linear_s
         d.jac_raw, d.jac_com, d.jac_csc_map,
         d.linear_solver,
         d.ind_ineq, cb.ind_lb, cb.ind_ub,
+        nothing,
     )
 end
 
-num_variables(kkt::SparseKKTSystem) = length(kkt.pr_diag)
+num_variables(kkt::SparseKKTSystem) = size(kkt.pr_diag, 1)
 
 function build_kkt!(kkt::SparseKKTSystem)
     transfer!(kkt.aug_com, kkt.aug_raw, kkt.aug_csc_map)

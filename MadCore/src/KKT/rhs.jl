@@ -2,7 +2,10 @@
 """
     AbstractKKTVector{T, VT}
 
-Supertype for KKT's right-hand-side vectors ``(x, s, y, z, ν, w)``.
+Supertype for KKT's right-hand-side vectors ``(x, s, y, z, ν, w)``. The vector of a batch has
+`BatchMatrix` blocks (`VT <: BatchMatrix`), one column per instance, and `column(X, b)` is the
+KKT vector of instance `b`, with vector blocks of type `VT`; [`batch`](@ref) builds the batch
+of one vector.
 """
 abstract type AbstractKKTVector{T, VT} end
 
@@ -70,32 +73,42 @@ function Base.fill!(rhs::AbstractKKTVector{T}, val::T) where T
     fill!(full(rhs), val)
 end
 
-# Overload basic BLAS operations.
-norm(X::AbstractKKTVector, p::Real=2.0) = norm(full(X), p)
-dot(X::AbstractKKTVector, Y::AbstractKKTVector) = dot(full(X), full(Y))
-function axpy!(a::Number, X::AbstractKKTVector, Y::AbstractKKTVector)
+# Overload basic BLAS operations. On a batch they would mix the instances: the operations of a
+# batch are per column (`colmap!`, `foreach_column`).
+norm(X::AbstractKKTVector{T, <:AbstractVector}, p::Real = 2.0) where {T} = norm(full(X), p)
+dot(X::AbstractKKTVector{T, <:AbstractVector}, Y::AbstractKKTVector{T, <:AbstractVector}) where {T} = dot(full(X), full(Y))
+function axpy!(a::Number, X::AbstractKKTVector{T, <:AbstractVector}, Y::AbstractKKTVector{T, <:AbstractVector}) where {T}
     axpy!(a, full(X), full(Y))
 end
+
+nbatch(X::AbstractKKTVector) = nbatch(full(X))
 
 #=
     UnreducedKKTVector
 =#
 
 """
-    UnreducedKKTVector{T, VT<:AbstractVector{T}} <: AbstractKKTVector{T, VT}
+    UnreducedKKTVector{T, VT<:AbstractVecOrMat{T}} <: AbstractKKTVector{T, VT}
 
 Full KKT vector ``(x, s, y, z, ν, w)``, associated to a [`AbstractUnreducedKKTSystem`](@ref).
 
 """
-struct UnreducedKKTVector{T, VT<:AbstractVector{T}, VI} <: AbstractKKTVector{T, VT}
+struct UnreducedKKTVector{T, VT <: AbstractVecOrMat{T}, VI, VS, C} <: AbstractKKTVector{T, VT}
     values::VT
     x::VT  # unsafe view
     xp::VT # unsafe view
-    xp_lr::SubVector{T, VT, VI}
-    xp_ur::SubVector{T, VT, VI}
+    xp_lr::VS # SubVector{T, VT, VI}
+    xp_ur::VS
     xl::VT # unsafe view
     xzl::VT # unsafe view
     xzu::VT # unsafe view
+    cols::C # the vectors of the instances of a batch; `nothing` for one vector
+end
+
+function UnreducedKKTVector(
+        values::VT, x::VT, xp::VT, xp_lr::SubVector{T, VT, VI}, xp_ur::SubVector{T, VT, VI}, xl::VT, xzl::VT, xzu::VT,
+    ) where {T, VT <: AbstractVector{T}, VI}
+    return UnreducedKKTVector{T, VT, VI, typeof(xp_lr), Nothing}(values, x, xp, xp_lr, xp_ur, xl, xzl, xzu, nothing)
 end
 
 function UnreducedKKTVector(
@@ -119,10 +132,10 @@ end
 function UnreducedKKTVector(kkt::AbstractKKTSystem{T, VT}) where {T, VT}
     return UnreducedKKTVector(
         VT,
-        length(kkt.pr_diag),
-        length(kkt.du_diag),
-        length(kkt.l_diag),
-        length(kkt.u_diag),
+        size(kkt.pr_diag, 1),
+        size(kkt.du_diag, 1),
+        size(kkt.l_diag, 1),
+        size(kkt.u_diag, 1),
         kkt.ind_lb,
         kkt.ind_ub,
     )
@@ -142,6 +155,14 @@ function Base.copy(rhs::UnreducedKKTVector{T, VT}) where {T, VT}
     return new_rhs
 end
 
+function batch(v::UnreducedKKTVector{T, VT, VI, VS, Nothing}) where {T, VT, VI, VS}
+    return UnreducedKKTVector{T, BatchMatrix{T, VT, Nothing}, VI, BatchMatrix{T, VS, Nothing}, Vector{typeof(v)}}(
+        batch(v.values), batch(v.x), batch(v.xp), batch(v.xp_lr), batch(v.xp_ur), batch(v.xl), batch(v.xzl), batch(v.xzu), [v],
+    )
+end
+column(v::UnreducedKKTVector, b) = v.cols === nothing ? v : v.cols[b]
+Base.copy(rhs::UnreducedKKTVector{T, <:BatchMatrix}) where {T} = batch(copy(only(rhs.cols)))
+
 full(rhs::UnreducedKKTVector) = rhs.values
 primal(rhs::UnreducedKKTVector) = rhs.xp
 dual(rhs::UnreducedKKTVector) = rhs.xl
@@ -151,17 +172,24 @@ dual_ub(rhs::UnreducedKKTVector) = rhs.xzu
 
 
 """
-    PrimalVector{T, VT<:AbstractVector{T}} <: AbstractKKTVector{T, VT}
+    PrimalVector{T, VT<:AbstractVecOrMat{T}} <: AbstractKKTVector{T, VT}
 
 Primal vector ``(x, s)``.
 
 """
-struct PrimalVector{T, VT<:AbstractVector{T}, VI} <: AbstractKKTVector{T, VT}
+struct PrimalVector{T, VT <: AbstractVecOrMat{T}, VI, VS, C} <: AbstractKKTVector{T, VT}
     values::VT
-    values_lr::SubVector{T, VT, VI}
-    values_ur::SubVector{T, VT, VI}
+    values_lr::VS # SubVector{T, VT, VI}
+    values_ur::VS
     x::VT  # unsafe view
     s::VT # unsafe view
+    cols::C # the vectors of the instances of a batch; `nothing` for one vector
+end
+
+function PrimalVector(
+        values::VT, values_lr::SubVector{T, VT, VI}, values_ur::SubVector{T, VT, VI}, x::VT, s::VT,
+    ) where {T, VT <: AbstractVector{T}, VI}
+    return PrimalVector{T, VT, VI, typeof(values_lr), Nothing}(values, values_lr, values_ur, x, s, nothing)
 end
 
 function PrimalVector(::Type{VT}, nx::Int, ns::Int, ind_lb, ind_ub) where {T, VT <: AbstractVector{T}}
@@ -176,6 +204,13 @@ function PrimalVector(::Type{VT}, nx::Int, ns::Int, ind_lb, ind_ub) where {T, VT
         values, values_lr, values_ur, x, s,
     )
 end
+
+function batch(v::PrimalVector{T, VT, VI, VS, Nothing}) where {T, VT, VI, VS}
+    return PrimalVector{T, BatchMatrix{T, VT, Nothing}, VI, BatchMatrix{T, VS, Nothing}, Vector{typeof(v)}}(
+        batch(v.values), batch(v.values_lr), batch(v.values_ur), batch(v.x), batch(v.s), [v],
+    )
+end
+column(v::PrimalVector, b) = v.cols === nothing ? v : v.cols[b]
 
 full(rhs::PrimalVector) = rhs.values
 primal(rhs::PrimalVector) = rhs.values

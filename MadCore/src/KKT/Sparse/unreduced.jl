@@ -5,20 +5,20 @@
 Implement the [`AbstractUnreducedKKTSystem`](@ref) in sparse COO format.
 
 """
-struct SparseUnreducedKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractUnreducedKKTSystem{T, VT, MT, QN}
-    hess::VT
-    jac_callback::VT
-    jac::VT
+struct SparseUnreducedKKTSystem{T, VT, MT, QN, LS, VI, VI32, MV, C} <: AbstractUnreducedKKTSystem{T, VT, MT, QN}
+    hess::MV
+    jac_callback::MV
+    jac::MV
     quasi_newton::QN
-    reg::VT
-    pr_diag::VT
-    du_diag::VT
-    l_diag::VT
-    u_diag::VT
-    l_lower::VT
-    u_lower::VT
-    l_lower_aug::VT
-    u_lower_aug::VT
+    reg::MV
+    pr_diag::MV
+    du_diag::MV
+    l_diag::MV
+    u_diag::MV
+    l_lower::MV
+    u_lower::MV
+    l_lower_aug::MV
+    u_lower_aug::MV
 
     # Augmented system
     aug_raw::SparseMatrixCOO{T,Int32,VT, VI32}
@@ -42,6 +42,7 @@ struct SparseUnreducedKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractUnreduce
     ind_ineq::VI
     ind_lb::VI
     ind_ub::VI
+    cols::C # the KKT systems of the instances of a batch; `nothing` for one instance
 end
 
 function create_kkt_system(
@@ -161,6 +162,7 @@ function create_kkt_system(
         jac_raw, jac_com, jac_csc_map,
         _linear_solver,
         ind_ineq, ind_lb, ind_ub,
+        nothing,
     )
 end
 
@@ -178,7 +180,7 @@ function initialize!(kkt::SparseUnreducedKKTSystem{T}) where T
     fill!(nonzeros(kkt.hess_com), zero(T)) # so that mul! in the initial primal-dual solve has no effect
 end
 
-num_variables(kkt::SparseUnreducedKKTSystem) = length(kkt.pr_diag)
+num_variables(kkt::SparseUnreducedKKTSystem) = size(kkt.pr_diag, 1)
 
 function build_kkt!(kkt::SparseUnreducedKKTSystem)
     transfer!(kkt.aug_com, kkt.aug_raw, kkt.aug_csc_map)
