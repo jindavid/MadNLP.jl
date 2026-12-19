@@ -40,7 +40,8 @@ end
 
 
 # Set RHS
-function set_aug_rhs!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, c::AbstractVecOrMat, mu)
+# for the instances of the mask `M`
+function set_aug_rhs!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, c::AbstractVecOrMat, mu, M = allcolumns(solver))
     px = primal(get_p(solver))
     x = primal(get_x(solver))
     f = primal(get_f(solver))
@@ -52,11 +53,13 @@ function set_aug_rhs!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, c::A
     pzl = dual_lb(get_p(solver))
     pzu = dual_ub(get_p(solver))
 
-    px .= .-f .+ zl .- zu .- get_jacl(solver)
-    py .= .-c
+    @masked M begin
+        px .= .-f .+ zl .- zu .- get_jacl(solver)
+        py .= .-c
+    end
     # mu: one number, or a number per instance
     foreach_column(
-        _set_compl_rhs!, allcolumns(solver), pzl, pzu,
+        _set_compl_rhs!, M, pzl, pzu,
         get_xl_r(solver), get_x_lr(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), mu,
     )
     return
@@ -141,8 +144,6 @@ end
 # Kernel functions ---------------------------------------------------------
 is_valid(val::R) where R <: Real = !(isnan(val) || isinf(val))
 is_valid(vec::AbstractArray) = isempty(vec) ? true : mapreduce(is_valid, &, vec)
-# every column of a batch
-is_valid_columns(A) = all(b -> is_valid(column(A, b)), allcolumns(A))
 
 @inline get_inf_pr(c::AbstractVector) = norm(c, Inf)
 

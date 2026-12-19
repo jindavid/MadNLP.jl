@@ -129,23 +129,127 @@ The mask of all columns of the batch `x`.
 allcolumns(x) = Base.OneTo(nbatch(x))
 
 """
+    Mask(B::Integer)
     Mask(flags::AbstractVector{Bool})
 
-The columns `b` of a batch with `flags[b]`, the active columns of an operation. Iterating over
-a mask gives the active columns in increasing order. `Base.OneTo(B)` ([`allcolumns`](@ref)) is
+A set of columns `b` of a batch of `B` columns: the active columns of an operation. Iterating
+over a mask gives its columns in increasing order. `Base.OneTo(B)` ([`allcolumns`](@ref)) is
 the mask of all `B` columns.
+
+A mask is changed in place, without allocation: [`drop!`](@ref) removes a column, also while a
+loop iterates over the mask (the loop then skips it), `filter!` removes the columns without a
+property, and [`mask!`](@ref), `copy!`, `empty!` and `push!` (in increasing order) build it anew.
+The loops of a batch solver run over masks that shrink as instances finish: `while any(M)`.
+
+The mask of a batch of one, a `Mask{true}`, holds column 1 or no column: a loop over it runs
+once, for column 1, or not at all, and is compiled as the code of that column.
 """
-struct Mask
-    flags::Vector{Bool}
-    active::Vector{Int}
+mutable struct Mask{One}
+    const flags::Vector{Bool}
+    const active::Vector{Int} # the columns of the mask and the columns dropped since it was built
+    count::Int
 end
-Mask(flags::AbstractVector{Bool}) = Mask(collect(flags), findall(flags))
-Base.iterate(M::Mask, state...) = iterate(M.active, state...)
-Base.length(M::Mask) = length(M.active)
-Base.eltype(::Type{Mask}) = Int
+Mask(B::Integer) = Mask{B == 1}(fill(false, B), sizehint!(Int[], B), 0)
+function Mask(flags::AbstractVector{Bool})
+    M = Mask(length(flags))
+    for b in eachindex(flags)
+        flags[b] && push!(M, b)
+    end
+    return M
+end
+@inline function Base.iterate(M::Mask, i::Int = 1)
+    active, flags = M.active, M.flags
+    @inbounds while i <= length(active)
+        b = active[i]
+        flags[b] && return (b, i + 1)
+        i += 1
+    end
+    return nothing
+end
+@inline Base.iterate(M::Mask{true}, i::Int = 1) = i == 1 && M.count == 1 ? (1, 2) : nothing
+Base.length(M::Mask) = M.count
+Base.eltype(::Type{<:Mask}) = Int
+Base.in(b::Integer, M::Mask) = M.flags[b]
+Base.any(M::Mask) = M.count > 0
+Base.isempty(M::Mask) = M.count == 0
+
+"Remove every column from the mask `M`."
+function Base.empty!(M::Mask)
+    for b in M.active
+        M.flags[b] = false
+    end
+    empty!(M.active)
+    M.count = 0
+    return M
+end
+
+"Add the column `b` to the mask `M` being built: after `empty!`, in increasing order."
+function Base.push!(M::Mask, b::Integer)
+    isempty(M.active) || last(M.active) < b || throw(ArgumentError("columns are added to a mask in increasing order"))
+    M.flags[b] = true
+    push!(M.active, b)
+    M.count += 1
+    return M
+end
+
+# The mask of a batch of one keeps its flag and its count; its loops read the count.
+function Base.empty!(M::Mask{true})
+    M.flags[1] = false
+    M.count = 0
+    return M
+end
+function Base.push!(M::Mask{true}, b::Integer)
+    M.count == 0 || throw(ArgumentError("columns are added to a mask in increasing order"))
+    M.flags[b] = true
+    M.count = 1
+    return M
+end
+
+"""
+    drop!(M::Mask, b)
+
+Remove the column `b` from the mask `M`. A loop over `M` in progress skips it.
+"""
+function drop!(M::Mask, b::Integer)
+    if M.flags[b]
+        M.flags[b] = false
+        M.count -= 1
+    end
+    return M
+end
+
+"The mask `M` with the columns of the mask `N`."
+function Base.copy!(M::Mask, N)
+    empty!(M)
+    for b in N
+        push!(M, b)
+    end
+    return M
+end
+
+"""
+    mask!(f, M::Mask, N)
+
+The mask `M` with the columns `b` of the mask `N` with `f(b)`.
+"""
+@inline function mask!(f::F, M::Mask, N) where {F}
+    empty!(M)
+    for b in N
+        f(b) && push!(M, b)
+    end
+    return M
+end
+
+"Remove from the mask `M` the columns `b` without `f(b)`."
+@inline function Base.filter!(f::F, M::Mask) where {F}
+    for b in M
+        f(b) || drop!(M, b)
+    end
+    return M
+end
 
 "Whether the mask `M` has all columns of its batch active."
-all_active(M::Mask) = length(M.active) == length(M.flags)
+all_active(M::Mask) = M.count == length(M.flags)
 all_active(::Base.OneTo) = true
 
 """
@@ -213,8 +317,8 @@ end
     end
 
 The broadcast assignments on the columns of the mask `M` only. With all columns active, the
-broadcasts themselves. Otherwise each assignment runs on the columns of the active instances,
-column by column: an inactive column is neither read nor written.
+broadcasts themselves; with none, nothing. Otherwise each assignment runs on the columns of the
+active instances, column by column: an inactive column is neither read nor written.
 """
 macro masked(M, ex)
     m = gensym(:mask)
@@ -223,15 +327,18 @@ macro masked(M, ex)
         $m = $(esc(M))
         if $all_active($m)
             $(esc(ex))
-        else
+        elseif !$isempty($m)
             $(partial...)
         end
         nothing
     end
 end
 
-# The assignment `dest .= bc` on the active columns of `M`, column by column
+# The assignment `dest .= bc` on the active columns of `M`, column by column. A mask of a batch of
+# one holds its column or none, so that `@masked` runs the broadcast itself or nothing, and this
+# code is not compiled for a batch of one (its type gives `nbatch`).
 @noinline function masked_broadcast!(M, dest, bc::Base.Broadcast.Broadcasted)
+    nbatch(dest) == 1 && throw(ArgumentError("a mask of a batch of one holds its column or none"))
     for b in M
         Base.Broadcast.materialize!(column(dest, b), _column_broadcast(bc, b))
     end

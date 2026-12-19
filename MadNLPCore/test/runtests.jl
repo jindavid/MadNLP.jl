@@ -73,7 +73,7 @@ struct MyLDL end
         solve_wb() = (s = MadNLPSolver(wb; linear_solver = LDLSolver, print_level = MadNLPCore.ERROR, feasibility_fallback = false); MadNLPCore.solve!(s); s)
         solver = solve_wb()
         theta_ref = MadNLPCore.get_RR(solver).theta_ref[1]
-        @test MadNLPCore.feasibility_rescue!(solver, MadNLPCore.RESTORATION_FAILED; from_entry = true) == MadNLPCore.REGULAR
+        @test MadNLPCore.feasibility_rescue!(solver, 1, MadNLPCore.RESTORATION_FAILED; from_entry = true) == MadNLPCore.REGULAR
         @test MadNLPCore.get_theta(MadNLPCore.instance(solver)) < 0.9 * theta_ref
         # A rejected rescue leaves the solver at the restoration phase's last iterate, and a
         # limit reached during the rescue is reported.
@@ -85,7 +85,7 @@ struct MyLDL end
             x_last = copy(MadNLPCore.full(MadNLPCore.get_x(solver)))
             c_last = copy(MadNLPCore.get_c(solver))
             setfield!(MadNLPCore.get_opt(solver), field, value)
-            @test MadNLPCore.feasibility_rescue!(solver, MadNLPCore.RESTORATION_FAILED; from_entry = true) == expected
+            @test MadNLPCore.feasibility_rescue!(solver, 1, MadNLPCore.RESTORATION_FAILED; from_entry = true) == expected
             @test MadNLPCore.full(MadNLPCore.get_x(solver)) == x_last
             @test MadNLPCore.get_c(solver) == c_last
         end
@@ -93,12 +93,12 @@ struct MyLDL end
         # the regular phase at a lower violation.
         solver = solve_wb()
         theta_before = MadNLPCore.get_theta(MadNLPCore.instance(solver))
-        @test MadNLPCore.feasibility_rescue!(solver, MadNLPCore.SEARCH_DIRECTION_BECOMES_TOO_SMALL; from_entry = false) == MadNLPCore.REGULAR
+        @test MadNLPCore.feasibility_rescue!(solver, 1, MadNLPCore.SEARCH_DIRECTION_BECOMES_TOO_SMALL; from_entry = false) == MadNLPCore.REGULAR
         @test MadNLPCore.get_theta(MadNLPCore.instance(solver)) < 0.9 * theta_before
         # The Gauss-Newton workspaces follow a method chosen after the first restoration.
         solver = solve_wb()
         MadNLPCore.get_opt(solver).feasibility_fallback_method = :gauss_newton
-        @test MadNLPCore.feasibility_rescue!(solver, MadNLPCore.SEARCH_DIRECTION_BECOMES_TOO_SMALL; from_entry = false) == MadNLPCore.REGULAR
+        @test MadNLPCore.feasibility_rescue!(solver, 1, MadNLPCore.SEARCH_DIRECTION_BECOMES_TOO_SMALL; from_entry = false) == MadNLPCore.REGULAR
         # A later restoration failure keeps an earlier detected local infeasibility.
         RR = MadNLPCore.get_RR(solve_wb())
         RR.infeasible_seen[1] = false

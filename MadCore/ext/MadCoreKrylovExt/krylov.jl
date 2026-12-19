@@ -39,14 +39,26 @@ function ldiv!(y::AbstractVector, P::KKTPreconditioner, x::AbstractVector)
     return y
 end
 
-struct KrylovState{T, KKT <: AbstractKKTSystem{T}, Op, Prec, W} <: AbstractIterator{T}
+# The GMRES refinement of the instances of a batch: the KKT system, the operator, the
+# preconditioner and the workspace of each instance (`cols`), and the counters of each instance.
+struct KrylovState{T, KKT <: AbstractKKTSystem{T}, C <: NamedTuple, MK <: Mask} <: AbstractIterator{T}
     kkt::KKT
-    op::Op
-    prec::Prec
-    workspace::W
+    cols::Vector{C}
     opt::KrylovOptions{T}
     cnt::MadNLPCounters
+    icnt::BatchVector{MadNLPCounters}
     logger::MadNLPLogger
+    solved::BatchVector{Bool}
+    retry::MK
+end
+
+# The GMRES refinement of one instance, on its KKT system `kkt`
+function _krylov_column(kkt::AbstractKKTSystem{T}, opt) where {T}
+    op = KKTOperator(kkt, UnreducedKKTVector(kkt), UnreducedKKTVector(kkt))
+    prec = KKTPreconditioner(kkt, UnreducedKKTVector(kkt))
+    n = length(full(op.x))
+    workspace = Krylov.GmresWorkspace(n, n, typeof(full(op.x)); memory = opt.krylov_memory)
+    return (; kkt, op, prec, workspace)
 end
 
 function KrylovState(
@@ -54,51 +66,50 @@ function KrylovState(
     opt = default_options(KrylovState, sqrt(eps(T))),
     logger = MadNLPLogger(),
     cnt = MadNLPCounters(),
+        icnt = BatchVector([cnt]),
 ) where {T}
-    # GMRES refines the solve of one instance: the KKT system of a batch of one
-    kkt = column(kkt, 1)
-    op = KKTOperator(kkt, UnreducedKKTVector(kkt), UnreducedKKTVector(kkt))
-    prec = KKTPreconditioner(kkt, UnreducedKKTVector(kkt))
-    n = length(full(op.x))
-    workspace = Krylov.GmresWorkspace(n, n, typeof(full(op.x)); memory = opt.krylov_memory)
-    return KrylovState(kkt, op, prec, workspace, convert(KrylovOptions{T}, opt), cnt, logger)
+    B = nbatch(kkt)
+    cols = [_krylov_column(column(kkt, b), opt) for b in 1:B]
+    return KrylovState(kkt, cols, convert(KrylovOptions{T}, opt), cnt, icnt, logger, BatchVector{Bool}(B), Mask(B))
 end
 
 default_options(::Type{KrylovState}, tol) =
     KrylovOptions(krylov_tol = tol^(5 / 4), krylov_acceptable_tol = tol^(5 / 8))
 
-# the solve of the instance of a batch of one
-function solve_refine!(x::VT, it::KrylovState{T}, b::VT, w::VT; max_iter_factor::Integer = 1) where {T, VT <: AbstractKKTVector{T, <:BatchMatrix}}
-    i = only(allcolumns(x))
-    return solve_refine!(column(x, i), it, column(b, i), column(w, i); max_iter_factor)
+# The solve of each instance of the mask `M`, by GMRES on its own vectors
+function solve_refine!(x::VT, it::KrylovState{T}, b::VT, w::VT, M; max_iter_factor::Integer = 1) where {T, VT <: AbstractKKTVector{T}}
+    for i in M
+        it.solved[i] = _solve_refine!(column(x, i), it.cols[i], it, it.icnt[i], column(b, i), column(w, i); max_iter_factor)
+    end
+    return it.solved
 end
 
 # GMRES cycles of at most `krylov_max_iter` steps, each on the true residual of the solution so
 # far: GMRES's own residual estimate can fall far below the true residual when the
 # factorization is inexact (a shifted or statically pivoted LDLᵀ), and only a restart from the
 # true residual corrects the solution beyond that point.
-function solve_refine!(x::VT, it::KrylovState{T}, b::VT, w::VT; max_iter_factor::Integer = 1) where {T, VT <: AbstractKKTVector{T}}
+function _solve_refine!(x::VT, col, it::KrylovState{T}, cnt, b::VT, w::VT; max_iter_factor::Integer = 1) where {T, VT <: AbstractKKTVector{T}}
     @debug(it.logger, "Iterative solver initiated")
     norm_b = norm(full(b), Inf)
     fill!(full(x), zero(T))
     norm_b == zero(T) && return true
 
     copyto!(full(w), full(b))
-    it.cnt.ir = 0
+    cnt.ir = 0
     residual_ratio = T(Inf)
     for _ in 1:it.opt.krylov_max_cycles
         Krylov.gmres!(
-            it.workspace, it.op, full(w);
-            N = it.prec, ldiv = true,
+            col.workspace, col.op, full(w);
+            N = col.prec, ldiv = true,
             atol = zero(T), rtol = T(it.opt.krylov_tol),
             itmax = max_iter_factor * it.opt.krylov_max_iter,
         )
-        full(x) .+= Krylov.solution(it.workspace)
-        it.cnt.ir += Krylov.iteration_count(it.workspace)
+        full(x) .+= Krylov.solution(col.workspace)
+        cnt.ir += Krylov.iteration_count(col.workspace)
 
         # Residual ratio of the refined solution, as in RichardsonIterator.
         copyto!(full(w), full(b))
-        mul!(w, it.kkt, x, -one(T), one(T))
+        mul!(w, col.kkt, x, -one(T), one(T))
         residual_ratio = norm(full(w), Inf) / (min(norm(full(x), Inf), 1.0e6 * norm_b) + norm_b)
         (residual_ratio < it.opt.krylov_tol || !isfinite(residual_ratio)) && break
     end
@@ -106,7 +117,7 @@ function solve_refine!(x::VT, it::KrylovState{T}, b::VT, w::VT; max_iter_factor:
         it.logger,
         @sprintf(
             "Iterative solver terminated with %4i refinement steps and residual = %6.2e",
-            it.cnt.ir, residual_ratio,
+            cnt.ir, residual_ratio,
         ),
     )
     return residual_ratio < it.opt.krylov_acceptable_tol

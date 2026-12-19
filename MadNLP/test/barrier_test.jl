@@ -38,7 +38,7 @@ end
         st.free_mode = false
         mu0 = inst.mu
         @test length(inst.filter) == 1
-        @test MadNLP._check_progress(b, solver)
+        @test only(MadNLP._check_progress(b, solver))
         MadNLP.update_barrier!(b, solver, 1.0)
         # still monotone: mu kept or decreased, not set by the adaptive rule
         @test !st.free_mode
@@ -46,14 +46,16 @@ end
         @test length(inst.filter) == 1
         # an entry that the current point improves on: back to the free mode, mu from the adaptive rule
         push!(inst.filter, (MadNLP.get_theta(inst) + 1, MadNLP.get_varphi(inst) + 1))
-        @test MadNLP._check_progress(b, solver)
+        @test only(MadNLP._check_progress(b, solver))
         n_update = b isa MadNLP.QualityFunctionUpdate ? st.n_update : 0
         MadNLP.update_barrier!(b, solver, 1.0)
         @test st.free_mode
         if b isa MadNLP.QualityFunctionUpdate
             @test st.n_update == n_update + 1
         else
-            @test inst.mu == MadNLP.get_adaptive_mu(solver, b)
+            mu = inst.mu
+            MadNLP.get_adaptive_mu!(solver, b, MadNLP.allcolumns(solver))
+            @test inst.mu == mu
         end
     end
 end

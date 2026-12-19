@@ -1,28 +1,38 @@
 
 """
-    update_barrier!(barrier::AbstractBarrierUpdate{T}, solver::AbstractMadNLPSolver{T}, sc) where T
+    update_barrier!(barrier::AbstractBarrierUpdate{T}, solver::AbstractMadNLPSolver{T}, sc, M) where T
 
-Update barrier using the rule in `barrier`, with the scaling `sc[b]` of the complementarity of
-each instance `b`. Store the results in `solver.mu`.
+Update barrier using the rule in `barrier` for each instance `b` of the mask `M`, with the
+scaling `sc[b]` of its complementarity. Store the results in `solver.mu`.
 
 """
 function update_barrier! end
 
 # Implement monotone update in a dedicated function as this code is reused
 # throughout all the barrier updates.
-function _update_monotone!(barrier::AbstractBarrierUpdate{T}, solver::AbstractMadNLPSolver{T}, sc) where {T}
-    M = allcolumns(solver)
+function _update_monotone!(barrier::AbstractBarrierUpdate{T}, solver::AbstractMadNLPSolver{T}, sc, M = allcolumns(solver)) where {T}
     mu = solver.mu
+    tiny = solver._work.tiny
     compl_args = (get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver))
     colmap!(solver.inf_compl_mu, get_inf_compl, M, compl_args..., mu, sc)
     for b in M
         # After a tiny step, μ decreases once even if the barrier sub-problem is not solved. This is
         # a simplified form of Ipopt's tiny_step_flag, which waits for a second consecutive tiny step.
-        tiny = solver.icnt[b].tiny_step
+        tiny[b] = solver.icnt[b].tiny_step
         solver.icnt[b].tiny_step = false
-        while (mu[b] > max((barrier.mu_min::T), get_opt(solver).tol / 10)) &&
-                (tiny || get_inf_barrier(instance(solver, b)) <= get_opt(solver).barrier_tol_factor * mu[b])
-            tiny = false
+    end
+    # rounds of decreases over the instances whose barrier sub-problem is solved
+    D = copy!(solver._masks.monotone, M)
+    while any(D)
+        for b in D
+            if !(
+                    (mu[b] > max((barrier.mu_min::T), get_opt(solver).tol / 10)) &&
+                        (tiny[b] || get_inf_barrier(instance(solver, b)) <= get_opt(solver).barrier_tol_factor * mu[b])
+                )
+                drop!(D, b)
+                continue
+            end
+            tiny[b] = false
             mu_new = get_mu(
                 mu[b],
                 (barrier.mu_min::T),
@@ -32,11 +42,16 @@ function _update_monotone!(barrier::AbstractBarrierUpdate{T}, solver::AbstractMa
                 get_opt(solver).barrier_tol_factor,
             )
             # At the floor, μ cannot decrease further
-            mu_new == mu[b] && break
+            if mu_new == mu[b]
+                drop!(D, b)
+                continue
+            end
             mu[b] = mu_new
             solver.tau[b] = get_tau(mu_new, get_opt(solver).tau_min)
-            # Re-evaluate the barrier error with the new barrier parameter
-            colmap!(solver.inf_compl_mu, get_inf_compl, b:b, compl_args..., mu, sc)
+        end
+        # Re-evaluate the barrier error with the new barrier parameter
+        colmap!(solver.inf_compl_mu, get_inf_compl, D, compl_args..., mu, sc)
+        for b in D
             empty!(solver.filter[b])
             push!(solver.filter[b], (solver.theta_max[b], -Inf))
         end
@@ -47,9 +62,8 @@ end
 # Implement monotone update for feasibility restoration.
 # N.B: we always fall back to monotone update for restoration, no matter
 # the barrier update being used in the regular phase.
-function _update_monotone_RR!(barrier::AbstractBarrierUpdate{T}, solver::AbstractMadNLPSolver{T}, sc) where {T}
+function _update_monotone_RR!(barrier::AbstractBarrierUpdate{T}, solver::AbstractMadNLPSolver{T}, sc, M) where {T}
     RR = get_RR(solver)
-    M = allcolumns(solver)
     compl_R_args = (
         get_x_lr(solver),
         get_xl_r(solver),
@@ -63,9 +77,17 @@ function _update_monotone_RR!(barrier::AbstractBarrierUpdate{T}, solver::Abstrac
         RR.zn,
     )
     inf_compl_mu_R = colmap!(solver._work.inf_compl_mu_R, get_inf_compl_R, M, compl_R_args..., RR.mu_R, sc)
-    for b in M
-        while RR.mu_R[b] >= (barrier.mu_min::T) &&
-                max(RR.inf_pr_R[b], RR.inf_du_R[b], inf_compl_mu_R[b]) <= get_opt(solver).barrier_tol_factor * RR.mu_R[b]
+    # rounds of decreases over the instances whose barrier sub-problem is solved
+    D = copy!(solver._masks.monotone, M)
+    while any(D)
+        for b in D
+            if !(
+                    RR.mu_R[b] >= (barrier.mu_min::T) &&
+                        max(RR.inf_pr_R[b], RR.inf_du_R[b], inf_compl_mu_R[b]) <= get_opt(solver).barrier_tol_factor * RR.mu_R[b]
+                )
+                drop!(D, b)
+                continue
+            end
             mu_R = get_mu(
                 RR.mu_R[b],
                 (barrier.mu_min::T),
@@ -75,9 +97,14 @@ function _update_monotone_RR!(barrier::AbstractBarrierUpdate{T}, solver::Abstrac
                 get_opt(solver).barrier_tol_factor,
             )
             # At the floor, μ cannot decrease further
-            mu_R == RR.mu_R[b] && break
+            if mu_R == RR.mu_R[b]
+                drop!(D, b)
+                continue
+            end
             RR.mu_R[b] = mu_R
-            colmap!(inf_compl_mu_R, get_inf_compl_R, b:b, compl_R_args..., RR.mu_R, sc)
+        end
+        colmap!(inf_compl_mu_R, get_inf_compl_R, D, compl_R_args..., RR.mu_R, sc)
+        for b in D
             RR.tau_R[b] = max(get_opt(solver).tau_min, 1 - RR.mu_R[b])
             RR.zeta[b] = sqrt(RR.mu_R[b])
             empty!(RR.filter[b])
@@ -87,8 +114,8 @@ function _update_monotone_RR!(barrier::AbstractBarrierUpdate{T}, solver::Abstrac
     return
 end
 
-function update_barrier!(barrier::MonotoneUpdate{T}, solver::AbstractMadNLPSolver{T}, sc) where {T}
-    _update_monotone!(barrier, solver, sc)
+function update_barrier!(barrier::MonotoneUpdate{T}, solver::AbstractMadNLPSolver{T}, sc, M = allcolumns(solver)) where {T}
+    return _update_monotone!(barrier, solver, sc, M)
 end
 
 #=
@@ -102,80 +129,95 @@ average_complementarity!(solver::AbstractMadNLPSolver, M) = colmap!(
 )
 
 # Initial barrier parameter used when we fallback to the monotone barrier update.
-function get_fixed_mu(solver::AbstractMadNLPSolver{T}, barrier::AbstractAdaptiveUpdate{T}) where T
-    M = allcolumns(solver)
-    mu = T(0.8) * average_complementarity!(solver, M)[only(M)]
-    return clamp(mu, (barrier.mu_min::T), (barrier.mu_max::T))
+function set_fixed_mu!(solver::AbstractMadNLPSolver{T}, barrier::AbstractAdaptiveUpdate{T}, M) where {T}
+    mu_avg = average_complementarity!(solver, M)
+    for b in M
+        solver.mu[b] = clamp(T(0.8) * mu_avg[b], (barrier.mu_min::T), (barrier.mu_max::T))
+    end
+    return
 end
 
 _monotone_mu_decrease_max(barrier::AbstractAdaptiveUpdate{T}) where {T} =
     hasproperty(barrier, :monotone_mu_decrease_max) ? T(barrier.monotone_mu_decrease_max) : T(Inf)
 _kkt_error(solver) = max(get_inf_pr(solver), get_inf_du(solver), get_inf_compl(solver))
 
-function _check_progress(barrier::AbstractAdaptiveUpdate{T}, solver::AbstractMadNLPSolver{T}) where T
+function _check_progress(barrier::AbstractAdaptiveUpdate{T}, solver::AbstractMadNLPSolver{T}, M = allcolumns(solver)) where {T}
+    progress = solver._work.progress
     if !barrier.globalization
-        return true
+        for b in M
+            progress[b] = true
+        end
+        return progress
     end
     kappa_1 = T(1e-5) # filter margin width
     kappa_2 = T(1.0)  # filter margin maximum width
-    M = allcolumns(solver)
-    b = only(M)
     # Check current progress using filter line search
-    theta = colmap!(solver._work.theta, get_theta, M, get_c(solver))[b]
-    varphi = colmap!(solver._work.varphi, get_varphi, M, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu)[b]
-    kkt_error = _kkt_error(instance(solver, b))
-    delta = kappa_1 * min(kappa_2, kkt_error)
-    return is_filter_acceptable(solver.filter[b], theta + delta, varphi + delta)
+    theta = colmap!(solver._work.theta, get_theta, M, get_c(solver))
+    varphi = colmap!(solver._work.varphi, get_varphi, M, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu)
+    for b in M
+        kkt_error = _kkt_error(instance(solver, b))
+        delta = kappa_1 * min(kappa_2, kkt_error)
+        progress[b] = is_filter_acceptable(solver.filter[b], theta[b] + delta, varphi[b] + delta)
+    end
+    return progress
 end
 
-function update_barrier!(barrier::AbstractAdaptiveUpdate{T}, solver::AbstractMadNLPSolver{T}, sc) where {T}
-    M = allcolumns(solver)
-    b = only(M)
+function update_barrier!(barrier::AbstractAdaptiveUpdate{T}, solver::AbstractMadNLPSolver{T}, sc, M = allcolumns(solver)) where {T}
     mu = solver.mu
+    old_mu = solver._work.old_mu
+    for b in M
+        old_mu[b] = mu[b]
+    end
     compl_args = (get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver))
-    old_mu = mu[b]
-    state = solver.barrier_state[b]
-    progress = _check_progress(barrier, solver)
-    # Update state of barrier algorithm
-    if !state.free_mode
-        # The filter is reset whenever mu changes, so the progress test alone passes right after
-        # a monotone decrease. Leave only after a filter entry and a decrease of the KKT error, or,
-        # when the steps are f-type (theta <= theta_min), once the barrier subproblem is solved.
-        colmap!(solver.inf_compl_mu, get_inf_compl, M, compl_args..., mu, sc)
+    progress = _check_progress(barrier, solver, M)
+    S = solver._masks.barrier
+    # Update state of barrier algorithm. In monotone mode: the filter is reset whenever mu changes,
+    # so the progress test alone passes right after a monotone decrease. Leave only after a filter
+    # entry and a decrease of the KKT error, or, when the steps are f-type (theta <= theta_min), once
+    # the barrier subproblem is solved.
+    mask!(b -> !solver.barrier_state[b].free_mode, S, M)
+    colmap!(solver.inf_compl_mu, get_inf_compl, S, compl_args..., mu, sc)
+    theta = colmap!(solver._work.theta, get_theta, S, get_c(solver))
+    for b in S
+        state = solver.barrier_state[b]
         entry = length(solver.filter[b]) > 1 && _kkt_error(instance(solver, b)) <= barrier.kkt_reduction * state.kkt_ref
-        subproblem_solved = colmap!(solver._work.theta, get_theta, M, get_c(solver))[b] <= solver.theta_min[b] &&
+        subproblem_solved = theta[b] <= solver.theta_min[b] &&
             get_inf_barrier(instance(solver, b)) <= get_opt(solver).barrier_tol_factor * mu[b]
-        if progress && (!barrier.globalization || entry || subproblem_solved)
+        if progress[b] && (!barrier.globalization || entry || subproblem_solved)
             @trace(get_logger(solver), "Moving adaptive barrier back to free mode.")
             state.free_mode = true
-        else
-            _update_monotone!(barrier, solver, sc)
-            # at most monotone_mu_decrease_max per iteration
-            mu_floor = old_mu / _monotone_mu_decrease_max(barrier)
-            if mu[b] < mu_floor
-                mu[b] = mu_floor
-                colmap!(solver.inf_compl_mu, get_inf_compl, M, compl_args..., mu, sc)
-            end
-        end
-    else
-        if !progress
-            @trace(get_logger(solver), "Moving adaptive barrier to monotone mode.")
-            state.free_mode = false
-            state.kkt_ref = _kkt_error(instance(solver, b))
-            # Reset barrier parameter using current average complementarity
-            mu[b] = get_fixed_mu(solver, barrier)
-        else
-            @trace(get_logger(solver), "Keeping adaptive barrier in free mode.")
+            drop!(S, b)
         end
     end
-    if state.free_mode
-        mu[b] = get_adaptive_mu(solver, barrier)
+    # the instances that stay in monotone mode
+    _update_monotone!(barrier, solver, sc, S)
+    # at most monotone_mu_decrease_max per iteration
+    filter!(S) do b
+        mu_floor = old_mu[b] / _monotone_mu_decrease_max(barrier)
+        mu[b] < mu_floor || return false
+        mu[b] = mu_floor
+        return true
     end
-    # Update tau and reset filter if barrier has been updated
-    if mu[b] != old_mu
-        solver.tau[b] = get_tau(mu[b], get_opt(solver).tau_min)
-        empty!(solver.filter[b])
-        push!(solver.filter[b], (solver.theta_max[b], -Inf))
+    colmap!(solver.inf_compl_mu, get_inf_compl, S, compl_args..., mu, sc)
+    # In free mode, without progress: to monotone mode, with the barrier parameter from the
+    # average complementarity
+    mask!(b -> solver.barrier_state[b].free_mode && !progress[b], S, M)
+    for b in S
+        @trace(get_logger(solver), "Moving adaptive barrier to monotone mode.")
+        state = solver.barrier_state[b]
+        state.free_mode = false
+        state.kkt_ref = _kkt_error(instance(solver, b))
+    end
+    # Reset barrier parameter using current average complementarity
+    set_fixed_mu!(solver, barrier, S)
+    get_adaptive_mu!(solver, barrier, mask!(b -> solver.barrier_state[b].free_mode, S, M))
+    for b in M
+        # Update tau and reset filter if barrier has been updated
+        if mu[b] != old_mu[b]
+            solver.tau[b] = get_tau(mu[b], get_opt(solver).tau_min)
+            empty!(solver.filter[b])
+            push!(solver.filter[b], (solver.theta_max[b], -Inf))
+        end
     end
     return
 end
@@ -278,55 +320,68 @@ function _run_golden_search!(solver::AbstractMadNLPSolver{T}, barrier, sigma_lb,
 end
 
 # mu: one number, or a number per instance
-function set_centering_aug_rhs!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, mu)
+function set_centering_aug_rhs!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, mu, M = allcolumns(solver))
     px = primal(get_p(solver))
     py = dual(get_p(solver))
     pzl = dual_lb(get_p(solver))
     pzu = dual_ub(get_p(solver))
-    px .= 0
-    py .= 0
-    foreach_column(allcolumns(solver), pzl, pzu, mu) do pzl, pzu, mu
+    @masked M begin
+        px .= 0
+        py .= 0
+    end
+    foreach_column(M, pzl, pzu, mu) do pzl, pzu, mu
         pzl .= mu
         pzu .= -mu
     end
     return
 end
 
-function get_adaptive_mu(solver::AbstractMadNLPSolver{T}, barrier::QualityFunctionUpdate{T}) where T
+function get_adaptive_mu!(solver::AbstractMadNLPSolver{T}, barrier::QualityFunctionUpdate{T}, M) where {T}
+    isempty(M) && return
     # No inequality constraint: early return as barrier update is useless
     if get_nlb(solver) + get_nub(solver) == 0
-        return barrier.mu_min
+        for b in M
+            solver.mu[b] = barrier.mu_min
+        end
+        return
     end
-    M = allcolumns(solver)
-    b = only(M)
     step_aff = get__w3(solver) # buffer 1
     step_cen = get__w4(solver) # buffer 2
     # The solves below use the last factorization of the KKT system. When the duals start at zero,
     # nothing has factorized it yet (the least-squares dual initialization would have): factorize
     # the current system first.
-    if solver.icnt[b].factorization_cnt == 0
-        set_aug_diagonal!(get_kkt(solver), solver)
-        factorize_wrapper!(solver)
-    end
+    F = mask!(b -> solver.icnt[b].factorization_cnt == 0, solver._masks.quality, M)
+    set_aug_diagonal!(get_kkt(solver), solver, F)
+    factorize_wrapper!(solver, F)
     # Affine step
-    set_aug_rhs!(solver, get_kkt(solver), get_c(solver), zero(T))
+    set_aug_rhs!(solver, get_kkt(solver), get_c(solver), zero(T), M)
     # Get primal and dual infeasibility directly from the values in RHS p
     res_primal = colmap!(solver._work.res_primal, norm, M, dual(get_p(solver)))
     res_dual = colmap!(solver._work.res_dual, norm, M, primal(get_p(solver)))
     # Get approximate solution without iterative refinement
-    copyto!(full(step_aff), full(get_p(solver)))
+    foreach_column(copyto!, M, full(step_aff), full(get_p(solver)))
     @timed_region get_cnt(solver) :linear_solver_time @timed_region get_cnt(solver) :solve_time solve_kkt!(get_kkt(solver), step_aff, M)
     # Get average complementarity
     mu = average_complementarity!(solver, M)
     # Centering step
-    set_centering_aug_rhs!(solver, get_kkt(solver), mu)
+    set_centering_aug_rhs!(solver, get_kkt(solver), mu, M)
     # NOTE(@anton) Ipopt also applies the dual infeasibility perturbation for some reason???
     foreach_column(dual_inf_perturbation!, M, primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), mu, get_opt(solver).kappa_d)
     # Get (again) approximate solution without iterative refinement
-    copyto!(full(step_cen), full(get_p(solver)))
+    foreach_column(copyto!, M, full(step_cen), full(get_p(solver)))
     @timed_region get_cnt(solver) :linear_solver_time @timed_region get_cnt(solver) :solve_time solve_kkt!(get_kkt(solver), step_cen, M)
-    # The search of instance b, on its vectors
-    s, step_aff, step_cen, res_primal, res_dual, mu = instance(solver, b), column(step_aff, b), column(step_cen, b), res_primal[b], res_dual[b], mu[b]
+    # The search of each instance, on its vectors
+    for b in M
+        solver.mu[b] = _quality_function_mu(
+            instance(solver, b), barrier, column(step_aff, b), column(step_cen, b), res_primal[b], res_dual[b], mu[b],
+        )
+    end
+    return
+end
+
+# The barrier parameter of the quality function of an instance, from its affine and centering
+# steps and the average complementarity `mu`
+function _quality_function_mu(s::AbstractMadNLPSolver{T}, barrier::QualityFunctionUpdate{T}, step_aff, step_cen, res_primal, res_dual, mu) where {T}
     # Refine the search interval using Ipopt's heuristics
     # First, check if sigma is greater than 1.
     phi1 = _evaluate_quality_function(s, one(T), step_aff, step_cen, res_primal, res_dual)
@@ -348,21 +403,23 @@ function get_adaptive_mu(solver::AbstractMadNLPSolver{T}, barrier::QualityFuncti
     return clamp(sigma_opt * mu, barrier.mu_min, barrier.mu_max)
 end
 
-function get_adaptive_mu(solver::AbstractMadNLPSolver{T}, barrier::LOQOUpdate{T}) where T
+function get_adaptive_mu!(solver::AbstractMadNLPSolver{T}, barrier::LOQOUpdate{T}, M) where {T}
     # No inequality constraint: early return as barrier update is useless
     if get_nlb(solver) + get_nub(solver) == 0
-        return barrier.mu_min
+        for b in M
+            solver.mu[b] = barrier.mu_min
+        end
+        return
     end
-    M = allcolumns(solver)
-    b = only(M)
-    mu = average_complementarity!(solver, M)[b] # get average complementarity.
-    ncc = get_nlb(solver) + get_nub(solver)
+    mu = average_complementarity!(solver, M) # get average complementarity.
     min_cc = colmap!(
         solver._work.min_compl, get_min_complementarity, M,
         get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_x_ur(solver), get_xu_r(solver), get_zu_r(solver),
-    )[b]
-    xi = min_cc/mu
-    sigma = barrier.gamma*min((1-barrier.r)*((1-xi)/xi),2)^3
-    mu = clamp(sigma * mu, barrier.mu_min, barrier.mu_max)
-    return mu
+    )
+    for b in M
+        xi = min_cc[b] / mu[b]
+        sigma = barrier.gamma * min((1 - barrier.r) * ((1 - xi) / xi), 2)^3
+        solver.mu[b] = clamp(sigma * mu[b], barrier.mu_min, barrier.mu_max)
+    end
+    return
 end

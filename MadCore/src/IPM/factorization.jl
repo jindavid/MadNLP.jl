@@ -1,26 +1,63 @@
-function solve_refine_wrapper!(d, solver, p, w; max_iter_factor::Integer = 1)
+"""
+    solve_refine_wrapper!(d, solver, p, w, M; max_iter_factor = 1)
+
+Solve the KKT system of each instance of the mask `M` with iterative refinement, from the
+right-hand side `p` into `d`, `w` a work vector. Return a value per instance, whether its solve
+succeeded (entry `b` for `b` in `M`). A failed solve is tried again if the linear solver of
+the instance can improve its factorization. Without `M`, the solve of a solver of one instance.
+"""
+function solve_refine_wrapper!(d, solver, p, w, M; max_iter_factor::Integer = 1)
+    iterator = get_iterator(solver)
+    isempty(M) && return iterator.solved
     cnt = get_cnt(solver)
-    # solve_refine! resets cnt.ir, so backsolves are added after each attempt
+    ls = get_kkt(solver).linear_solver
+    # solve_refine! resets the refinement counter `ir` of an instance, so its backsolves are
+    # added after each attempt
     @timed_region cnt :linear_solver_time @timed_region cnt :solve_time begin
-        result = solve_refine!(d, get_iterator(solver), p, w; max_iter_factor)
-        cnt.backsolve_cnt += cnt.ir
-        if !result && improve!(get_kkt(solver).linear_solver)
-            result = solve_refine!(d, get_iterator(solver), p, w; max_iter_factor)
-            cnt.backsolve_cnt += cnt.ir
+        solved = solve_refine!(d, iterator, p, w, M; max_iter_factor)
+        _count_backsolves!(solver, M)
+        retry = empty!(iterator.retry)
+        for b in M
+            !solved[b] && improve!(ls, b) && push!(retry, b)
+        end
+        if any(retry)
+            solve_refine!(d, iterator, p, w, retry; max_iter_factor)
+            _count_backsolves!(solver, retry)
         end
     end
-    return result
+    return solved
+end
+solve_refine_wrapper!(d, solver, p, w; max_iter_factor::Integer = 1) =
+    only(solve_refine_wrapper!(d, solver, p, w, allcolumns(solver); max_iter_factor))
+
+function _count_backsolves!(solver, M)
+    for b in M
+        cnt = get_cnt(solver, b)
+        cnt.backsolve_cnt += cnt.ir
+    end
+    return
 end
 
-function factorize_wrapper!(solver::AbstractMadNLPSolver)
+"""
+    factorize_wrapper!(solver, M = allcolumns(solver))
+
+Build and factorize the KKT system of each instance of the mask `M`.
+"""
+function factorize_wrapper!(solver::AbstractMadNLPSolver, M = allcolumns(solver))
+    isempty(M) && return
     @trace(get_logger(solver),"Factorization started.")
     cnt = get_cnt(solver)
+    ls = get_kkt(solver).linear_solver
     @timed_region cnt :linear_solver_time begin
-        @timed_region cnt :build_kkt_time build_kkt!(get_kkt(solver), allcolumns(solver))
-        cnt.symbolic_cnt += @timed_region cnt :symbolic_time analyze!(get_kkt(solver).linear_solver)
-        @timed_region cnt :factorization_time factorize!(get_kkt(solver).linear_solver, allcolumns(solver))
+        @timed_region cnt :build_kkt_time build_kkt!(get_kkt(solver), M)
+        @timed_region cnt :symbolic_time for b in M
+            get_cnt(solver, b).symbolic_cnt += analyze!(member(ls, b))
+        end
+        @timed_region cnt :factorization_time factorize!(ls, M)
     end
-    cnt.factorization_cnt += 1
+    for b in M
+        get_cnt(solver, b).factorization_cnt += 1
+    end
     return
 end
 

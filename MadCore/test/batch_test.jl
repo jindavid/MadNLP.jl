@@ -1,4 +1,4 @@
-using MadCore: BatchMatrix, BatchVector, Mask, @masked, allcolumns, batch, colmap!, column, foreach_column, nbatch, similar_batch
+using MadCore: BatchMatrix, BatchVector, Mask, @masked, allcolumns, batch, colmap!, column, drop!, foreach_column, nbatch, similar_batch
 
 # the bits of an array, to compare results bit for bit
 bits(x) = reinterpret(UInt64, vec(collect(Float64, x)))
@@ -38,6 +38,41 @@ bits(x) = reinterpret(UInt64, vec(collect(Float64, x)))
     Y = BatchMatrix(randn(100, 4))
     M = Mask([true, false, true, true])
     @test collect(M) == [1, 3, 4] && length(M) == 3
+
+    @testset "Masks change in place" begin
+        N = MadCore.mask!(b -> b != 3, Mask(4), M)
+        @test collect(N) == [1, 4] && any(N) && !MadCore.all_active(N)
+        # a column dropped while a loop runs over the mask is skipped
+        seen = Int[]
+        for b in N
+            push!(seen, b)
+            b == 1 && drop!(N, 4)
+        end
+        @test seen == [1] && collect(N) == [1] && 4 ∉ N
+        @test collect(filter!(isodd, copy!(N, 1:4))) == [1, 3] && length(N) == 2
+        @test_throws ArgumentError push!(N, 2)
+        @test !any(empty!(N)) && MadCore.all_active(copy!(N, 1:4))
+        f(N, M) = (MadCore.mask!(isodd, N, M); filter!(b -> b > 1, N); drop!(N, 3); N)
+        f(N, M)
+        @test (@allocated f(N, M)) == 0
+    end
+
+    @testset "The mask of a batch of one holds its column or none" begin
+        N = Mask(1)
+        @test N isa Mask{true} && isempty(N) && isempty(collect(N))
+        @test collect(push!(N, 1)) == [1] && 1 in N && MadCore.all_active(N)
+        @test_throws ArgumentError push!(N, 1)
+        seen = Int[]
+        for b in N
+            push!(seen, b)
+            drop!(N, b)
+        end
+        @test seen == [1] && isempty(N) && !(1 in N)
+        @test collect(copy!(N, 1:1)) == [1] && isempty(MadCore.mask!(iseven, N, 1:1))
+        g(N) = (copy!(N, 1:1); filter!(b -> b > 1, N); empty!(N); N)
+        g(N)
+        @test (@allocated g(N)) == 0
+    end
 
     @testset "colmap! is the function of each column, bit for bit" begin
         out = fill(-1.0, 4)

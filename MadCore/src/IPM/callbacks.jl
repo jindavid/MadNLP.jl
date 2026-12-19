@@ -23,140 +23,190 @@ function eval_f_wrapper(solver::AbstractMadNLPSolver{T}, x::PrimalVector{T}) whe
 end
 
 """
-    eval_f_wrapper!(solver::AbstractMadNLPSolver, f, x::PrimalVector)
+    fail!(solver::AbstractMadNLPSolver, b, e::Exception)
+
+Instance `b` of `solver` fails with the exception `e`: an evaluation of its first point with an
+invalid number (`InvalidNumberException`), or an exception of its model or of its linear solver
+in a batch of several instances. A solver of a batch sets the status of the instance and leaves
+the other instances running; the default throws `e`, which ends the solve.
+"""
+fail!(::AbstractMadNLPSolver, b, e::Exception) = throw(e)
+
+"""
+    get_cnt(solver::AbstractMadNLPSolver, b)
+
+The counters of instance `b` of `solver`: its iterations, evaluations, factorizations and
+backsolves. A solver of one instance has one set of counters, `get_cnt(solver)`.
+"""
+get_cnt(solver::AbstractMadNLPSolver, b) = get_cnt(solver)
+
+# `f!(column(args[1], b), ...)` for each column `b` of the mask `M`, the evaluation of a model
+# (`out === nothing`), or `out[b] = f!(...)`. In a batch of several instances, an exception of
+# instance `b` ends only that instance (`fail!`); a solver of one instance throws it.
+@inline function _eval_columns!(solver::AbstractMadNLPSolver, out, f!::F, M, args::Vararg{Any, N}) where {F, N}
+    if nbatch(solver) == 1
+        out === nothing ? foreach_column(f!, M, args...) : colmap!(out, f!, M, args...)
+        return
+    end
+    for b in M
+        try
+            r = f!(map(a -> column(a, b), args)...)
+            out === nothing || (out[b] = r)
+        catch e
+            e isa InterruptException && rethrow()
+            fail!(solver, b, e)
+        end
+    end
+    return
+end
+
+# An evaluation of `callback` (`:obj`, ...) of each instance of the mask `M`, counted in
+# `getfield(cnt, field)` of its counters; its first evaluation must give valid numbers, the
+# columns of `out`, or the instance fails.
+@inline function _count_evaluations!(solver::AbstractMadNLPSolver, M, ::Val{field}, callback::Symbol, out) where {field}
+    for b in M
+        cnt = get_cnt(solver, b)
+        n = getfield(cnt, field) + 1
+        setfield!(cnt, field, n)
+        n == 1 && !is_valid(column(out, b)) && fail!(solver, b, InvalidNumberException(callback))
+    end
+    return
+end
+
+"""
+    eval_f_wrapper!(solver::AbstractMadNLPSolver, f, x::PrimalVector, M = allcolumns(x))
 
 Store in `f[b]` the objective of [`eval_f_wrapper`](@ref) at column `b` of the batch `x`, for
-each instance `b`.
+each instance `b` of the mask `M`.
 """
-function eval_f_wrapper!(solver::AbstractMadNLPSolver{T}, f::AbstractVector{T}, x::PrimalVector{T}) where {T}
+function eval_f_wrapper!(solver::AbstractMadNLPSolver{T}, f::AbstractVector{T}, x::PrimalVector{T}, M = allcolumns(x)) where {T}
+    isempty(M) && return f
     nlp = get_nlp(solver)
     cnt = get_cnt(solver)
     @trace(get_logger(solver), "Evaluating objective.")
     @timed_region cnt :eval_function_time @timed_region cnt :eval_obj_time begin
         sense = (get_minimize(nlp) ? one(T) : -one(T))
-        colmap!(f, _eval_f_signed, allcolumns(x), get_cb(solver), variable(x), sense)
+        _eval_columns!(solver, f, _eval_f_signed, M, get_cb(solver), variable(x), sense)
     end
-    cnt.obj_cnt += 1
-    if cnt.obj_cnt == 1 && !is_valid(f)
-        throw(InvalidNumberException(:obj))
-    end
+    _count_evaluations!(solver, M, Val(:obj_cnt), :obj, f)
     return f
 end
 # the objective of one instance as a minimization objective
 _eval_f_signed(cb, x, sense) = sense * eval_f_callback(cb, x)
 
 """
-    eval_grad_f_wrapper!(solver::AbstractMadNLPSolver, f::PrimalVector, x::PrimalVector)
+    eval_grad_f_wrapper!(solver::AbstractMadNLPSolver, f::PrimalVector, x::PrimalVector, M = allcolumns(x))
 
-Store in `f` the gradient of the objective of [`eval_f_wrapper`](@ref) at `x`.
+Store in `f` the gradient of the objective of [`eval_f_wrapper`](@ref) at `x`, for the instances
+of the mask `M`.
 """
-function eval_grad_f_wrapper!(solver::AbstractMadNLPSolver, f::PrimalVector{T}, x::PrimalVector{T}) where T
+function eval_grad_f_wrapper!(solver::AbstractMadNLPSolver, f::PrimalVector{T}, x::PrimalVector{T}, M = allcolumns(x)) where {T}
+    isempty(M) && return f
     nlp = get_nlp(solver)
     cnt = get_cnt(solver)
     @trace(get_logger(solver),"Evaluating objective gradient.")
-    @timed_region cnt :eval_function_time @timed_region cnt :eval_grad_time foreach_column(
+    @timed_region cnt :eval_function_time @timed_region cnt :eval_grad_time _eval_columns!(
+        solver,
+        nothing,
         eval_grad_f_callback!,
-        allcolumns(x),
+        M,
         get_cb(solver),
         variable(x),
         variable(f),
     )
     if !get_minimize(nlp)
-        variable(f) .*= -one(T)
+        @masked M variable(f) .*= -one(T)
     end
-    cnt.obj_grad_cnt+=1
-
-    if cnt.obj_grad_cnt == 1 && !is_valid_columns(full(f))
-        throw(InvalidNumberException(:grad))
-    end
+    _count_evaluations!(solver, M, Val(:obj_grad_cnt), :grad, full(f))
     return f
 end
 
 """
-    eval_cons_wrapper!(solver::AbstractMadNLPSolver, c, x::PrimalVector)
+    eval_cons_wrapper!(solver::AbstractMadNLPSolver, c, x::PrimalVector, M = allcolumns(x))
 
-Store in `c` the residual of the constraints at `x`, including the slacks and the right-hand side.
+Store in `c` the residual of the constraints at `x`, including the slacks and the right-hand
+side, for the instances of the mask `M`.
 """
-function eval_cons_wrapper!(solver::AbstractMadNLPSolver, c::AbstractVecOrMat{T}, x::PrimalVector{T}) where {T}
+function eval_cons_wrapper!(solver::AbstractMadNLPSolver, c::AbstractVecOrMat{T}, x::PrimalVector{T}, M = allcolumns(x)) where {T}
+    isempty(M) && return c
     nlp = get_nlp(solver)
     cnt = get_cnt(solver)
     @trace(get_logger(solver), "Evaluating constraints.")
-    @timed_region cnt :eval_function_time @timed_region cnt :eval_cons_time foreach_column(
+    @timed_region cnt :eval_function_time @timed_region cnt :eval_cons_time _eval_columns!(
+        solver,
+        nothing,
         eval_cons_callback!,
-        allcolumns(x),
+        M,
         get_cb(solver),
         variable(x),
         c,
     )
-    view(c, get_ind_ineq(solver), :) .-= slack(x)
-    c .-= get_rhs(solver)
-    cnt.con_cnt+=1
-    if cnt.con_cnt == 1 && !is_valid_columns(c)
-        throw(InvalidNumberException(:cons))
+    @masked M begin
+        view(c, get_ind_ineq(solver), :) .-= slack(x)
+        c .-= get_rhs(solver)
     end
+    _count_evaluations!(solver, M, Val(:con_cnt), :cons, c)
     return c
 end
 
 """
-    eval_jac_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, x::PrimalVector)
+    eval_jac_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, x::PrimalVector, M = allcolumns(x))
 
-Evaluate the Jacobian at `x` and store it in `kkt`.
+Evaluate the Jacobian at `x` and store it in `kkt`, for the instances of the mask `M`.
 """
-function eval_jac_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, x::PrimalVector{T}) where T
+function eval_jac_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, x::PrimalVector{T}, M = allcolumns(x)) where {T}
+    jac = get_jacobian(kkt)
+    isempty(M) && return jac
     nlp = get_nlp(solver)
     cnt = get_cnt(solver)
     ns = length(get_ind_ineq(solver))
     @trace(get_logger(solver), "Evaluating constraint Jacobian.")
-    jac = get_jacobian(kkt)
-    @timed_region cnt :eval_function_time @timed_region cnt :eval_jac_time foreach_column(
+    @timed_region cnt :eval_function_time @timed_region cnt :eval_jac_time _eval_columns!(
+        solver,
+        nothing,
         eval_jac_callback!,
-        allcolumns(x),
+        M,
         get_cb(solver),
         variable(x),
         jac,
-        )
-    compress_jacobian!(kkt, allcolumns(x))
-    cnt.con_jac_cnt += 1
-    if cnt.con_jac_cnt == 1 && !is_valid_columns(jac)
-        throw(InvalidNumberException(:jac))
-    end
+    )
+    compress_jacobian!(kkt, M)
+    _count_evaluations!(solver, M, Val(:con_jac_cnt), :jac, jac)
     @trace(get_logger(solver),"Constraint Jacobian evaluation finished.")
     return jac
 end
 
 """
-    eval_lag_hess_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, x::PrimalVector, l; is_resto = false)
+    eval_lag_hess_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, x::PrimalVector, l, M = allcolumns(x); is_resto = false)
 
-Evaluate the Hessian of the Lagrangian at `(x, l)` and store it in `kkt`. With
-`is_resto = true`, the objective is dropped, as in the restoration phase.
+Evaluate the Hessian of the Lagrangian at `(x, l)` and store it in `kkt`, for the instances of
+the mask `M`. With `is_resto = true`, the objective is dropped, as in the restoration phase.
 """
-function eval_lag_hess_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, x::PrimalVector{T}, l::AbstractVecOrMat{T}; is_resto = false) where {T}
+function eval_lag_hess_wrapper!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, x::PrimalVector{T}, l::AbstractVecOrMat{T}, M = allcolumns(x); is_resto = false) where {T}
+    hess = get_hessian(kkt)
+    isempty(M) && return hess
     nlp = get_nlp(solver)
     cnt = get_cnt(solver)
-    @trace(get_logger(solver),"Evaluating Lagrangian Hessian.")
-    hess = get_hessian(kkt)
+    @trace(get_logger(solver), "Evaluating Lagrangian Hessian.")
     scale = (get_minimize(nlp) ? one(T) : -one(T)) * (is_resto ? zero(T) : one(T))
-    cb = get_cb(solver)
-    @timed_region cnt :eval_function_time @timed_region cnt :eval_hess_time foreach_column(
-        allcolumns(x), variable(x), l, hess,
-    ) do x, l, hess
-        eval_lag_hess_callback!(cb, x, l, hess; obj_weight = scale)
-    end
-    compress_hessian!(kkt, allcolumns(x))
-    cnt.lag_hess_cnt += 1
-    if cnt.lag_hess_cnt == 1 && !is_valid_columns(hess)
-        throw(InvalidNumberException(:hess))
-    end
+    @timed_region cnt :eval_function_time @timed_region cnt :eval_hess_time _eval_columns!(
+        solver, nothing, _eval_lag_hess!, M, get_cb(solver), variable(x), l, hess, scale,
+    )
+    compress_hessian!(kkt, M)
+    _count_evaluations!(solver, M, Val(:lag_hess_cnt), :hess, hess)
     return hess
 end
+_eval_lag_hess!(cb, x, l, hess, scale) = eval_lag_hess_callback!(cb, x, l, hess; obj_weight = scale)
 
 function eval_lag_hess_wrapper!(
     solver::AbstractMadNLPSolver,
     kkt::AbstractKKTSystem{T, VT, MT, QN},
     x::PrimalVector{T},
-        l::AbstractVecOrMat{T};
+        l::AbstractVecOrMat{T},
+        M = allcolumns(x);
     is_resto=false,
 ) where {T, VT, MT<:AbstractMatrix{T}, QN<:AbstractQuasiNewton{T, VT}}
+    isempty(M) && return get_hessian(kkt)
     cb = get_cb(solver)
     cnt = get_cnt(solver)
     @trace(get_logger(solver), "Update BFGS matrices.")
@@ -197,7 +247,7 @@ function eval_lag_hess_wrapper!(
     copyto!(qn.last_x, 1, x, 1, n)
     copyto!(qn.last_g, 1, g, 1, n)
 
-    compress_hessian!(kkt, allcolumns(get_x(solver)))
+    compress_hessian!(kkt, M)
     return get_hessian(kkt)
 end
 

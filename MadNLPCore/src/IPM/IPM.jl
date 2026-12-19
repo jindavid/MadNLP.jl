@@ -15,6 +15,7 @@ mutable struct MadNLPSolver{
         SV <: AbstractMatrix{T},
         BM <: AbstractMatrix{T},
         W <: NamedTuple,
+        MK <: NamedTuple,
     ICB
     } <: AbstractMadNLPSolver{T}
 
@@ -116,6 +117,7 @@ mutable struct MadNLPSolver{
     resto_error::BatchVector{T} # the error of the soft restoration phase at its iterate (get_F)
 
     _work::W # scratch values of each instance (`WORK_VALUES`)
+    _masks::MK # the instances of the steps of a sweep (`MASKS`)
 end
 
 # Fields of `MadNLPSolver` beyond `MadCore.SOLVER_FIELDS`, with their getters and setters.
@@ -123,7 +125,7 @@ const NLP_SOLVER_FIELDS = (
     :_w3, :_w4, :x_trial, :c_trial, :obj_val_trial, :c_slk, :x_trial_lr, :x_trial_ur,
     :iterator, :inf_compl_mu, :tau, :alpha, :alpha_z, :del_w_last, :inertia_corrector,
     :barrier_state,
-    :intermediate_callback, :output, :icnt, :_work,
+    :intermediate_callback, :output, :icnt, :_work, :_masks,
 )
 
 # Fields of the phases of the solve loop.
@@ -144,12 +146,35 @@ const WORK_VALUES = (
     :theta, :varphi, :varphi_d, :theta_trial, :varphi_trial, :alpha_max, :alpha_du, :alpha_soc,
     :theta_soc, :varphi_soc, :sc, :sd, :inf_pr_orig, :inf_compl_mu_R, :resto_error_trial,
     :mu_prev, :mu_avg, :min_compl, :res_primal, :res_dual, :varphi0, :varphi1, :varphi_d0,
-    :varphi_d1, :norm, :norm_p, :norm_w, :norm_d,
+    :varphi_d1, :norm, :norm_p, :norm_w, :norm_d, :alpha_min, :theta_soc_old, :del_w_prev,
+    :del_c_prev, :dc, :old_mu,
+)
+# Flags of each instance, the locals of the loops of a step (`MadNLPSolver._work`)
+const WORK_FLAGS = (
+    :flag, :small_search_norm, :switching, :armijo, :unsuccessful, :soc_accepted, :solved,
+    :inertia_ok, :started_dw, :corrected, :progress, :tiny,
 )
 work_values(::Type{T}, B) where {T} = (;
     NamedTuple{WORK_VALUES}(ntuple(_ -> BatchVector{T}(B), Val(length(WORK_VALUES))))...,
-    flag = BatchVector{Bool}(B),
+    NamedTuple{WORK_FLAGS}(ntuple(_ -> BatchVector{Bool}(B), Val(length(WORK_FLAGS))))...,
+    # the inertia of the last factorization, and the trials of the inertia-free correction
+    NamedTuple{(:num_pos, :num_zero, :num_neg, :n_trial)}(ntuple(_ -> BatchVector{Int}(B), Val(4)))...,
+    status = BatchVector{Status}(B), # the status of the line search, or with which a phase ends
 )
+
+# The masks of the steps of a sweep (`MadNLPSolver._masks`): the instances that a step, or a
+# round of the loop of a step, runs on. An instance that leaves the iteration of the sweep, or
+# fails, leaves all of them (`leave!`, `fail!`).
+const MASKS = (
+    :init, # initialization
+    :regular, :sub, # the stages of the regular iteration, and a subset of their instances
+    :barrier, :monotone, :quality, # the barrier update
+    :line_search, :soc, :soc_round, :watchdog, # the line search, its second-order correction; the watchdog
+    :ic, :ic_round, :ic_solve, :ic_accurate, :accurate, # the inertia correction
+    :restore, :robust, :start, :back, # the restoration phases, the instances that start one, that return
+    :one, # one instance: the feasibility rescue
+)
+batch_masks(B) = NamedTuple{MASKS}(ntuple(_ -> Mask(B), Val(length(MASKS))))
 
 """
     instance(solver::MadNLPSolver, b = 1)
@@ -172,6 +197,8 @@ end
 @inline _instance_field(solver::MadNLPSolver, name::Symbol, b) =
     name === :cnt ? solver.icnt[b] : column(getfield(solver, name), b)
 Base.propertynames(v::InstanceView) = fieldnames(typeof(getfield(v, :solver)))
+
+get_cnt(solver::MadNLPSolver, b) = solver.icnt[b]
 
 include("kernels.jl")
 for fields in (NLP_SOLVER_FIELDS, PHASE_FIELDS, FILTER_FIELDS)
@@ -252,10 +279,13 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
         )
     )
 
+    # the counters of each instance
+    B = nbatch(kkt)
+    icnt = BatchVector(B == 1 ? [cnt] : [MadNLPCounters(start_time = cnt.start_time) for _ in 1:B])
     hasproperty(kkt, :linear_solver) && attach_counters!(kkt.linear_solver, cnt)
 
     @trace(logger,"Initializing iterative solver.")
-    iterator = ipm_opt.iterator(kkt; cnt = cnt, logger = logger, opt = options.iterative_refinement)
+    iterator = ipm_opt.iterator(kkt; cnt, icnt, logger, opt = options.iterative_refinement)
 
     x = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
     xl = batch(PrimalVector(VT, nx, ns, ind_lb, ind_ub))
@@ -305,8 +335,6 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
     cnt.init_time = _now() - cnt.start_time
 
     # the values of the instances
-    B = nbatch(x)
-    icnt = BatchVector(B == 1 ? [cnt] : [MadNLPCounters(start_time = cnt.start_time) for _ in 1:B])
     each(v) = BatchVector(fill(v, B))
     return MadNLPSolver(
         nlp, cb, kkt,
@@ -330,7 +358,7 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
         options.intermediate_callback,
         each(INITIAL), BatchVector{Dict}([Dict() for _ in 1:B]),
         each(false), each(false), each(REGULAR), each(zero(T)),
-        work_values(T, B),
+        work_values(T, B), batch_masks(B),
     )
 
 end

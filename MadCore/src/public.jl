@@ -16,8 +16,8 @@ const PUBLIC_NAMES = (
     :AbstractKKTVector, :dual, :dual_lb, :dual_ub, :full, :primal, :primal_dual,
     :PrimalVector, :slack, :UnreducedKKTVector, :variable,
     # Batches
-    :allcolumns, :batch, :BatchMatrix, :BatchVector, :colmap!, :column, :foreach_column, :Mask,
-    :var"@masked", :nbatch, :similar_batch,
+    :allcolumns, :batch, :BatchMatrix, :BatchVector, :colmap!, :column, :drop!, :foreach_column, :Mask,
+    :mask!, :var"@masked", :nbatch, :similar_batch,
     # Callbacks
     :AbstractCallback, :AbstractEqualityTreatment, :AbstractFixedVariableTreatment,
     :AbstractUserCallback, :create_array, :create_callback, :create_sparse_fixed_handler,
@@ -43,7 +43,7 @@ const PUBLIC_NAMES = (
     :coo_to_csc, :force_lower_triangular!, :SparseMatrixCOO, :transfer!,
     # Interior-point helpers
     :AbstractMadNLPSolver, :adjust_boundary!, :coo_to_csc_values!, :default_sparse_solver,
-    :define_solver_accessors, :dual_inf_perturbation!, :finish_aug_solve!, :get_alpha_max,
+    :define_solver_accessors, :dual_inf_perturbation!, :fail!, :finish_aug_solve!, :get_alpha_max,
     :get_alpha_z, :get_average_complementarity, :get_inf_compl, :get_inf_du, :get_inf_pr,
     :get_min_complementarity, :get_sc, :get_sd, :initialize_variable,
     :InvalidNumberException, :MadNLPExecutionStats, :NotEnoughDegreesOfFreedomException,

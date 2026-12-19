@@ -49,7 +49,7 @@ end
         lapack_algorithm = MadNLP.LU, barrier = qf, print_level = MadNLP.ERROR,
     )
     solver = MadNLPSolver(lootsma_resto_model(); opts...)
-    MadNLP.set_status!(solver, MadNLP.initialize!(solver))
+    MadNLP.initialize!(solver)
     phases = Set{MadNLP.Status}()
     one_step = true
     while MadNLP.get_status(solver) >= MadNLP.REGULAR
