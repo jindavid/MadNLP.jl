@@ -346,6 +346,7 @@ LinearSolverException=Union{SymbolicException,FactorizationException,SolveExcept
 
 # iterative solvers
 include("backsolve.jl")
+include("gmres.jl")
 
 #=
     DEFAULT SOLVERS

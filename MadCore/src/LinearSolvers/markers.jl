@@ -128,17 +128,6 @@ input_type(::Type{DummySolver}) = :csc
 is_supported(::Type{DummySolver}, ::Type{T}) where {T <: AbstractFloat} = true
 create_linear_solver(::Type{DummySolver}, A; kwargs...) = DummySolver(A; kwargs...)
 
-"""
-    KrylovIterator
-
-Select GMRES iterative refinement of the KKT system, preconditioned by the
-factorized KKT system, with the option `iterator = KrylovIterator`. The extension
-loaded by `Krylov` makes `KrylovIterator(kkt; opt, cnt, logger)` build the iterator
-and defines its `default_options`.
-"""
-struct KrylovIterator end
-backend_package(::Type{KrylovIterator}) = "Krylov"
-
 # HSL solvers, implemented in the extension loaded by `HSL`.
 
 @enum(HSLOrdering::Int, AMD = 1, METIS = 3,)
