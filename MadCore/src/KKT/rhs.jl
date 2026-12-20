@@ -178,10 +178,11 @@ function batch(v::UnreducedKKTVector{T, VT, VI, VS, Nothing}, B::Integer) where 
     n, m, nlb, nub = length(v.xp), length(v.xl), length(v.xzl), length(v.xzu)
     ind_lb, ind_ub = parentindices(v.xp_lr)[1], parentindices(v.xp_ur)[1]
     cols = [UnreducedKKTVector(column(values, b), n, m, nlb, nub, ind_lb, ind_ub) for b in 1:B]
-    rows(r, f) = BatchMatrix(view(values.data, r, :), [f(c) for c in cols])
+    rows(r, f) = BatchMatrix(_rows(values.data, r), [f(c) for c in cols])
     xp = rows(1:n, primal)
-    xp_lr = BatchMatrix(view(xp.data, ind_lb, :), [c.xp_lr for c in cols])
-    xp_ur = BatchMatrix(view(xp.data, ind_ub, :), [c.xp_ur for c in cols])
+    # the primal block is the first rows of the values
+    xp_lr = BatchMatrix(_rows(values.data, ind_lb), [c.xp_lr for c in cols])
+    xp_ur = BatchMatrix(_rows(values.data, ind_ub), [c.xp_ur for c in cols])
     return UnreducedKKTVector{T, typeof(xp), VI, typeof(xp_lr), typeof(cols)}(
         rows(1:(n + m + nlb + nub), full), rows(1:(n + m), primal_dual), xp, xp_lr, xp_ur,
         rows((n + 1):(n + m), dual), rows((n + m + 1):(n + m + nlb), dual_lb), rows((n + m + nlb + 1):(n + m + nlb + nub), dual_ub),
@@ -250,10 +251,10 @@ function batch(v::PrimalVector{T, VT, VI, VS, Nothing}, B::Integer) where {T, VT
     nx, ns = length(v.x), length(v.s)
     ind_lb, ind_ub = parentindices(v.values_lr)[1], parentindices(v.values_ur)[1]
     cols = [PrimalVector(column(values, b), nx, ns, ind_lb, ind_ub) for b in 1:B]
-    rows(r, f) = BatchMatrix(view(values.data, r, :), [f(c) for c in cols])
+    rows(r, f) = BatchMatrix(_rows(values.data, r), [f(c) for c in cols])
     x = rows(1:(nx + ns), full)
-    x_lr = BatchMatrix(view(values.data, ind_lb, :), [c.values_lr for c in cols])
-    x_ur = BatchMatrix(view(values.data, ind_ub, :), [c.values_ur for c in cols])
+    x_lr = BatchMatrix(_rows(values.data, ind_lb), [c.values_lr for c in cols])
+    x_ur = BatchMatrix(_rows(values.data, ind_ub), [c.values_ur for c in cols])
     return PrimalVector{T, typeof(x), VI, typeof(x_lr), typeof(cols)}(
         x, x_lr, x_ur, rows(1:nx, variable), rows((nx + 1):(nx + ns), slack), cols,
     )

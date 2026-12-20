@@ -1,0 +1,60 @@
+# Batches of several instances on a GPU: each instance against its single solve on the GPU (status
+# and iterations, solutions to 1e-8) and on the CPU, the batch against batches of other
+# compositions (to 1e-8, and bit for bit with the deterministic mode of cuDSS), under
+# ShiftedPreset and CondensedPreset.
+
+import MadNLPTests: NLPModelsJuMP, @variable, @constraint, @objective
+using LinearAlgebra: norm
+
+# A family of models of one structure with the data `p`
+function batch_family_model(p)
+    m = MadNLPTests.Model()
+    @variable(m, -2 <= x[i = 1:4] <= 3, start = 0.5)
+    @constraint(m, x[1]^2 + x[2]^2 + x[3]^2 <= 4 + p)
+    @constraint(m, x[1] + 2 * x[2] - x[4] == p)
+    @constraint(m, x[2] * x[3] >= -1 - p)
+    @objective(m, Min, (x[1] - p)^2 + (x[2] - 1)^2 + (1 + p) * (x[3] - x[4])^2 + exp(0.1 * x[4]))
+    return NLPModelsJuMP.MathOptNLPModel(m)
+end
+gpu_model(model) = MadCore.SparseWrapperModel(CuArray, model)
+
+@testset "Batches of several instances on a GPU" begin
+    ps = (0.0, 0.3, 0.7, 1.2, 2.0)
+    cpu_models = [batch_family_model(p) for p in ps]
+    models = map(gpu_model, cpu_models)
+    solution(r) = Array(r.solution)
+    for preset in (MadNLP.ShiftedPreset, MadNLP.CondensedPreset)
+        @testset "$(nameof(preset))" begin
+            options = (; preset, print_level = MadNLP.ERROR)
+            singles = [madnlp(m; options...) for m in models]
+            hosts = [madnlp(m; preset, print_level = MadNLP.ERROR) for m in cpu_models]
+            results = madnlp(models; options...)
+            @test length(results) == length(models)
+            for (r, s, h) in zip(results, singles, hosts)
+                @test r.status == s.status == MadNLP.SOLVE_SUCCEEDED
+                @test r.iter == s.iter
+                @test norm(solution(r) - solution(s), Inf) <= 1.0e-8 * max(1, norm(solution(s), Inf))
+                @test h.status == MadNLP.SOLVE_SUCCEEDED
+                @test norm(solution(r) - solution(h), Inf) <= 1.0e-6 * max(1, norm(solution(h), Inf))
+            end
+            # an instance solves as in any other batch
+            others = madnlp(models[[4, 1, 3]]; options...)
+            for (b, r) in zip((4, 1, 3), others)
+                @test r.status == results[b].status
+                @test r.iter == results[b].iter
+                @test norm(solution(r) - solution(results[b]), Inf) <= 1.0e-8 * max(1, norm(solution(results[b]), Inf))
+            end
+            # and bit for bit with the deterministic mode of cuDSS (cuDSS is not reproducible bit
+            # for bit otherwise)
+            deterministic = (; options..., cudss_deterministic = true)
+            all_ = madnlp(models; deterministic...)
+            others = madnlp(models[[4, 1, 3]]; deterministic...)
+            for (b, r) in zip((4, 1, 3), others)
+                @test r.status == all_[b].status == MadNLP.SOLVE_SUCCEEDED
+                @test r.iter == all_[b].iter
+                @test isequal(solution(r), solution(all_[b]))
+                @test isequal(r.objective, all_[b].objective)
+            end
+        end
+    end
+end

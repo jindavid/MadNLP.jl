@@ -2,7 +2,7 @@ module MadNLPCoreGPUExt
 
 import MadNLPCore
 import MadCore: SubVector, SDSSolver
-import GPUArraysCore: AbstractGPUVector
+import GPUArraysCore: AbstractGPUVector, AbstractGPUMatrix, AbstractGPUArray
 
 const AbstractGPUVectorOrSubVector{T, VT <: AbstractGPUVector{T}} = Union{AbstractGPUVector{T}, SubVector{T, VT}}
 import MadNLPCore: get_obj_val_R, get_theta_R, get_inf_pr_R, get_inf_du_R, get_inf_compl_R,
@@ -12,5 +12,6 @@ import MadNLPCore: get_obj_val_R, get_theta_R, get_inf_pr_R, get_inf_du_R, get_i
 include("line_search.jl")
 include("restoration.jl")
 include("options.jl")
+include("batch.jl")
 
 end # module

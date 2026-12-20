@@ -147,7 +147,8 @@ const WORK_VALUES = (
     :theta_soc, :varphi_soc, :sc, :sd, :inf_pr_orig, :inf_compl_mu_R, :resto_error_trial,
     :mu_prev, :mu_avg, :min_compl, :res_primal, :res_dual, :varphi0, :varphi1, :varphi_d0,
     :varphi_d1, :norm, :norm_p, :norm_w, :norm_d, :alpha_min, :theta_soc_old, :del_w_prev,
-    :del_c_prev, :dc, :old_mu,
+    :del_c_prev, :dc, :old_mu, :qf_sigma, :qf_phi, :qf_phi1, :qf_alpha_pr, :qf_alpha_du,
+    :qf_compl_lb, :qf_compl_ub,
 )
 # Flags of each instance, the locals of the loops of a step (`MadNLPSolver._work`)
 const WORK_FLAGS = (
@@ -160,6 +161,7 @@ work_values(::Type{T}, B) where {T} = (;
     # the inertia of the last factorization, and the trials of the inertia-free correction
     NamedTuple{(:num_pos, :num_zero, :num_neg, :n_trial)}(ntuple(_ -> BatchVector{Int}(B), Val(4)))...,
     status = BatchVector{Status}(B), # the status of the line search, or with which a phase ends
+    golden = BatchVector([GoldenSearch{T}() for _ in 1:B]), # the golden-section search of the barrier update
 )
 
 # The masks of the steps of a sweep (`MadNLPSolver._masks`): the instances that a step, or a
@@ -168,7 +170,7 @@ work_values(::Type{T}, B) where {T} = (;
 const MASKS = (
     :init, # initialization
     :regular, :sub, # the stages of the regular iteration, and a subset of their instances
-    :barrier, :monotone, :quality, # the barrier update
+    :barrier, :monotone, :quality, :golden, # the barrier update
     :line_search, :soc, :soc_round, :watchdog, # the line search, its second-order correction; the watchdog
     :ic, :ic_round, :ic_solve, :ic_accurate, :accurate, # the inertia correction
     :restore, :robust, :start, :back, # the restoration phases, the instances that start one, that return
@@ -242,7 +244,9 @@ runs one iteration further, in its own phase. [`solve!`](@ref) returns the resul
 instance, a vector of [`MadNLPExecutionStats`](@ref), and `instance(solver, b)` is instance `b`
 as the solver of one model.
 
-A batch of several instances needs a sparse KKT system with the exact Hessian, on the CPU. An
+A batch of several instances needs a sparse KKT system with the exact Hessian; its arrays are
+those of the models, CPU or GPU arrays. On a GPU, the operations of the instances run as one
+kernel for all of them. An
 exception of the model or of the linear solver of an instance ends that instance with its
 status, whatever `rethrow_error`, and the other instances run on. Its log has a line per sweep
 at the `INFO` level, the iteration lines of the instances at the `DEBUG` level, and a line per
@@ -253,11 +257,13 @@ MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; kwargs...) = MadNLPSolv
 function MadNLPSolver(nlp::BatchedModels; kwargs...)
     options = load_options(column(nlp, 1); kwargs...)
     nbatch(nlp) > 1 && check_batch_options(options)
-    return build_solver(nlp, options)
+    # through invokelatest, the solver is compiled for the type of the options, as a solver of one
+    # model is; inferred here, the options are less precise, and the inference of build_solver for
+    # them goes through all the KKT systems and linear solvers (minutes for a batch on a GPU)
+    return Base.invokelatest(build_solver, nlp, options)
 end
 
-# The options of a batch of several instances: a sparse KKT system with the exact Hessian, on
-# the CPU
+# The options of a batch of several instances: a sparse KKT system with the exact Hessian
 function check_batch_options(options)
     opt = options.interior_point
     message = if !(opt.kkt_system <: MadCore.SparseBatchKKTSystem)

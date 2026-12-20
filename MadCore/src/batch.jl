@@ -61,7 +61,11 @@ Base.Broadcast.broadcastable(A::BatchMatrix) = A.data
 Base.view(A::BatchOfOne, rows::Union{AbstractVector, Colon}) = view(A.data, rows)
 Base.view(A::BatchOfOne, rows::Union{AbstractVector, Colon}, ::Colon) = BatchMatrix(view(A.data, rows))
 Base.view(A::BatchMatrix, rows::Union{AbstractVector, Colon}, ::Colon) =
-    BatchMatrix(view(A.data, rows, :), [view(c, rows) for c in A.cols])
+    BatchMatrix(_rows(A.data, rows), [view(c, rows) for c in A.cols])
+
+# The rows `rows` of all columns of the matrix `A`, as a view of `A`. (The GPU extension makes
+# them a `SubArray` of the matrix whatever the rows, as on the CPU.)
+_rows(A::AbstractMatrix, rows) = view(A, rows, :)
 _madnlp_unsafe_wrap(A::BatchOfOne, n, shift = 1) = BatchMatrix(_madnlp_unsafe_wrap(A.data, n, shift))
 
 """
@@ -83,7 +87,10 @@ vectors of length one.
 """
 struct BatchVector{T} <: AbstractVector{T}
     values::Vector{T}
+    mirror::Base.RefValue{Any} # the values as a row on a device, for the GPU kernels over a batch
 end
+BatchVector(values::Vector{T}) where {T} = BatchVector{T}(values)
+BatchVector{T}(values::AbstractVector) where {T} = BatchVector{T}(values, Ref{Any}(nothing))
 BatchVector{T}(B::Integer) where {T} = BatchVector(Vector{T}(undef, B))
 
 Base.size(v::BatchVector) = size(v.values)
@@ -155,8 +162,9 @@ mutable struct Mask{One}
     const flags::Vector{Bool}
     const active::Vector{Int} # the columns of the mask and the columns dropped since it was built
     count::Int
+    version::Int # changes with the columns, for the copy of `flags` that a GPU kernel reads
 end
-Mask(B::Integer) = Mask{B == 1}(fill(false, B), sizehint!(Int[], B), 0)
+Mask(B::Integer) = Mask{B == 1}(fill(false, B), sizehint!(Int[], B), 0, 0)
 function Mask(flags::AbstractVector{Bool})
     M = Mask(length(flags))
     for b in eachindex(flags)
@@ -187,6 +195,7 @@ function Base.empty!(M::Mask)
     end
     empty!(M.active)
     M.count = 0
+    M.version += 1
     return M
 end
 
@@ -196,6 +205,7 @@ function Base.push!(M::Mask, b::Integer)
     M.flags[b] = true
     push!(M.active, b)
     M.count += 1
+    M.version += 1
     return M
 end
 
@@ -221,6 +231,7 @@ function drop!(M::Mask, b::Integer)
     if M.flags[b]
         M.flags[b] = false
         M.count -= 1
+        M.version += 1
     end
     return M
 end
@@ -272,6 +283,18 @@ objects of one instance, so `out[b]` is the value of a single solve, bit for bit
     end
     return out
 end
+
+"""
+    reduce_columns!(like, M, reductions...)
+
+For each active column `b` of the mask `M` and each reduction `(op, init, f, args...)`, the
+reduction by `op` from `init` of column `b` of the broadcast `f.(args...)`, whose arguments are
+batches, values per instance (`BatchVector`) and shared values: entry `(b, k)` of the matrix
+returned for reduction `k`. A batch of several instances on a GPU (`like` an array of the
+device) computes them in one kernel for all columns and reads them in one copy; the methods of
+`colmap!` for such batches are built on it.
+"""
+function reduce_columns! end
 
 """
     foreach_column(f!, M, args...)

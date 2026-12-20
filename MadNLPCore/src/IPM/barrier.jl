@@ -222,16 +222,19 @@ function update_barrier!(barrier::AbstractAdaptiveUpdate{T}, solver::AbstractMad
     return
 end
 
-# Evaluate the linear quality function described in [Nocedal2009, Eq. (4.2)]
-function _evaluate_quality_function(solver::AbstractMadNLPSolver{T}, sigma, step_aff, step_cen, res_primal, res_dual) where T
+# Evaluate the linear quality function described in [Nocedal2009, Eq. (4.2)]: for each instance
+# `b` of the mask `M`, `phi[b]` at the step `step_aff + sigma[b] step_cen`
+function _evaluate_quality_function!(solver::AbstractMadNLPSolver{T}, phi, sigma, step_aff, step_cen, res_primal, res_dual, M) where {T}
     n, m = get_n(solver), get_m(solver)
     nlb, nub = get_nlb(solver), get_nub(solver)
-    tau = get_tau(solver)
+    tau = solver.tau
+    w = solver._work
     d = get_d(solver) # Load buffer
     # Δ(σ) = Δ_aff + σ Δ_cen
-    full(d) .= full(step_aff) .+ sigma .* full(step_cen)
+    foreach_column(_combine_steps!, M, full(d), full(step_aff), sigma, full(step_cen))
     # Primal step
-    alpha_pr = get_alpha_max(
+    alpha_pr = colmap!(
+        w.qf_alpha_pr, get_alpha_max, M,
         primal(get_x(solver)),
         primal(get_xl(solver)),
         primal(get_xu(solver)),
@@ -239,7 +242,8 @@ function _evaluate_quality_function(solver::AbstractMadNLPSolver{T}, sigma, step
         tau,
     )
     # Dual step
-    alpha_du = get_alpha_z(
+    alpha_du = colmap!(
+        w.qf_alpha_du, get_alpha_z, M,
         get_zl_r(solver),
         get_zu_r(solver),
         dual_lb(d),
@@ -247,74 +251,139 @@ function _evaluate_quality_function(solver::AbstractMadNLPSolver{T}, sigma, step
         tau,
     )
     # ||(X + αp ΔX - Xl) (Zl + αd ΔZl)||^2
-    inf_compl_lb = mapreduce(
-        (x, xl, dx, z, dz) -> ((x + alpha_pr * dx - xl) * (z + alpha_du * dz))^2,
-        +,
-        get_x_lr(solver), get_xl_r(solver), get_dx_lr(solver), get_zl_r(solver), dual_lb(d);
-        init=zero(T),
+    inf_compl_lb = colmap!(
+        w.qf_compl_lb, _quality_compl_lb, M,
+        get_x_lr(solver), get_xl_r(solver), get_dx_lr(solver), get_zl_r(solver), dual_lb(d), alpha_pr, alpha_du,
     )
-
     # ||(Xu - X - αp ΔX) (Zu + αd ΔZu)||^2
-    inf_compl_ub = mapreduce(
-        (x, xu, dx, z, dz) -> ((xu - x - alpha_pr * dx) * (z + alpha_du * dz))^2,
-        +,
-        get_x_ur(solver), get_xu_r(solver), get_dx_ur(solver), get_zu_r(solver), dual_ub(d);
-        init=zero(T),
+    inf_compl_ub = colmap!(
+        w.qf_compl_ub, _quality_compl_ub, M,
+        get_x_ur(solver), get_xu_r(solver), get_dx_ur(solver), get_zu_r(solver), dual_ub(d), alpha_pr, alpha_du,
     )
-    # Primal infeasibility
-    inf_pr = (m > 0) ? (one(T) - alpha_pr)^2 * res_primal^2 / m : zero(T)
-    # Dual infeasibility
-    inf_du = (one(T) - alpha_du)^2 * res_dual^2 / n
-    # Complementarity infeasibility
-    inf_compl = (inf_compl_lb + inf_compl_ub ) / (nlb + nub)
+    for b in M
+        # Primal infeasibility
+        inf_pr = (m > 0) ? (one(T) - alpha_pr[b])^2 * res_primal[b]^2 / m : zero(T)
+        # Dual infeasibility
+        inf_du = (one(T) - alpha_du[b])^2 * res_dual[b]^2 / n
+        # Complementarity infeasibility
+        inf_compl = (inf_compl_lb[b] + inf_compl_ub[b]) / (nlb + nub)
 
-    @debug(get_logger(solver), @sprintf("sigma=%4.1e inf_pr=%4.2e inf_du=%4.2e inf_cc=%4.2e a_pr=%4.2e a_du=%4.2e", sigma, inf_pr, inf_du, inf_compl, alpha_pr, alpha_du))
+        @debug(get_logger(solver), @sprintf("sigma=%4.1e inf_pr=%4.2e inf_du=%4.2e inf_cc=%4.2e a_pr=%4.2e a_du=%4.2e", sigma[b], inf_pr, inf_du, inf_compl, alpha_pr[b], alpha_du[b]))
 
-    # Return quality function qL defined in Eq. (4.2)
-    return inf_du + inf_pr + inf_compl
+        # Return quality function qL defined in Eq. (4.2)
+        phi[b] = inf_du + inf_pr + inf_compl
+    end
+    return phi
 end
+_combine_steps!(d, step_aff, sigma, step_cen) = (d .= step_aff .+ sigma .* step_cen; d)
+_quality_compl_lb(x_lr, xl_r, dx_lr, zl_r, dzl, alpha_pr, alpha_du) = mapreduce(
+    (x, xl, dx, z, dz) -> ((x + alpha_pr * dx - xl) * (z + alpha_du * dz))^2,
+    +,
+    x_lr, xl_r, dx_lr, zl_r, dzl;
+    init = zero(eltype(x_lr)),
+)
+_quality_compl_ub(x_ur, xu_r, dx_ur, zu_r, dzu, alpha_pr, alpha_du) = mapreduce(
+    (x, xu, dx, z, dz) -> ((xu - x - alpha_pr * dx) * (z + alpha_du * dz))^2,
+    +,
+    x_ur, xu_r, dx_ur, zu_r, dzu;
+    init = zero(eltype(x_ur)),
+)
 
-# Golden-section search algorithm to find a minimum of the linear quality function.
-# The algorithm assumes the quality function is unimodal.
-function _run_golden_search!(solver::AbstractMadNLPSolver{T}, barrier, sigma_lb, sigma_ub, step_aff, step_cen, res_primal, res_dual) where T
+# The state of the golden-section search of an instance
+mutable struct GoldenSearch{T}
+    sigma_1::T
+    sigma_2::T
+    sigma_mid1::T
+    sigma_mid2::T
+    phi_1::T
+    phi_2::T
+    phi_mid1::T
+    phi_mid2::T
+    sigma_1_in::T
+    sigma_2_in::T
+    phi_1_in::T
+    phi_2_in::T
+    left::Bool # the point of the last evaluation is sigma_mid1, otherwise sigma_mid2
+end
+GoldenSearch{T}() where {T} = GoldenSearch{T}(ntuple(_ -> zero(T), 12)..., false)
+
+# Golden-section search algorithm to find a minimum of the linear quality function, from the
+# interval `[gs.sigma_1, gs.sigma_2]` of each instance of the mask `M` (`gs = solver._work.golden[b]`),
+# into `sigma[b]`. The algorithm assumes the quality function is unimodal. The searches of the
+# instances run in rounds: one evaluation of the quality function of each instance whose search
+# goes on.
+function _run_golden_search!(solver::AbstractMadNLPSolver{T}, barrier, step_aff, step_cen, res_primal, res_dual, M) where {T}
+    w = solver._work
+    sigma, phi, golden = w.qf_sigma, w.qf_phi, w.golden
+    q!(N) = _evaluate_quality_function!(solver, phi, sigma, step_aff, step_cen, res_primal, res_dual, N)
     gfac = (3 - sqrt(T(5))) / 2
-    sigma_1, sigma_2 = sigma_lb, sigma_ub
     # Initiate Golden search
-    phi_1 = _evaluate_quality_function(solver, sigma_1, step_aff, step_cen, res_primal, res_dual)
-    phi_2 = _evaluate_quality_function(solver, sigma_2, step_aff, step_cen, res_primal, res_dual)
-    sigma_1_in, sigma_2_in, phi_1_in, phi_2_in = sigma_1, sigma_2, phi_1, phi_2
-    sigma_mid1 = sigma_lb + gfac * (sigma_ub - sigma_lb)
-    sigma_mid2 = sigma_lb + (one(T) - gfac) * (sigma_ub - sigma_lb)
-    phi_mid1 = _evaluate_quality_function(solver, sigma_mid1, step_aff, step_cen, res_primal, res_dual)
-    phi_mid2 = _evaluate_quality_function(solver, sigma_mid2, step_aff, step_cen, res_primal, res_dual)
+    foreach(b -> sigma[b] = golden[b].sigma_1, M)
+    q!(M)
+    for b in M
+        golden[b].phi_1 = phi[b]
+        sigma[b] = golden[b].sigma_2
+    end
+    q!(M)
+    for b in M
+        gs = golden[b]
+        gs.phi_2 = phi[b]
+        sigma_lb, sigma_ub = gs.sigma_1, gs.sigma_2
+        gs.sigma_1_in, gs.sigma_2_in, gs.phi_1_in, gs.phi_2_in = gs.sigma_1, gs.sigma_2, gs.phi_1, gs.phi_2
+        gs.sigma_mid1 = sigma_lb + gfac * (sigma_ub - sigma_lb)
+        gs.sigma_mid2 = sigma_lb + (one(T) - gfac) * (sigma_ub - sigma_lb)
+        sigma[b] = gs.sigma_mid1
+    end
+    q!(M)
+    for b in M
+        golden[b].phi_mid1 = phi[b]
+        sigma[b] = golden[b].sigma_mid2
+    end
+    q!(M)
+    foreach(b -> golden[b].phi_mid2 = phi[b], M)
     # Run Golden search
+    G = copy!(solver._masks.golden, M)
     for i in 1:barrier.max_gs_iter
-        if phi_mid1 > phi_mid2
-            sigma_1 = sigma_mid1
-            phi_1 = phi_mid1
-            sigma_mid1 = sigma_mid2
-            sigma_mid2 = sigma_1 + (one(T) - gfac) * (sigma_2 - sigma_1)
-            phi_mid1 = phi_mid2
-            phi_mid2 = _evaluate_quality_function(solver, sigma_mid2, step_aff, step_cen, res_primal, res_dual)
-        else
-            sigma_2 = sigma_mid2
-            phi_2 = phi_mid2
-            sigma_mid2 = sigma_mid1
-            sigma_mid1 = sigma_1 + gfac * (sigma_2 - sigma_1)
-            phi_mid2 = phi_mid1
-            phi_mid1 = _evaluate_quality_function(solver, sigma_mid1, step_aff, step_cen, res_primal, res_dual)
+        any(G) || break
+        for b in G
+            gs = golden[b]
+            gs.left = !(gs.phi_mid1 > gs.phi_mid2)
+            if !gs.left
+                gs.sigma_1 = gs.sigma_mid1
+                gs.phi_1 = gs.phi_mid1
+                gs.sigma_mid1 = gs.sigma_mid2
+                gs.sigma_mid2 = gs.sigma_1 + (one(T) - gfac) * (gs.sigma_2 - gs.sigma_1)
+                gs.phi_mid1 = gs.phi_mid2
+                sigma[b] = gs.sigma_mid2
+            else
+                gs.sigma_2 = gs.sigma_mid2
+                gs.phi_2 = gs.phi_mid2
+                gs.sigma_mid2 = gs.sigma_mid1
+                gs.sigma_mid1 = gs.sigma_1 + gfac * (gs.sigma_2 - gs.sigma_1)
+                gs.phi_mid2 = gs.phi_mid1
+                sigma[b] = gs.sigma_mid1
+            end
         end
-        if (sigma_2 - sigma_1 < barrier.sigma_tol * sigma_2)
-            break
+        q!(G)
+        for b in G
+            gs = golden[b]
+            gs.left ? (gs.phi_mid1 = phi[b]) : (gs.phi_mid2 = phi[b])
+            if (gs.sigma_2 - gs.sigma_1 < barrier.sigma_tol * gs.sigma_2)
+                drop!(G, b)
+            end
         end
     end
-    # Compute final sigma
-    sigma, phi = phi_mid1 < phi_mid2 ? (sigma_mid1, phi_mid1) : (sigma_mid2, phi_mid2)
-    # Take into account that most the time the algorithm hasn't converged.
-    if sigma_2 == sigma_2_in && phi_2_in < phi
-        sigma = sigma_2_in
-    elseif sigma_1 == sigma_1_in && phi_1_in < phi
-        sigma = sigma_1_in
+    for b in M
+        gs = golden[b]
+        # Compute final sigma
+        sigma_b, phi_b = gs.phi_mid1 < gs.phi_mid2 ? (gs.sigma_mid1, gs.phi_mid1) : (gs.sigma_mid2, gs.phi_mid2)
+        # Take into account that most the time the algorithm hasn't converged.
+        if gs.sigma_2 == gs.sigma_2_in && gs.phi_2_in < phi_b
+            sigma_b = gs.sigma_2_in
+        elseif gs.sigma_1 == gs.sigma_1_in && gs.phi_1_in < phi_b
+            sigma_b = gs.sigma_1_in
+        end
+        sigma[b] = sigma_b
     end
     return sigma
 end
@@ -329,10 +398,12 @@ function set_centering_aug_rhs!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSy
         px .= 0
         py .= 0
     end
-    foreach_column(M, pzl, pzu, mu) do pzl, pzu, mu
-        pzl .= mu
-        pzu .= -mu
-    end
+    foreach_column(_set_centering_rhs!, M, pzl, pzu, mu)
+    return
+end
+function _set_centering_rhs!(pzl, pzu, mu)
+    pzl .= mu
+    pzu .= -mu
     return
 end
 
@@ -371,37 +442,45 @@ function get_adaptive_mu!(solver::AbstractMadNLPSolver{T}, barrier::QualityFunct
     foreach_column(copyto!, M, full(step_cen), full(get_p(solver)))
     @timed_region get_cnt(solver) :linear_solver_time @timed_region get_cnt(solver) :solve_time solve_kkt!(get_kkt(solver), step_cen, M)
     _check_linear_solver!(solver, M)
-    # The search of each instance, on its vectors
-    for b in M
-        solver.mu[b] = _quality_function_mu(
-            instance(solver, b), barrier, column(step_aff, b), column(step_cen, b), res_primal[b], res_dual[b], mu[b],
-        )
-    end
+    _quality_function_mu!(solver, barrier, step_aff, step_cen, res_primal, res_dual, mu, M)
     return
 end
 
-# The barrier parameter of the quality function of an instance, from its affine and centering
-# steps and the average complementarity `mu`
-function _quality_function_mu(s::AbstractMadNLPSolver{T}, barrier::QualityFunctionUpdate{T}, step_aff, step_cen, res_primal, res_dual, mu) where {T}
+# The barrier parameter of the quality function of each instance of the mask `M`, from its affine
+# and centering steps and the average complementarity `mu[b]`
+function _quality_function_mu!(solver::AbstractMadNLPSolver{T}, barrier::QualityFunctionUpdate{T}, step_aff, step_cen, res_primal, res_dual, mu, M) where {T}
+    w = solver._work
+    sigma, phi, golden = w.qf_sigma, w.qf_phi, w.golden
     # Refine the search interval using Ipopt's heuristics
     # First, check if sigma is greater than 1.
-    phi1 = _evaluate_quality_function(s, one(T), step_aff, step_cen, res_primal, res_dual)
+    foreach(b -> sigma[b] = one(T), M)
+    _evaluate_quality_function!(solver, phi, sigma, step_aff, step_cen, res_primal, res_dual, M)
     sigma_1m = one(T) - T(1e-4)
-    phi1m = _evaluate_quality_function(s, sigma_1m, step_aff, step_cen, res_primal, res_dual)
-    # Restrict search interval
-    if phi1m > phi1
-        sigma_min = one(T)
-        sigma_max = min(barrier.sigma_max, barrier.mu_max / mu)
-    else
-        # μ_new = σ μ_avg ≥ μ / mu_decrease_max, μ the current barrier parameter
-        sigma_min = max(barrier.sigma_min, barrier.mu_min / mu, get_mu(s) / (barrier.mu_decrease_max * mu))
-        sigma_max = min(max(sigma_min, sigma_1m), barrier.mu_max / mu)
+    for b in M
+        w.qf_phi1[b] = phi[b]
+        sigma[b] = sigma_1m
+    end
+    _evaluate_quality_function!(solver, phi, sigma, step_aff, step_cen, res_primal, res_dual, M)
+    for b in M
+        # Restrict search interval
+        if phi[b] > w.qf_phi1[b]
+            sigma_min = one(T)
+            sigma_max = min(barrier.sigma_max, barrier.mu_max / mu[b])
+        else
+            # μ_new = σ μ_avg ≥ μ / mu_decrease_max, μ the current barrier parameter
+            sigma_min = max(barrier.sigma_min, barrier.mu_min / mu[b], solver.mu[b] / (barrier.mu_decrease_max * mu[b]))
+            sigma_max = min(max(sigma_min, sigma_1m), barrier.mu_max / mu[b])
+        end
+        golden[b].sigma_1, golden[b].sigma_2 = sigma_min, sigma_max
     end
     # Run Golden-section search (assume the quality function is unimodal)
-    sigma_opt = _run_golden_search!(s, barrier, sigma_min, sigma_max, step_aff, step_cen, res_primal, res_dual)
-    # Increment counter
-    get_barrier_state(s).n_update += 1
-    return clamp(sigma_opt * mu, barrier.mu_min, barrier.mu_max)
+    _run_golden_search!(solver, barrier, step_aff, step_cen, res_primal, res_dual, M)
+    for b in M
+        # Increment counter
+        solver.barrier_state[b].n_update += 1
+        solver.mu[b] = clamp(sigma[b] * mu[b], barrier.mu_min, barrier.mu_max)
+    end
+    return
 end
 
 function get_adaptive_mu!(solver::AbstractMadNLPSolver{T}, barrier::LOQOUpdate{T}, M) where {T}

@@ -24,7 +24,14 @@ end
 function BatchedModels(models::AbstractVector{<:AbstractNLPModel{T}}) where {T}
     isempty(models) && throw(ArgumentError("a batch needs at least one model"))
     m1 = first(models)
-    pattern(m) = (NLPModels.jac_structure(m), NLPModels.hess_structure(m))
+    # the sparsity patterns, in arrays of the model's type
+    function pattern(m)
+        x0 = get_x0(m)
+        jac, hess = (similar(x0, Int, get_nnzj(m)), similar(x0, Int, get_nnzj(m))), (similar(x0, Int, get_nnzh(m)), similar(x0, Int, get_nnzh(m)))
+        NLPModels.jac_structure!(m, jac...)
+        NLPModels.hess_structure!(m, hess...)
+        return (jac, hess)
+    end
     p1 = pattern(m1)
     for m in models
         get_nvar(m) == get_nvar(m1) && get_ncon(m) == get_ncon(m1) && get_nnzj(m) == get_nnzj(m1) &&

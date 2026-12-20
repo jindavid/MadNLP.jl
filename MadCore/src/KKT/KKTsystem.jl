@@ -336,7 +336,7 @@ of its sparse matrices) becomes a matrix with a column per instance. The KKT sys
 array that is a part of another one, such as the diagonal in the values of the augmented
 matrix, is the same part of its column), its structure is that of `kkt`, its equality shift its
 own, and its linear solver `linear_solver(A, n_primal)`, of its matrix `A` with `n_primal` rows
-in the primal block. The batch of several instances is one of CPU arrays.
+in the primal block. The arrays are those of `kkt`: CPU or GPU arrays.
 """
 batch(kkt::AbstractKKTSystem, B::Integer, linear_solver) =
     B == 1 ? batch(kkt) : throw(ArgumentError("$(nameof(typeof(kkt))) has no batch of several instances"))
@@ -345,7 +345,6 @@ function batch(kkt::K, B::Integer, linear_solver) where {K <: SparseBatchKKTSyst
     kkt.cols === nothing || throw(ArgumentError("batch takes the KKT system of one instance"))
     kkt.quasi_newton isa ExactHessian || throw(ArgumentError("a batch of several instances needs the exact Hessian"))
     VT = _vector_type(kkt)
-    VT <: Vector || throw(ArgumentError("a batch of several instances of $(nameof(K)) needs CPU arrays"))
     n_primal = first(block_structure(kkt))
     # the arrays of values that are not a part of another one, and their matrices of the batch
     roots = _value_roots(kkt, VT)
@@ -353,7 +352,7 @@ function batch(kkt::K, B::Integer, linear_solver) where {K <: SparseBatchKKTSyst
     # where the array `a` of values lies: its root and its offset there
     function place(a)
         r = roots[findfirst(r -> _within(a, r), roots)]
-        return r, (UInt(pointer(a)) - UInt(pointer(r))) ÷ sizeof(eltype(a))
+        return r, Int((UInt(pointer(a)) - UInt(pointer(r))) ÷ sizeof(eltype(a)))
     end
     # array `a` of values in instance `b`
     function relocate(a, b)
@@ -362,26 +361,29 @@ function batch(kkt::K, B::Integer, linear_solver) where {K <: SparseBatchKKTSyst
         return unsafe_wrap(VT, pointer(store[r], (b - 1) * length(r) + offset + 1), length(a))
     end
     relocate(f::SparseMatrixCOO, b) = SparseMatrixCOO(f.m, f.n, f.I, f.J, relocate(f.V, b))
-    relocate(f::SparseMatrixCSC, b) = SparseMatrixCSC(f.m, f.n, f.colptr, f.rowval, relocate(nonzeros(f), b))
+    relocate(f::AbstractSparseMatrix, b) = _get_sparse_csc(size(f), getcolptr(f), rowvals(f), relocate(nonzeros(f), b))
     relocate(f::EqualityShift, b) = deepcopy(f)
     cols = map(1:B) do b
-        fields = Any[relocate(getfield(kkt, i), b) for i in 1:fieldcount(K)]
+        # (an inference barrier: a field of a varying index is a union of many types)
+        fields = Any[relocate(Base.inferencebarrier(getfield(kkt, i)), b) for i in 1:fieldcount(K)]
         fields[Base.fieldindex(K, :linear_solver)] = LinearSolverBarrier(linear_solver(fields[Base.fieldindex(K, :aug_com)], n_primal))
         fields[Base.fieldindex(K, :cols)] = nothing
         K(fields...)
     end
-    # the batch: its arrays of values with a column per instance; its structure that of instance 1
-    fields = ntuple(Val(fieldcount(K))) do i
-        name, f = fieldname(K, i), getfield(kkt, i)
+    # the batch: its arrays of values with a column per instance; its structure that of instance 1.
+    # (Its fields are built untyped: inferred, they would be unions of all the field types, which
+    # make the inference of the constructor slow, mostly for GPU arrays.)
+    fields = map(1:fieldcount(K)) do i
+        name, f = fieldname(K, i), Base.inferencebarrier(getfield(kkt, i))
         if name === :cols
-            (; systems = cols, storage = collect(values(store)))
+            (; systems = cols, storage = map(r -> store[r], roots))
         elseif name === :linear_solver
             LinearSolverBarrier([c.linear_solver for c in cols])
         elseif f isa VT
             r, offset = place(f)
-            BatchMatrix(view(store[r], (offset + 1):(offset + length(f)), :), [getfield(c, i) for c in cols])
+            BatchMatrix(_rows(store[r], (offset + 1):(offset + length(f))), [getfield(c, i) for c in cols])
         else
-            getfield(cols[1], i)
+            Base.inferencebarrier(getfield(cols[1], i))
         end
     end
     return K.name.wrapper(fields...)
@@ -392,8 +394,8 @@ end
 function _value_roots(kkt, VT)
     arrays = []
     for i in 1:fieldcount(typeof(kkt))
-        f = getfield(kkt, i)
-        a = f isa SparseMatrixCOO ? f.V : f isa SparseMatrixCSC ? nonzeros(f) : f
+        f = Base.inferencebarrier(getfield(kkt, i))
+        a = f isa SparseMatrixCOO ? f.V : f isa AbstractSparseMatrix ? nonzeros(f) : f
         a isa VT && push!(arrays, a)
     end
     roots = []

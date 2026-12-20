@@ -29,3 +29,18 @@ end
 # A batch of GPU arrays enters a kernel as its data, on the backend of its data.
 Adapt.adapt_structure(to, A::MadCore.BatchMatrix) = Adapt.adapt(to, A.data)
 KernelAbstractions.get_backend(A::MadCore.BatchMatrix) = get_backend(A.data)
+
+# A column of a GPU matrix as a vector of the type of a single solve: GPUArrays makes the
+# contiguous view an array of the type of the matrix, which shares its memory.
+MadCore._column_object(A::AbstractGPUMatrix, b) = view(A, :, b)
+
+# Rows of a GPU matrix as a `SubArray`, as on the CPU: GPUArrays makes a view of contiguous
+# memory (all rows) an array of the type of the matrix, which would give the batches of the
+# blocks of a KKT vector different types.
+MadCore._rows(A::AbstractGPUMatrix, rows::AbstractUnitRange) = SubArray(A, (rows, Base.Slice(axes(A, 2))))
+# Some rows of rows of a GPU matrix: the view of the matrix with the composed row indices (a view
+# of the view would compose them on the host)
+MadCore._rows(A::SubArray{T, 2, <:AbstractGPUMatrix, <:Tuple{AbstractUnitRange, Base.Slice}}, rows::AbstractUnitRange) where {T} =
+    MadCore._rows(parent(A), parentindices(A)[1][rows])
+MadCore._rows(A::SubArray{T, 2, <:AbstractGPUMatrix, <:Tuple{AbstractUnitRange, Base.Slice}}, rows::AbstractVector{<:Integer}) where {T} =
+    view(parent(A), rows .+ (first(parentindices(A)[1]) - 1), :)

@@ -121,7 +121,10 @@ end
     # Blocking primal step (alpha_pr < 1), no dual step (alpha_du = 1):
     # only the primal residual contributes to the quality function.
     MadNLP.primal(step_aff)[1] = 1e3
-    q(res_primal, res_dual) = MadNLP._evaluate_quality_function(inst, 1.0, step_aff, step_cen, res_primal, res_dual)
+    phi, sigma = MadNLP.BatchVector([0.0]), MadNLP.BatchVector([1.0])
+    q(res_primal, res_dual) = MadNLP._evaluate_quality_function!(
+        solver, phi, sigma, MadNLP.batch(step_aff), MadNLP.batch(step_cen), [res_primal], [res_dual], MadNLP.allcolumns(solver),
+    )[1]
     q0 = q(0.0, 0.0)
     @test q(1.0, 0.0) > q0
     @test q(0.0, 1.0) ≈ q0
@@ -146,10 +149,14 @@ end
     copyto!(MadNLP.full(step_cen), MadNLP.full(inst.p))
     MadNLP.solve_kkt!(inst.kkt, step_cen)
 
-    q(sigma) = MadNLP._evaluate_quality_function(inst, sigma, step_aff, step_cen, res_primal, res_dual)
+    M = MadNLP.allcolumns(solver)
+    q(sigma) = MadNLP._evaluate_quality_function!(
+        solver, MadNLP.BatchVector([0.0]), MadNLP.BatchVector([sigma]), solver._w3, solver._w4, [res_primal], [res_dual], M,
+    )[1]
     barrier = MadNLP.QualityFunctionUpdate(; max_gs_iter = 100, sigma_tol = 1e-10)
     sigma_lb, sigma_ub = 1e-6, 1.0
-    sigma_gs = MadNLP._run_golden_search!(inst, barrier, sigma_lb, sigma_ub, step_aff, step_cen, res_primal, res_dual)
+    solver._work.golden[1].sigma_1, solver._work.golden[1].sigma_2 = sigma_lb, sigma_ub
+    sigma_gs = MadNLP._run_golden_search!(solver, barrier, solver._w3, solver._w4, [res_primal], [res_dual], M)[1]
     grid = range(sigma_lb, sigma_ub; length = 10_001)
     q_grid = minimum(q, grid)
     @test q(sigma_gs) <= q_grid + 1e-8 * abs(q_grid)
