@@ -251,7 +251,7 @@ statuses(batch) = [MadNLP.instance(batch, b).status for b in 1:MadNLP.nbatch(bat
 end
 
 @testset "Failures of instances of a batch" begin
-    presets = ((;), (; preset = MadNLP.CondensedPreset))
+    presets = ((;), (; preset = MadNLP.CondensedPreset), (; preset = MadNLP.ShiftedPreset))
     @testset "invalid number at the first point $options" for options in presets
         models = [FailingModel(disk_model(c, x0); obj_nan) for (c, x0, obj_nan) in ((1.0, [0.5, 0.5], 0), (1.0, [0.2, -0.3], 1), (1.2, [0.2, -0.3], 0))]
         batch, same, _ = fidelity(models; options...)
@@ -269,13 +269,13 @@ end
         @test all(same)
         @test statuses(batch)[2] == MadNLP.INTERNAL_ERROR
     end
-    @testset "failing factorizations" begin
+    @testset "failing factorizations $options" for options in ((;), (; preset = MadNLP.ShiftedPreset))
         models = [
             FailingModel(disk_model(1.0, [0.5, 0.5])),
             FailingModel(disk_model(1.0, [0.2, -0.3]); hess_nan = 4),
             FailingModel(disk_model(3.0, [1.0, 1.0])),
         ]
-        batch, same, _ = fidelity(models; linear_solver = FaultySolver)
+        batch, same, _ = fidelity(models; linear_solver = FaultySolver, options...)
         @test all(same)
         @test statuses(batch)[2] == MadNLP.ERROR_IN_STEP_COMPUTATION
         @test statuses(batch)[1] == MadNLP.SOLVE_SUCCEEDED
