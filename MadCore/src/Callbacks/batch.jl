@@ -113,6 +113,18 @@ function BatchColumnModel(nlp::NLPModels.AbstractBatchNLPModel{T}, b::Integer) w
     )
     return BatchColumnModel(nlp, Int(b), meta, NLPModels.Counters())
 end
+# Instance `b`, with the index sets of the bounds of `meta1` (those of instance 1), when the bounds
+# of the instances have the same classes: the index sets of a model are found on the device of
+# its arrays, a search and a copy each.
+function BatchColumnModel(nlp::NLPModels.AbstractBatchNLPModel{T}, b::Integer, meta1::NLPModels.NLPModelMeta{T, VT}) where {T, VT}
+    col(A) = _column_object(A, b)
+    values = (;
+        x0 = col(nlp.meta.x0), lvar = col(nlp.meta.lvar), uvar = col(nlp.meta.uvar), y0 = col(nlp.meta.y0), lcon = col(nlp.meta.lcon),
+        ucon = col(nlp.meta.ucon), name = "$(nlp.meta.name), instance $b",
+    )
+    fields = (haskey(values, f) ? values[f] : getfield(meta1, f) for f in fieldnames(NLPModels.NLPModelMeta))
+    return BatchColumnModel(nlp, Int(b), NLPModels.NLPModelMeta{T, VT}(fields...), NLPModels.Counters())
+end
 
 # The batch evaluated with every column at `x`: column `b` of the result `f!(X, out)`
 function _instance_evaluation(f!, m::BatchColumnModel, x, n)
@@ -235,7 +247,7 @@ function create_callback(::Type{CB}, nlp::NLPModels.AbstractBatchNLPModel{T}; kw
     g_full = fixed ? batch_of(fh.g_full) : nothing
     cols = map(1:B) do b
         handler = fixed ? MakeParameter(fh.free, fh.fixed, fh.ind_jac_free, fh.ind_hess_free, Ref(T(NaN)), column(x_full, b), column(g_full, b)) : fh
-        model = b == 1 ? cb1.nlp : column(nlp, b)
+        model = b == 1 ? cb1.nlp : BatchColumnModel(nlp, b, cb1.nlp.meta)
         values = (;
             nlp = model, con_buffer = column(con_buffer, b), jac_buffer = column(jac_buffer, b), grad_buffer = column(grad_buffer, b),
             hess_buffer = column(hess_buffer, b), obj_scale = Ref(one(T)), con_scale = column(con_scale, b),
@@ -254,6 +266,44 @@ function create_callback(::Type{CB}, nlp::NLPModels.AbstractBatchNLPModel{T}; kw
         x_full, g_full, free, obj, Vector{T}(undef, B), similar(obj), Vector{T}(undef, B),
     )
     return BatchCallback(cols, evaluation)
+end
+
+# The multipliers of the fixed variables of the instances of a batch model (update_z! of each
+# instance), with one evaluation of the gradients and the Jacobians of the batch: an evaluation
+# of the model of one instance evaluates the whole batch.
+updates_z_together(cb) = false
+updates_z_together(::BatchCallback{T, VT, <:MakeParameter, CB, <:BatchEvaluation}) where {T, VT, CB} = true
+function update_z_together!(cb::BatchCallback{T}, stats) where {T}
+    E = cb.evaluation
+    X, G = E.x_full.data, E.g_full.data
+    B, nvar = nbatch(cb), size(X, 1)
+    Y = similar(X, size(E.con_buffer, 1), B)
+    for b in 1:B
+        copyto!(view(X, :, b), stats[b].solution)
+        copyto!(view(Y, :, b), stats[b].multipliers)
+    end
+    NLPModels.grad!(E.nlp, X, G) # ∇f
+    JTV = similar(G) # ∇cᵀ y
+    if E.nlp.meta.jtprod_available
+        NLPModels.jtprod!(E.nlp, X, Y, JTV)
+    else
+        # from the Jacobians, on the host
+        rows, cols = NLPModels.jac_structure(column(cb, 1).nlp)
+        values, yh = Array(NLPModels.jac_coord!(E.nlp, X, E.jac_buffer.data)), Array(Y)
+        out = zeros(T, nvar, B)
+        for b in 1:B, k in eachindex(rows)
+            out[cols[k], b] += values[k, b] * yh[rows[k], b]
+        end
+        copyto!(JTV, out)
+    end
+    G .+= JTV
+    ind_fixed, sign = cb.fixed_handler.fixed, cb.obj_sign
+    for b in 1:B
+        g_fixed = _column_rows(view(G, :, b), ind_fixed)
+        _column_rows(stats[b].multipliers_L, ind_fixed) .= sign .* max.(zero(T), sign .* g_fixed)
+        _column_rows(stats[b].multipliers_U, ind_fixed) .= sign .* max.(zero(T), .-sign .* g_fixed)
+    end
+    return
 end
 
 # The instances of a batch model have bounds of the same classes as instance 1: the index sets

@@ -128,8 +128,8 @@ function UnreducedKKTVector(values::AbstractVector, n::Int, m::Int, nlb::Int, nu
     xzl = _madnlp_unsafe_wrap(values, nlb, n + m + 1) # Lower bound
     xzu = _madnlp_unsafe_wrap(values, nub, n + m + nlb + 1) # Upper bound
 
-    xp_lr = view(xp, ind_lb)
-    xp_ur = view(xp, ind_ub)
+    xp_lr = _column_rows(xp, ind_lb)
+    xp_ur = _column_rows(xp, ind_ub)
 
     return UnreducedKKTVector(values, x, xp, xp_lr, xp_ur, xl, xzl, xzu)
 end
@@ -232,8 +232,8 @@ end
 function PrimalVector(values::AbstractVector, nx::Int, ns::Int, ind_lb, ind_ub)
     x = _madnlp_unsafe_wrap(values, nx)
     s = _madnlp_unsafe_wrap(values, ns, nx + 1)
-    values_lr = view(values, ind_lb)
-    values_ur = view(values, ind_ub)
+    values_lr = _column_rows(values, ind_lb)
+    values_ur = _column_rows(values, ind_ub)
 
     return PrimalVector(
         values, values_lr, values_ur, x, s,

@@ -362,3 +362,114 @@ function MadCore.foreach_column(::typeof(MadCore.dual_inf_perturbation!), M, px:
     _assign_columns!(M, p_uub, Base.Broadcast.broadcasted((p, mu) -> p + mu * kappa_d, p_uub, mu))
     return
 end
+
+# whether the entries of each column are finite (is_valid of each instance)
+function MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.is_valid), M, x::GPUColumns{T}) where {T}
+    R = MadCore.reduce_columns!(x.data, M, (max, zero(T), x -> isfinite(x) ? zero(T) : one(T), x))
+    for b in M
+        out[b] = iszero(R[b, 1])
+    end
+    return out
+end
+
+#=
+    The initialization and the scaling of the instances of a model of the batch API on a GPU
+    (Callbacks/batch.jl): the steps of one instance (initialize_point!, initialize_slacks!,
+    apply_scaling!) on the columns of all instances of the mask at once, from the data of the
+    batch model, instead of column by column.
+=#
+const GPUPrimalBatch{T} = MadCore.PrimalVector{T, <:GPUColumns{T}}
+_bc(f, args...) = Base.Broadcast.broadcasted(f, args...)
+# the rows of the variables seen by the solver, of an n_full × B array of the batch model
+_free_rows(E, A) = E.free === nothing ? A : MadCore._rows(A, E.free.variables)
+_equality_rhs(::MadCore.EnforceEquality, l, u) = (l == u) * l
+_equality_rhs(::MadCore.RelaxEquality, l, u) = zero(l)
+function _initial_bounds!(M, l, u, tol)
+    tol > 0 || return
+    _assign_columns!(M, l, _bc((x, tol) -> isfinite(x) ? x - max(one(x), abs(x)) * tol : x, l, tol))
+    _assign_columns!(M, u, _bc((x, tol) -> isfinite(x) ? x + max(one(x), abs(x)) * tol : x, u, tol))
+    return
+end
+_initialize_variables!(M, x, l, u, bound_push, bound_fac) =
+    _assign_columns!(M, x, _bc((x, l, u, p, f) -> MadCore.initialize_variable(x, l, u, p, f), x, l, u, bound_push, bound_fac))
+
+function MadCore.initialize!(
+        cb::MadCore.BatchCallback{T, VT, FH, CB, <:MadCore.BatchEvaluation}, x::GPUPrimalBatch{T}, xl, xu, y, rhs, ind_ineq, M;
+        tol, bound_push, bound_fac,
+    ) where {T, VT, FH, CB}
+    E, meta = cb.evaluation, cb.evaluation.nlp.meta
+    # initialize_point!
+    x0, lvar, uvar = MadCore.variable(x), MadCore.variable(xl), MadCore.variable(xu)
+    _assign_columns!(M, x0, _bc(identity, _free_rows(E, meta.x0)))
+    _assign_columns!(M, y, _bc(identity, meta.y0))
+    _assign_columns!(M, lvar, _bc(identity, _free_rows(E, meta.lvar)))
+    _assign_columns!(M, uvar, _bc(identity, _free_rows(E, meta.uvar)))
+    _initial_bounds!(M, lvar, uvar, tol)
+    _initialize_variables!(M, x0, lvar, uvar, bound_push, bound_fac)
+    # the constraints at the starting points
+    NLPModels.cons!(E.nlp, MadCore._full_point(E, cb, x0), E.con_buffer.data)
+    E.con_buffer .*= E.con_scale
+    # initialize_slacks!
+    s, sl, su = MadCore.slack(x), MadCore.slack(xl), MadCore.slack(xu)
+    _assign_columns!(M, sl, _bc(identity, MadCore._rows(meta.lcon, ind_ineq)))
+    _assign_columns!(M, su, _bc(identity, MadCore._rows(meta.ucon, ind_ineq)))
+    handler = cb.equality_handler
+    _assign_columns!(M, rhs, _bc((l, u) -> _equality_rhs(handler, l, u), meta.lcon, meta.ucon))
+    _assign_columns!(M, s, _bc(identity, MadCore._rows(E.con_buffer.data, ind_ineq)))
+    _initial_bounds!(M, sl, su, tol)
+    _initialize_variables!(M, s, sl, su, bound_push, bound_fac)
+    return
+end
+
+function MadCore.set_scaling!(
+        cb::MadCore.BatchCallback{T, VT, FH, CB, <:MadCore.BatchEvaluation}, x::GPUPrimalBatch{T}, xl, xu, y, rhs, ind_ineq,
+        max_gradient, M,
+    ) where {T, VT, FH, CB}
+    E = cb.evaluation
+    X = MadCore._full_point(E, cb, MadCore.variable(x))
+    NLPModels.jac_coord!(E.nlp, X, E.jac_buffer.data)
+    NLPModels.grad!(E.nlp, X, (E.g_full === nothing ? E.grad_buffer : E.g_full).data)
+    # the Jacobians and the gradients of the variables seen by the solver
+    J = E.free === nothing ? E.jac_buffer.data : MadCore._rows(E.jac_buffer.data, E.free.ind_jac)
+    E.free === nothing || _assign_columns!(M, E.grad_buffer, _bc(identity, E.free.g))
+    # apply_scaling!: the scaling of the rows of the Jacobian, of its nonzeros and of the objective
+    con_scale, jac_scale = E.con_scale, E.jac_scale
+    _assign_columns!(M, con_scale, _bc(identity, one(T)))
+    _batch_row_max!(con_scale.data, cb.jac_I, J, M)
+    _assign_columns!(M, con_scale, _bc((c, g) -> min(one(T), g / c), con_scale, max_gradient))
+    _assign_columns!(M, jac_scale, _bc(identity, MadCore._rows(con_scale.data, cb.jac_I)))
+    norms = MadCore.colmap!(Vector{T}(undef, MadCore.nbatch(cb)), norm, M, E.grad_buffer, Inf)
+    for b in M
+        MadCore.column(cb, b).obj_scale[] = min(one(T), max_gradient / norms[b])
+    end
+    copyto!(E.obj_scale.data, [MadCore.column(cb, b).obj_scale[] for b in 1:MadCore.nbatch(cb)])
+    # the scaling of the multipliers, the right-hand side and the slacks
+    cs = MadCore._rows(con_scale.data, ind_ineq)
+    _assign_columns!(M, y, _bc(/, y, con_scale))
+    _assign_columns!(M, rhs, _bc(*, rhs, con_scale))
+    _assign_columns!(M, MadCore.slack(x), _bc(*, MadCore.slack(x), cs))
+    _assign_columns!(M, MadCore.slack(xl), _bc(MadCore._scale_bound, MadCore.slack(xl), cs))
+    _assign_columns!(M, MadCore.slack(xu), _bc(MadCore._scale_bound, MadCore.slack(xu), cs))
+    return
+end
+
+# `C[row, b] = max(C[row, b], abs(V[k, b]))` over the nonzeros `k` of each row (`rows[k] = row`),
+# for the columns `b` of the mask `M`: update_con_scale_sparse! of each instance
+function _batch_row_max!(C, rows, V, M)
+    isempty(rows) && return
+    inds = map((i, k) -> (i, k), rows, Adapt.adapt(get_backend(rows), collect(1:length(rows))))
+    MadCore._sort_tuples!(inds)
+    ptr = MadCore.getptr(inds; by = ((x1, x2), (y1, y2)) -> x1 != y1)
+    length(ptr) > 1 && _batch_row_max_kernel!(get_backend(C))(C, ptr, inds, V, _flags_of(M, C); ndrange = (length(ptr) - 1, size(C, 2)))
+    return
+end
+_flags_of(M, C) = device_flags_or_all(M, C, size(C, 2))
+@kernel function _batch_row_max_kernel!(C, @Const(ptr), @Const(inds), @Const(V), @Const(flags))
+    index, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        for k in ptr[index]:(ptr[index + 1] - 1)
+            row, i = inds[k]
+            C[row, b] = max(C[row, b], abs(V[i, b]))
+        end
+    end
+end

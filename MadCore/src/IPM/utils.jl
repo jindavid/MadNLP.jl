@@ -47,7 +47,9 @@ function MadNLPExecutionStats(solver::AbstractMadNLPSolver{T}) where {T}
     )
 end
 
-function update!(stats::MadNLPExecutionStats, solver::AbstractMadNLPSolver)
+# (Without `fixed_multipliers`, the multipliers of the fixed variables are left to the caller,
+# which sets those of a batch model for all instances at once: update_z_together!.)
+function update!(stats::MadNLPExecutionStats, solver::AbstractMadNLPSolver; fixed_multipliers::Bool = true)
     stats.status = get_status(solver)
     unpack_x!(stats.solution, get_cb(solver), variable(get_x(solver)))
     unpack_y!(stats.multipliers, get_cb(solver), get_y(solver))
@@ -56,11 +58,11 @@ function update!(stats::MadNLPExecutionStats, solver::AbstractMadNLPSolver)
     stats.objective = unpack_obj(get_cb(solver), get_obj_val(solver))
     # rhs and slacks are stored in the scaled space: add them before unscaling
     stats.constraints .= get_c(solver) .+ get_rhs(solver)
-    stats.constraints[get_ind_ineq(solver)] .+= slack(get_x(solver))
+    _column_rows(stats.constraints, get_ind_ineq(solver)) .+= slack(get_x(solver))
     unpack_cons!(stats.constraints, get_cb(solver), stats.constraints)
     stats.dual_feas = get_inf_du(solver)
     stats.primal_feas = get_inf_pr(solver)
-    update_z!(get_cb(solver), stats.solution, stats.multipliers, stats.multipliers_L, stats.multipliers_U, get_jacl(solver))
+    fixed_multipliers && update_z!(get_cb(solver), stats.solution, stats.multipliers, stats.multipliers_L, stats.multipliers_U, get_jacl(solver))
     stats.iter = get_cnt(solver).k
     return stats
 end

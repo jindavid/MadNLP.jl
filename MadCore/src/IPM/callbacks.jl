@@ -76,13 +76,28 @@ end
 
 # An evaluation of `callback` (`:obj`, ...) of each instance of the mask `M`, counted in
 # `getfield(cnt, field)` of its counters; its first evaluation must give valid numbers, the
-# columns of `out`, or the instance fails.
+# columns of `out`, or the instance fails. In a batch of several instances whose first
+# evaluation is that of all instances of `M`, as at the start, the numbers of all of them are
+# tested at once (`colmap!`).
 @inline function _count_evaluations!(solver::AbstractMadNLPSolver, M, ::Val{field}, callback::Symbol, out) where {field}
+    first, count = 0, 0
     for b in M
         cnt = get_cnt(solver, b)
         n = getfield(cnt, field) + 1
         setfield!(cnt, field, n)
-        n == 1 && !is_valid(column(out, b)) && fail!(solver, b, InvalidNumberException(callback))
+        first += n == 1
+        count += 1
+    end
+    first == 0 && return
+    if nbatch(out) > 1 && first == count
+        valid = colmap!(BatchVector{Bool}(nbatch(out)), is_valid, M, out)
+        for b in M
+            valid[b] || fail!(solver, b, InvalidNumberException(callback))
+        end
+    else
+        for b in M
+            getfield(get_cnt(solver, b), field) == 1 && !is_valid(column(out, b)) && fail!(solver, b, InvalidNumberException(callback))
+        end
     end
     return
 end

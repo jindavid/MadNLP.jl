@@ -747,8 +747,6 @@ end
     end
 end
 
-_bc(f, args...) = Base.Broadcast.broadcasted(f, args...)
-
 # kktmul! on the columns of the mask `M`
 function _batch_kktmul!(M, w, x, reg, du_diag, l_lower, u_lower, l_diag, u_diag, alpha, beta)
     _assign_columns!(M, MadCore.primal(w), _bc((w, r, x) -> w + alpha * r * x, MadCore.primal(w), reg, MadCore.primal(x)))

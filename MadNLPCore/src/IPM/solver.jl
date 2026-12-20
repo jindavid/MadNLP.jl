@@ -282,9 +282,11 @@ execution_stats(solver, nlp) = MadNLPExecutionStats(instance(solver))
 execution_stats(solver, nlp::NLPModels.AbstractBatchNLPModel) = [MadNLPExecutionStats(instance(solver, b)) for b in allcolumns(solver)]
 update_stats!(stats::MadNLPExecutionStats, solver) = update!(stats, instance(solver))
 function update_stats!(stats::AbstractVector{<:MadNLPExecutionStats}, solver)
+    together = MadCore.updates_z_together(get_cb(solver))
     for b in allcolumns(solver)
-        update!(stats[b], instance(solver, b))
+        update!(stats[b], instance(solver, b); fixed_multipliers = !together)
     end
+    together && MadCore.update_z_together!(get_cb(solver), stats)
     return stats
 end
 

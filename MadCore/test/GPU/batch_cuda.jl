@@ -48,6 +48,14 @@ function NLPM.hess_coord!(s::StackedModels, X::AbstractMatrix, Y::AbstractMatrix
     end
     return H
 end
+function NLPM.jtprod!(s::StackedModels, X::AbstractMatrix, Y::AbstractMatrix, JTV::AbstractMatrix)
+    for (b, m) in enumerate(s.models)
+        v = similar(JTV, s.meta.nvar)
+        NLPM.jtprod!(m, X[:, b], Y[:, b], v)
+        copyto!(view(JTV, :, b), v)
+    end
+    return JTV
+end
 NLPM.jac_structure!(s::StackedModels, rows::AbstractVector, cols::AbstractVector) = NLPM.jac_structure!(first(s.models), rows, cols)
 NLPM.hess_structure!(s::StackedModels, rows::AbstractVector, cols::AbstractVector) = NLPM.hess_structure!(first(s.models), rows, cols)
 
@@ -155,6 +163,37 @@ end
                 @test r.iter == s.iter
                 @test r.counters.restoration_cnt == s.counters.restoration_cnt
                 @test norm(solution(r) - solution(s), Inf) <= 1.0e-8 * max(1, norm(solution(s), Inf))
+            end
+        end
+    end
+end
+
+# A maximization with a fixed variable (as in MadNLP/test/batch_test.jl): a model of the batch API
+# sets the multipliers of the fixed variables of all its instances at once
+function fixed_max_model(x0)
+    m = MadNLPTests.Model()
+    @variable(m, -2 <= x[i = 1:4] <= 2, start = x0[i])
+    MadNLPTests.fix(x[2], 0.7; force = true)
+    @constraint(m, x[1]^2 + x[2] * x[3] + x[4] <= 2.0)
+    @constraint(m, x[1] * x[4] + x[3] == 0.5)
+    @objective(m, Max, x[1] * x[2] - (x[1] - 1)^2 - x[2] * x[3]^2 - (x[4] - 0.3)^4)
+    return NLPModelsJuMP.MathOptNLPModel(m)
+end
+
+@testset "Fixed variables of a model of the batch API on a GPU" begin
+    models = [gpu_model(fixed_max_model(x0)) for x0 in ([0.5, 0.5, 0.5, 0.5], [1.5, 0.0, -1.0, 0.2], [-1.0, 0.0, 1.0, 1.0])]
+    for preset in (MadNLP.ShiftedPreset, MadNLP.CondensedPreset)
+        @testset "$(nameof(preset))" begin
+            options = (; preset, print_level = MadNLP.ERROR)
+            singles = [madnlp(m; options...) for m in models]
+            stacked = madnlp(StackedModels(models); options...)
+            for (r, s) in zip(stacked, singles)
+                @test r.status == s.status == MadNLP.SOLVE_SUCCEEDED
+                @test r.iter == s.iter
+                for f in (:solution, :multipliers, :multipliers_L, :multipliers_U, :constraints)
+                    a, c = Array(getfield(r, f)), Array(getfield(s, f))
+                    @test norm(a - c, Inf) <= 1.0e-8 * max(1, norm(c, Inf))
+                end
             end
         end
     end

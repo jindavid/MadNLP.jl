@@ -764,7 +764,7 @@ function unpack_x!(x_full, cb::SparseCallback{T, VT, VI, NLP, FH}, x) where {T, 
 end
 function unpack_z!(z_full, cb::SparseCallback{T, VT, VI, NLP, FH}, z) where {T, VT, VI, NLP, FH<:MakeParameter}
     free = cb.fixed_handler.free
-    z_full[free] .= z .* (cb.obj_sign / cb.obj_scale[])
+    return _column_rows(z_full, free) .= z .* (cb.obj_sign / cb.obj_scale[])
 end
 
 
@@ -1054,7 +1054,7 @@ function update_x!(fixed_handler::MakeParameter, x::AbstractVector)
     fixed_handler.hash_x[] = idx
     # Update x_full
     free = fixed_handler.free
-    fixed_handler.x_full[free] .= x
+    _column_rows(fixed_handler.x_full, free) .= x
     return
 end
 
@@ -1221,9 +1221,9 @@ function update_z!(cb::AbstractCallback{T, VT, FH}, x, y, zl, zu, jacl) where {T
     NLPModels.grad!(cb.nlp, x, g_full)       # ∇f
     NLPModels.jtprod!(cb.nlp, x, y, jtv)     # ∇cᵀ y
     g_full .+= jtv                           # ∇f + ∇cᵀ y
-    g_fixed = view(g_full, ind_fixed)
-    zl[ind_fixed] .= cb.obj_sign .* max.(zero(T), cb.obj_sign .* g_fixed)
-    zu[ind_fixed] .= cb.obj_sign .* max.(zero(T), .-cb.obj_sign .* g_fixed)
+    g_fixed = _column_rows(g_full, ind_fixed)
+    _column_rows(zl, ind_fixed) .= cb.obj_sign .* max.(zero(T), cb.obj_sign .* g_fixed)
+    _column_rows(zu, ind_fixed) .= cb.obj_sign .* max.(zero(T), .-cb.obj_sign .* g_fixed)
     return
 end
 
