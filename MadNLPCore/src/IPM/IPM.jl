@@ -375,7 +375,9 @@ function build_solver(nlp, nlp1::AbstractNLPModel{T, VT}, options::NamedTuple) w
     jacl = batch_of_instances(VT(undef, n))
     c_trial = batch_of_instances(VT(undef, m))
     y = batch_of_instances(VT(undef, m))
-    c = batch_of_instances(VT(undef, m))
+    # (zero, not undefined: the statistics of an instance that fails before its first evaluation
+    # of the constraints report them)
+    c = batch_of_instances(fill!(VT(undef, m), zero(T)))
     rhs = batch_of_instances(VT(undef, m))
 
     c_slk = view(c, cb1.ind_ineq, :)
