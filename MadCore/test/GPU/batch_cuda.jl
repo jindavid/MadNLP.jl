@@ -1,7 +1,7 @@
 # Batches of several instances on a GPU: each instance against its single solve on the GPU (status
 # and iterations, solutions to 1e-8) and on the CPU, the batch against batches of other
-# compositions (to 1e-8, and bit for bit with the deterministic mode of cuDSS), under
-# ShiftedPreset and CondensedPreset.
+# compositions (to 1e-8, and bit for bit with the deterministic mode of cuDSS), with the uniform
+# batch of cuDSS and with a solver per instance, under ShiftedPreset and CondensedPreset.
 
 import MadNLPTests: NLPModelsJuMP, @variable, @constraint, @objective
 using LinearAlgebra: norm
@@ -23,9 +23,9 @@ gpu_model(model) = MadCore.SparseWrapperModel(CuArray, model)
     cpu_models = [batch_family_model(p) for p in ps]
     models = map(gpu_model, cpu_models)
     solution(r) = Array(r.solution)
-    for preset in (MadNLP.ShiftedPreset, MadNLP.CondensedPreset)
-        @testset "$(nameof(preset))" begin
-            options = (; preset, print_level = MadNLP.ERROR)
+    for preset in (MadNLP.ShiftedPreset, MadNLP.CondensedPreset), uniform in (true, false)
+        @testset "$(nameof(preset)), uniform batch of cuDSS: $uniform" begin
+            options = (; preset, cudss_uniform_batch = uniform, print_level = MadNLP.ERROR)
             singles = [madnlp(m; options...) for m in models]
             hosts = [madnlp(m; preset, print_level = MadNLP.ERROR) for m in cpu_models]
             results = madnlp(models; options...)
@@ -44,16 +44,18 @@ gpu_model(model) = MadCore.SparseWrapperModel(CuArray, model)
                 @test r.iter == results[b].iter
                 @test norm(solution(r) - solution(results[b]), Inf) <= 1.0e-8 * max(1, norm(solution(results[b]), Inf))
             end
-            # and bit for bit with the deterministic mode of cuDSS (cuDSS is not reproducible bit
-            # for bit otherwise)
-            deterministic = (; options..., cudss_deterministic = true)
-            all_ = madnlp(models; deterministic...)
-            others = madnlp(models[[4, 1, 3]]; deterministic...)
-            for (b, r) in zip((4, 1, 3), others)
-                @test r.status == all_[b].status == MadNLP.SOLVE_SUCCEEDED
-                @test r.iter == all_[b].iter
-                @test isequal(solution(r), solution(all_[b]))
-                @test isequal(r.objective, all_[b].objective)
+            # and bit for bit with the deterministic mode of cuDSS, which gives each instance a
+            # solver of its own (cuDSS is not reproducible bit for bit otherwise)
+            if !uniform
+                deterministic = (; options..., cudss_deterministic = true)
+                all_ = madnlp(models; deterministic...)
+                others = madnlp(models[[4, 1, 3]]; deterministic...)
+                for (b, r) in zip((4, 1, 3), others)
+                    @test r.status == all_[b].status == MadNLP.SOLVE_SUCCEEDED
+                    @test r.iter == all_[b].iter
+                    @test isequal(solution(r), solution(all_[b]))
+                    @test isequal(r.objective, all_[b].objective)
+                end
             end
         end
     end

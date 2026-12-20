@@ -377,3 +377,25 @@ end
 _column_broadcast(bc::Base.Broadcast.Broadcasted, b) =
     Base.Broadcast.broadcasted(bc.f, map(a -> _column_broadcast(a, b), bc.args)...)
 _column_broadcast(x, b) = column(x, b)
+
+"""
+    BatchCSC(A, nzval)
+
+The sparse matrices of the instances of a batch, of one sparsity pattern: that of the CSC matrix
+`A`, with the values of instance `b` in column `b` of the matrix `nzval` (`nonzeros`). A linear
+solver that factorizes the matrices of a batch together is built on it.
+"""
+struct BatchCSC{T, MT <: AbstractSparseMatrix{T}, VM <: AbstractMatrix{T}}
+    pattern::MT
+    nzval::VM
+end
+Base.size(A::BatchCSC) = size(A.pattern)
+Base.size(A::BatchCSC, i) = size(A.pattern, i)
+Base.eltype(::BatchCSC{T}) where {T} = T
+Base.copy(A::BatchCSC) = BatchCSC(A.pattern, copy(A.nzval))
+SparseArrays.nnz(A::BatchCSC) = nnz(A.pattern)
+SparseArrays.nonzeros(A::BatchCSC) = A.nzval
+SparseArrays.getcolptr(A::BatchCSC) = getcolptr(A.pattern)
+SparseArrays.rowvals(A::BatchCSC) = rowvals(A.pattern)
+nbatch(A::BatchCSC) = size(A.nzval, 2)
+device_array(A::BatchCSC, v::Vector) = device_array(A.pattern, v)

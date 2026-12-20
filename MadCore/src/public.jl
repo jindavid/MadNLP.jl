@@ -16,7 +16,7 @@ const PUBLIC_NAMES = (
     :AbstractKKTVector, :dual, :dual_lb, :dual_ub, :full, :primal, :primal_dual,
     :PrimalVector, :slack, :UnreducedKKTVector, :variable,
     # Batches
-    :allcolumns, :batch, :BatchMatrix, :BatchVector, :colmap!, :column, :drop!, :foreach_column, :Mask,
+    :allcolumns, :batch, :BatchCSC, :BatchMatrix, :BatchVector, :colmap!, :column, :drop!, :foreach_column, :Mask,
     :mask!, :var"@masked", :nbatch, :similar_batch,
     # Callbacks
     :AbstractCallback, :AbstractEqualityTreatment, :AbstractFixedVariableTreatment,
@@ -34,7 +34,7 @@ const PUBLIC_NAMES = (
     :AbstractIterator, :AbstractLinearSolver, :BUNCHKAUFMAN, :default_options, :EVD,
     :factorize!, :factorize_wrapper!, :inertia, :introduce, :is_supported, :LapackOptions,
     :LDLSolver, :LinearFactorization, :LinearSolverException, :LU, :member, :member_error, :MumpsSolver, :QR,
-    :record_error!,
+    :batch_linear_solver, :BatchMember, :factorizes_batches, :is_batched, :record_error!,
     :RichardsonIterator, :set_block_structure!, :solve_linear_system!, :SolveException,
     # Quasi-Newton
     :AbstractHessian, :AbstractQuasiNewton, :BFGS, :BFGSInitStrategy, :create_quasi_newton,
@@ -50,7 +50,7 @@ const PUBLIC_NAMES = (
     :InvalidNumberException, :MadNLPExecutionStats, :NotEnoughDegreesOfFreedomException,
     :print_ignored_options, :print_init, :print_iter, :print_summary, :reduce_rhs!,
     :reset_bound_dual!, :set_aug_diagonal!, :set_aug_rhs!, :set_initial_bounds!,
-    :set_options!, :solve_kkt!, :solve_refine_wrapper!, :SparseWrapperModel, :SubVector,
+    :set_options!, :solve_kkt!, :solve_kkt_together!, :solves_together, :solve_refine_wrapper!, :SparseWrapperModel, :SubVector,
     :unpack_obj, :update_con_scale_sparse!, :update_x!, :UserCallbackRegular,
     # Status and option values
     :CHOLESKY, :CompactLBFGS, :DEBUG, :DIVERGING_ITERATES, :ERROR,

@@ -188,7 +188,16 @@ function solve_kkt!(
 end
 
 
-function solve_kkt!(kkt::SparseCondensedKKTSystem{T}, w::AbstractKKTVector) where {T}
+function solve_kkt!(kkt::SparseCondensedKKTSystem, w::AbstractKKTVector)
+    wx = condense_rhs!(kkt, w)
+    solve_linear_system!(kkt.linear_solver, wx)
+    expand_solution!(kkt, w, wx)
+    return w
+end
+
+# The right-hand side `wx` of the condensed system, the primal block of `w`: the reduced
+# right-hand side, with the condensed rows added.
+function condense_rhs!(kkt::SparseCondensedKKTSystem{T}, w::AbstractKKTVector) where {T}
 
     (n, m) = size(kkt.jt_csc)
     ns = length(kkt.ind_ineq)
@@ -205,15 +214,7 @@ function solve_kkt!(kkt::SparseCondensedKKTSystem{T}, w::AbstractKKTVector) wher
         kkt.buffer .= kkt.diag_buffer .* (wz .+ ws ./ Σs)
 
         mul!(wx, kkt.jt_csc, kkt.buffer, one(T), one(T))
-        solve_linear_system!(kkt.linear_solver, wx)
-
-        mul!(kkt.buffer2, kkt.jt_csc', wx) # TODO: investigate why directly using wz here is causing an error
-
-        wz .= .- kkt.buffer .+ kkt.diag_buffer .* kkt.buffer2
-        ws .= (ws .+ wz) ./ Σs
-
-        finish_aug_solve!(kkt, w)
-        return w
+        return wx
     end
 
     # folded right-hand side r = wz + ws / Σs of an inequality row, wz of an equality row; the
@@ -222,7 +223,28 @@ function solve_kkt!(kkt::SparseCondensedKKTSystem{T}, w::AbstractKKTVector) wher
     view(kkt.buffer, kkt.ind_ineq) .+= ws ./ Σs
     kkt.buffer3 .= kkt.diag_buffer .* kkt.buffer
     mul!(wx, kkt.jt_csc, kkt.buffer3, one(T), one(T))
-    solve_linear_system!(kkt.linear_solver, wx)
+    return wx
+end
+
+# The solution of the KKT system in `w`, from the solution `wx` of the condensed system
+function expand_solution!(kkt::SparseCondensedKKTSystem, w::AbstractKKTVector, wx)
+
+    (n, m) = size(kkt.jt_csc)
+    ns = length(kkt.ind_ineq)
+
+    ws = view(full(w), (n + 1):(n + ns))
+    wz = view(full(w), (n + ns + 1):(n + ns + m))
+    Σs = view(kkt.pr_diag, (n + 1):(n + ns))
+
+    if ns == m
+        mul!(kkt.buffer2, kkt.jt_csc', wx) # TODO: investigate why directly using wz here is causing an error
+
+        wz .= .- kkt.buffer .+ kkt.diag_buffer .* kkt.buffer2
+        ws .= (ws .+ wz) ./ Σs
+
+        finish_aug_solve!(kkt, w)
+        return w
+    end
 
     # the multipliers of the condensed rows, then the slacks
     mul!(kkt.buffer2, kkt.jt_csc', wx)

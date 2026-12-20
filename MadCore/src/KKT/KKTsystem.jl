@@ -337,10 +337,15 @@ array that is a part of another one, such as the diagonal in the values of the a
 matrix, is the same part of its column), its structure is that of `kkt`, its equality shift its
 own, and its linear solver `linear_solver(A, n_primal)`, of its matrix `A` with `n_primal` rows
 in the primal block. The arrays are those of `kkt`: CPU or GPU arrays.
+
+With `together = true`, a KKT system whose solve has a form for a batch
+([`solves_together`](@ref)) has one linear solver for all instances instead,
+`linear_solver(A, n_primal)` of the matrices `A` of the instances (a [`BatchCSC`](@ref)), which
+factorizes and solves them together; the linear solver of instance `b` is its member `b`.
 """
-batch(kkt::AbstractKKTSystem, B::Integer, linear_solver) =
+batch(kkt::AbstractKKTSystem, B::Integer, linear_solver; together::Bool = false) =
     B == 1 ? batch(kkt) : throw(ArgumentError("$(nameof(typeof(kkt))) has no batch of several instances"))
-function batch(kkt::K, B::Integer, linear_solver) where {K <: SparseBatchKKTSystem}
+function batch(kkt::K, B::Integer, linear_solver; together::Bool = false) where {K <: SparseBatchKKTSystem}
     B == 1 && return batch(kkt)
     kkt.cols === nothing || throw(ArgumentError("batch takes the KKT system of one instance"))
     kkt.quasi_newton isa ExactHessian || throw(ArgumentError("a batch of several instances needs the exact Hessian"))
@@ -363,10 +368,17 @@ function batch(kkt::K, B::Integer, linear_solver) where {K <: SparseBatchKKTSyst
     relocate(f::SparseMatrixCOO, b) = SparseMatrixCOO(f.m, f.n, f.I, f.J, relocate(f.V, b))
     relocate(f::AbstractSparseMatrix, b) = _get_sparse_csc(size(f), getcolptr(f), rowvals(f), relocate(nonzeros(f), b))
     relocate(f::EqualityShift, b) = deepcopy(f)
+    # the linear solver of all instances, of the matrices whose values are the columns of a
+    # matrix of the batch
+    batch_solver = if together && solves_together(kkt)
+        aug = getfield(kkt, :aug_com)
+        batch_linear_solver(linear_solver(BatchCSC(relocate(aug, 1), store[first(place(nonzeros(aug)))]), n_primal))
+    end
     cols = map(1:B) do b
         # (an inference barrier: a field of a varying index is a union of many types)
         fields = Any[relocate(Base.inferencebarrier(getfield(kkt, i)), b) for i in 1:fieldcount(K)]
-        fields[Base.fieldindex(K, :linear_solver)] = LinearSolverBarrier(linear_solver(fields[Base.fieldindex(K, :aug_com)], n_primal))
+        fields[Base.fieldindex(K, :linear_solver)] = batch_solver === nothing ?
+            LinearSolverBarrier(linear_solver(fields[Base.fieldindex(K, :aug_com)], n_primal)) : member(batch_solver, b)
         fields[Base.fieldindex(K, :cols)] = nothing
         K(fields...)
     end
@@ -378,7 +390,7 @@ function batch(kkt::K, B::Integer, linear_solver) where {K <: SparseBatchKKTSyst
         if name === :cols
             (; systems = cols, storage = map(r -> store[r], roots))
         elseif name === :linear_solver
-            LinearSolverBarrier([c.linear_solver for c in cols])
+            batch_solver === nothing ? LinearSolverBarrier([c.linear_solver for c in cols]) : batch_solver
         elseif f isa VT
             r, offset = place(f)
             BatchMatrix(_rows(store[r], (offset + 1):(offset + length(f))), [getfield(c, i) for c in cols])
@@ -423,6 +435,7 @@ _vector_type(::AbstractKKTSystem{T, VT}) where {T, VT} = VT
 # of `w`, so that its code has no such handler.)
 function solve_kkt!(kkt::AbstractKKTSystem, w::AbstractKKTVector, M)
     nbatch(w) == 1 && return (foreach_column(solve_kkt!, M, kkt, w); w)
+    is_batched(kkt.linear_solver) && return solve_kkt_together!(kkt, w, M)
     for b in M
         kkt_b = column(kkt, b)
         try
@@ -439,3 +452,41 @@ jtprod!(y, kkt::AbstractKKTSystem, x, M) = (foreach_column(jtprod!, M, y, kkt, x
 build_kkt!(kkt::AbstractKKTSystem, M) = foreach_column(build_kkt!, M, kkt)
 compress_jacobian!(kkt::AbstractKKTSystem, M) = foreach_column(compress_jacobian!, M, kkt)
 compress_hessian!(kkt::AbstractKKTSystem, M) = foreach_column(compress_hessian!, M, kkt)
+
+"""
+    solves_together(kkt::AbstractKKTSystem)
+
+Whether the KKT system `kkt` has a solve of the instances of a batch with one linear solver
+for all of them, [`solve_kkt_together!`](@ref): the right-hand sides of the instances are
+reduced, solved together, and the solutions completed.
+"""
+solves_together(::AbstractKKTSystem) = false
+solves_together(::Union{SparseKKTSystem, SparseCondensedKKTSystem}) = true
+
+"""
+    solve_kkt_together!(kkt, w, M)
+
+Solve the KKT systems of the instances of the mask `M` of the batch `kkt` with the linear solver
+of all instances: the operations of `solve_kkt!` of one instance before and after its linear
+solve, on each instance, and one solve of the linear systems of the instances together. An
+instance whose solve fails (its `member_error`) keeps its right-hand side as it was reduced.
+"""
+function solve_kkt_together!(kkt::AbstractReducedKKTSystem, w::AbstractKKTVector, M)
+    foreach_column(reduce_rhs!, M, kkt, w)
+    solve!(kkt.linear_solver, _rows(full(w).data, 1:size(primal_dual(w), 1)), M)
+    for b in M
+        member_error(kkt.linear_solver, b) === nothing && finish_aug_solve!(column(kkt, b), column(w, b))
+    end
+    return w
+end
+function solve_kkt_together!(kkt::SparseCondensedKKTSystem, w::AbstractKKTVector, M)
+    foreach_column(condense_rhs!, M, kkt, w)
+    solve!(kkt.linear_solver, _rows(full(w).data, 1:size(kkt.hess_com, 1)), M)
+    for b in M
+        if member_error(kkt.linear_solver, b) === nothing
+            kkt_b, w_b = column(kkt, b), column(w, b)
+            expand_solution!(kkt_b, w_b, _madnlp_unsafe_wrap(full(w_b), size(kkt.hess_com, 1)))
+        end
+    end
+    return w
+end

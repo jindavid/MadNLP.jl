@@ -45,6 +45,14 @@ MadCore.@kwdef mutable struct CudssSolverOptions <: MadCore.AbstractOptions
     cudss_deterministic::Bool = false
     cudss_device_indices::Vector{Cint} = Cint[]
     cudss_asynchronous::Bool = true
+    # in a batch of several instances, factorize and solve the matrices of the instances together,
+    # in the uniform batch mode of cuDSS; false gives each instance a solver of its own, as does
+    # cudss_deterministic (cuDSS has no deterministic mode for uniform batches)
+    cudss_uniform_batch::Bool = true
+    # the sizes of the primal and dual blocks of the KKT matrix, set by the KKT system
+    # (MadCore.set_block_structure!): the inertia that an LDLᵀ factorization should have
+    n_primal::Int = -1
+    n_dual::Int = -1
 end
 
 function set_cudss_options!(solver::CUDSS.CudssSolver, opt::CudssSolverOptions)
@@ -257,6 +265,208 @@ MadCore.is_supported(::Type{CUDSSState}, ::Type{Float32}) = true
 MadCore.is_supported(::Type{CUDSSState}, ::Type{Float64}) = true
 MadCore.introduce(M::CUDSSState) = "cuDSS v$(CUDSS.version())"
 MadCore.is_async(M::CUDSSState) = M.opt.cudss_asynchronous
+
+#=
+    The uniform batch of cuDSS
+
+The matrices of the instances of a batch, of one sparsity pattern (`MadCore.BatchCSC`), are the
+matrices of a uniform batch of cuDSS ("ubatch_size"). A factorization or a solve of the instances
+of a mask is one call of cuDSS, which its mask ("ubatch_mask") restricts to their matrices.
+cuDSS 1.0, as measured on the batch stack (CUDSS.jl 1.0.0): the calls leave the factors and the
+solutions of the other matrices as they are; "info" is one number for the matrices of a call,
+nonzero if one of them failed, and "inertia" the sum of their inertias; a Cholesky
+factorization that fails leaves the factors of none of the matrices of its call usable. The
+result of a call of several members tells that of each member if it is the expected one for each:
+Cholesky factorizations that succeeded; LDLᵀ factorizations that succeeded and whose inertias
+add up to `k` times the inertia (n_primal, 0, n_dual) of a KKT matrix, which no member can exceed
+(a KKT matrix [W Jᵀ; J -D] with D positive semidefinite has at most n_primal positive
+eigenvalues, and with n_primal of them at most n_dual negative ones). Otherwise the members are
+factorized again in halves, down to single members, whose call reads their own result.
+=#
+mutable struct CUDSSBatchState{T, M <: CuMatrix{T}} <: MadCore.AbstractLinearSolver{T}
+    inner::CUDSS.CudssSolver{T}
+    values::M                       # the values of the matrices, a column per instance
+    x_gpu::CUDSS.CudssMatrix{T}
+    b_gpu::CUDSS.CudssMatrix{T}
+    rhs::M                          # the right-hand sides and solutions of a solve
+    mask::Vector{Cint}              # the mask cuDSS holds
+    analyzed::Bool
+    # the last factorization of each member: whether it succeeded, and its numbers of positive
+    # and negative pivots
+    factorized::Vector{Bool}
+    num_pos::Vector{Int}
+    num_neg::Vector{Int}
+    # the work list of a search: members, whether they hold one without the expected result,
+    # whether they are the first half of a group
+    groups::Vector{Tuple{Vector{Int}, Bool, Bool}}
+    opt::CudssSolverOptions
+    logger::MadCore.MadNLPLogger
+end
+
+function MadCore.create_linear_solver(
+        ::Type{MadCore.CUDSSSolver}, A::MadCore.BatchCSC{T, <:cuSPARSE.CuSparseMatrixCSC{T, Cint}};
+        opt = CudssSolverOptions(), logger = MadCore.MadNLPLogger(),
+    ) where {T}
+    opt.cudss_algorithm in (MadCore.CHOLESKY, MadCore.LDL) ||
+        error(logger, "The uniform batch of cuDSS factorizes with cudss_algorithm = CHOLESKY or LDL.")
+    n, B = size(A, 1), MadCore.nbatch(A)
+    pattern, values = A.pattern, nonzeros(A)
+    # as CUDSSState: the lower triangle by columns is the upper triangle by rows
+    inner = CUDSS.CudssSolver(pattern.colPtr, pattern.rowVal, values, opt.cudss_algorithm == MadCore.CHOLESKY ? "SPD" : "S", 'U')
+    set_cudss_options!(inner, opt)
+    set_batch_defaults!(inner, opt, n)
+    set_user_perm!(inner, opt.cudss_user_perm)
+    CUDSS.cudss_set(inner, "ubatch_size", B)
+    CUDSS.cudss_set(inner, "ubatch_mask", ones(Cint, B))
+    return CUDSSBatchState(
+        inner, values, CUDSS.CudssMatrix(T, n; nbatch = B), CUDSS.CudssMatrix(T, n; nbatch = B), similar(values, n, B),
+        ones(Cint, B), false, fill(false, B), zeros(Int, B), zeros(Int, B), Tuple{Vector{Int}, Bool, Bool}[], opt, logger,
+    )
+end
+MadCore.factorizes_batches(::Type{MadCore.CUDSSSolver}, opt::CudssSolverOptions) =
+    opt.cudss_uniform_batch && !opt.cudss_deterministic
+
+# Where the options leave the choice to cuDSS, the configuration measured as the fastest for
+# uniform batches of condensed KKT matrices of AC optimal power flow (n from 1053 to 25086, 64 to
+# 1024 matrices, A100 and B200, on the batch stack): the Cholesky factorization "algo1" (1.5-2.3x
+# faster than the default), and nested dissection down to leaves of about 4 rows, at most cuDSS's
+# 10 levels (8 levels instead of 10 solve 1.8x and factorize 1.5x faster for n = 1053).
+function set_batch_defaults!(inner::CUDSS.CudssSolver, opt::CudssSolverOptions, n::Integer)
+    if opt.cudss_algorithm == MadCore.CHOLESKY && opt.cudss_factorization_alg == "default"
+        CUDSS.cudss_set(inner, "factorization_alg", "algo1")
+    end
+    if opt.cudss_reordering_alg == "default" && opt.cudss_user_perm === nothing
+        CUDSS.cudss_set(inner, "nd_nlevels", clamp(floor(Int, log2(max(n, 1) / 4)), 2, 10))
+    end
+    return
+end
+
+MadCore.nbatch(S::CUDSSBatchState) = length(S.factorized)
+
+# The mask of cuDSS: the members `members`
+function set_mask!(S::CUDSSBatchState, members)
+    mask = zeros(Cint, length(S.mask))
+    for b in members
+        mask[b] = Cint(1)
+    end
+    mask == S.mask && return
+    CUDSS.cudss_set(S.inner, "ubatch_mask", mask)
+    copyto!(S.mask, mask)
+    return
+end
+
+# The analysis, at the first factorization: for it, the members other than those of `M` take the
+# values of the first of `M`, as they may have none yet.
+function analyze_batch!(S::CUDSSBatchState, M)
+    S.analyzed && return
+    b1 = first(M)
+    others = [b for b in 1:MadCore.nbatch(S) if !(b in M)]
+    saved = isempty(others) ? nothing : copy(S.values)
+    foreach(b -> copyto!(view(S.values, :, b), view(S.values, :, b1)), others)
+    set_mask!(S, 1:MadCore.nbatch(S))
+    CUDSS.cudss("analysis", S.inner, S.x_gpu, S.b_gpu; asynchronous = S.opt.cudss_asynchronous)
+    CUDSS.cudss("factorization", S.inner, S.x_gpu, S.b_gpu; asynchronous = S.opt.cudss_asynchronous)
+    saved === nothing || foreach(b -> copyto!(view(S.values, :, b), view(saved, :, b)), others)
+    S.analyzed = true
+    return
+end
+
+# One factorization call for the members `g`: "info" and, for LDLᵀ, the sums of the numbers of
+# positive and negative pivots
+function factorize_call!(S::CUDSSBatchState, g)
+    set_mask!(S, g)
+    CUDSS.cudss_set(S.inner, "info", 0)
+    # as CUDSSState: the refactorization keeps the pivot sequence, the factorization pivots again
+    phase = S.inner.fresh_factorization || !S.opt.cudss_refactorization ? "factorization" : "refactorization"
+    CUDSS.cudss(phase, S.inner, S.x_gpu, S.b_gpu; asynchronous = S.opt.cudss_asynchronous)
+    info = CUDSS.cudss_get(S.inner, "info")
+    info == 0 && S.opt.cudss_algorithm == MadCore.LDL || return (info, 0, 0)
+    num_pos, num_neg = CUDSS.cudss_get(S.inner, "inertia")
+    return (info, Int(num_pos), Int(num_neg))
+end
+
+# Whether the result of a call for `k` members is the expected one for each
+function expected(S::CUDSSBatchState, k, (info, num_pos, num_neg))
+    info == 0 || return false
+    S.opt.cudss_algorithm == MadCore.CHOLESKY && return true
+    return S.opt.n_primal >= 0 && S.opt.n_dual >= 0 && num_pos == k * S.opt.n_primal && num_neg == k * S.opt.n_dual
+end
+
+function record!(S::CUDSSBatchState, g, (info, num_pos, num_neg))
+    for b in g
+        S.factorized[b] = info == 0
+        # one member alone has its own numbers; members of a call with the expected result, those of a KKT matrix
+        S.num_pos[b], S.num_neg[b] = length(g) == 1 ? (num_pos, num_neg) : (S.opt.n_primal, S.opt.n_dual)
+    end
+    return
+end
+
+# The members of the mask `M` in one call; if its result does not tell that of each member, a
+# search: a group of members without the expected result is factorized in halves, the first half
+# first. If the first half has the expected result, a member without it is in the second half,
+# which is then split without a call of its own. Each member keeps the factors of its last call,
+# which had the expected result or was of that member alone; a member known to fail a Cholesky
+# factorization takes no call alone.
+function MadCore.factorize!(S::CUDSSBatchState, M)
+    isempty(M) && return S
+    analyze_batch!(S, M)
+    groups = empty!(S.groups)
+    push!(groups, (collect(M), false, false))
+    while !isempty(groups)
+        g, other, first_half = pop!(groups)
+        if other && length(g) > 1
+            push_halves!(groups, g)
+        elseif other && S.opt.cudss_algorithm == MadCore.CHOLESKY
+            record!(S, g, (Cint(1), 0, 0))
+        else
+            result = factorize_call!(S, g)
+            if expected(S, length(g), result) || length(g) == 1
+                record!(S, g, result)
+                # the second half of its group holds a member without the expected result
+                first_half && expected(S, length(g), result) && (groups[end] = (groups[end][1], true, false))
+            else
+                push_halves!(groups, g)
+            end
+        end
+    end
+    return S
+end
+
+function push_halves!(groups, g)
+    h = length(g) ÷ 2
+    push!(groups, (g[(h + 1):end], false, false))
+    push!(groups, (g[1:h], false, true))
+    return
+end
+
+# The columns `b` of `X` (n × B) for `b` in `M`, of the members factorized
+function MadCore.solve!(S::CUDSSBatchState{T}, X::AbstractMatrix{T}, M) where {T}
+    copyto!(S.rhs, X)
+    # as after a failed factorization of CUDSSState, a member that is not factorized keeps its right-hand side
+    set_mask!(S, (b for b in M if S.factorized[b]))
+    CUDSS.cudss_update(S.b_gpu, S.rhs)
+    CUDSS.cudss_update(S.x_gpu, S.rhs)
+    CUDSS.cudss("solve", S.inner, S.x_gpu, S.b_gpu; asynchronous = S.opt.cudss_asynchronous)
+    MadCore.@masked M X .= S.rhs
+    return X
+end
+
+MadCore.is_factorized(S::CUDSSBatchState, b) = S.factorized[b]
+MadCore.improve!(::CUDSSBatchState, b) = false
+MadCore.is_inertia(::CUDSSBatchState) = true
+# as CUDSSState: a dummy inertia if the factorization failed
+function MadCore.inertia(S::CUDSSBatchState, b)
+    n = size(S.rhs, 1)
+    if S.opt.cudss_algorithm == MadCore.CHOLESKY
+        return S.factorized[b] ? (n, 0, 0) : (n - 2, 1, 1)
+    end
+    S.factorized[b] || return (0, 1, n)
+    k, l = S.num_pos[b], S.num_neg[b]
+    @assert 0 ≤ k + l ≤ n
+    return (k, n - k - l, l)
+end
+MadCore.introduce(::CUDSSBatchState) = "cuDSS v$(CUDSS.version()), uniform batch"
+MadCore.is_async(S::CUDSSBatchState) = S.opt.cudss_asynchronous
 
 # cuDSS on the condensed system, under any preset: Cholesky of the positive definite matrix, without
 # pivoting or matching (a failed factorization reports a wrong inertia, on which the solver retries

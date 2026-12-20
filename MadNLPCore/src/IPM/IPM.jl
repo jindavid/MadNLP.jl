@@ -246,7 +246,7 @@ as the solver of one model.
 
 A batch of several instances needs a sparse KKT system with the exact Hessian; its arrays are
 those of the models, CPU or GPU arrays. On a GPU, the operations of the instances run as one
-kernel for all of them. An
+kernel for all of them, and cuDSS factorizes their matrices together (`cudss_uniform_batch`). An
 exception of the model or of the linear solver of an instance ends that instance with its
 status, whatever `rethrow_error`, and the other instances run on. Its log has a line per sweep
 at the `INFO` level, the iteration lines of the instances at the `DEBUG` level, and a line per
@@ -327,12 +327,17 @@ function build_solver(nlp, nlp1::AbstractNLPModel{T, VT}, options::NamedTuple) w
         qn_options=ipm_opt.quasi_newton_options,
         kkt_options...,
     )
-    # in a batch of several instances, the linear solver of each instance, as the KKT system builds it
+    # in a batch of several instances, the linear solver of each instance, as the KKT system builds
+    # it, or of all instances if the linear solver factorizes their matrices together
     member_solver(A, n_primal) = create_kkt_linear_solver(
         ipm_opt.linear_solver, A, n_primal; opt = options.linear_solver,
         (k => v for (k, v) in pairs(kkt_options) if k in (:kkt_scaler, :primal_shift, :dual_shift, :kkt_ordering))...,
     )
-    kkt = cb isa BatchCallback ? batch(kkt, B, member_solver) : batch(kkt)
+    kkt = if B > 1
+        batch(kkt, B, member_solver; together = factorizes_batches(ipm_opt.linear_solver, options.linear_solver))
+    else
+        batch(kkt)
+    end
 
     # the counters of each instance
     icnt = BatchVector(B == 1 ? [cnt] : [MadNLPCounters(start_time = cnt.start_time) for _ in 1:B])

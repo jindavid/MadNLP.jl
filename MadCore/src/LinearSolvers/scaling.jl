@@ -76,11 +76,13 @@ function ScaledShiftedSolver(
     S = sparse(vcat(rows, cols[off]), vcat(cols, rows[off]), vcat(1:length(rows), findall(off)), n, n)
     Ti = eltype(rowvals(A))
     dv(v) = device_array(A, v)
+    # the values of each instance: for the matrices of a batch, a column per instance
+    di(v) = _per_instance(A, dv(v))
     fac = copy(A)
     inner = _create_ordered_solver(linear_solver, fac, kkt_ordering; opt, logger)
     return ScaledShiftedSolver(
         A, fac, inner, kkt_scaler, T(primal_shift), T(dual_shift), n_primal,
-        dv(ones(T, n)), dv(ones(T, n)), dv(zeros(T, nnz(S))), dv(Ti.(nonzeros(S))), dv(Ti.(S.colptr)),
+        di(ones(T, n)), di(ones(T, n)), di(zeros(T, nnz(S))), dv(Ti.(nonzeros(S))), dv(Ti.(S.colptr)),
         dv(Ti.(S.rowval)), dv(Ti.(findall(>(SCALING_LONG_COLUMN), diff(S.colptr)))), dv(Ti.(rows)), dv(Ti.(cols)), dv(Ti.(adiag)), logger,
     )
 end
@@ -104,7 +106,7 @@ function scaling_sweep!(dnew::Vector, d, colptr, rowval, absnz, long_cols)
 end
 
 function update_scaling!(M::ScaledShiftedSolver{T}, ::JacobiScaler) where {T}
-    a = view(nonzeros(M.A), M.adiag)
+    a = _entries(nonzeros(M.A), M.adiag)
     M.d .= ifelse.(a .== 0, one(T), one(T) ./ sqrt.(abs.(a)))
     return
 end
@@ -113,7 +115,7 @@ function update_scaling!(M::ScaledShiftedSolver{T}, scaler::AbstractScaler) wher
     fill!(M.d, one(T))
     sweeps = scaler_sweeps(scaler)
     sweeps > 0 || return
-    M.absnz .= abs.(view(nonzeros(M.A), M.fmap))
+    M.absnz .= abs.(_entries(nonzeros(M.A), M.fmap))
     for _ in 1:sweeps
         scaling_sweep!(M.dnew, M.d, M.fcolptr, M.frow, M.absnz, M.long_cols)
         M.d, M.dnew = M.dnew, M.d
@@ -121,12 +123,18 @@ function update_scaling!(M::ScaledShiftedSolver{T}, scaler::AbstractScaler) wher
     return
 end
 
-function factorize!(M::ScaledShiftedSolver{T}) where {T}
+# The scaled and shifted matrix `fac`, from `A` and the new scaling.
+function scale_and_shift!(M::ScaledShiftedSolver)
     update_scaling!(M, M.scaler)
-    nonzeros(M.fac) .= nonzeros(M.A) .* view(M.d, M.arow) .* view(M.d, M.acol)
+    nonzeros(M.fac) .= nonzeros(M.A) .* _entries(M.d, M.arow) .* _entries(M.d, M.acol)
     np = M.n_primal
-    iszero(M.primal_shift) || (view(nonzeros(M.fac), view(M.adiag, 1:np)) .+= M.primal_shift)
-    iszero(M.dual_shift) || (view(nonzeros(M.fac), view(M.adiag, (np + 1):length(M.adiag))) .-= M.dual_shift)
+    iszero(M.primal_shift) || (_entries(nonzeros(M.fac), view(M.adiag, 1:np)) .+= M.primal_shift)
+    iszero(M.dual_shift) || (_entries(nonzeros(M.fac), view(M.adiag, (np + 1):length(M.adiag))) .-= M.dual_shift)
+    return
+end
+
+function factorize!(M::ScaledShiftedSolver)
+    scale_and_shift!(M)
     factorize!(M.inner)
     return M
 end
@@ -138,6 +146,34 @@ function solve_linear_system!(M::ScaledShiftedSolver, b::AbstractVector)
     b .*= M.d
     return b
 end
+
+#=
+    The matrices of a batch (`A` a `BatchCSC`): the scaling of each instance in a column of `d`,
+    the scaled and shifted matrices `fac` factorized together by the batch solver `inner`.
+=#
+_per_instance(A, v) = v
+_per_instance(A::BatchCSC, v) = repeat(v, 1, nbatch(A))
+# the entries `i` of a vector, or of each column of a matrix
+_entries(v::AbstractVector, i) = view(v, i)
+_entries(V::AbstractMatrix, i) = view(V, i, :)
+
+nbatch(M::ScaledShiftedSolver) = nbatch(M.A)
+# all instances are scaled; those of the mask `mask` factorized
+function factorize!(M::ScaledShiftedSolver{T, <:BatchCSC}, mask) where {T}
+    scale_and_shift!(M)
+    factorize!(M.inner, mask)
+    return M
+end
+# the columns `b` of `X` (k × B) for `b` in `mask`
+function solve!(M::ScaledShiftedSolver{T, <:BatchCSC}, X::AbstractMatrix, mask) where {T}
+    @masked mask X .*= M.d
+    solve!(M.inner, X, mask)
+    @masked mask X .*= M.d
+    return X
+end
+inertia(M::ScaledShiftedSolver{T, <:BatchCSC}, b) where {T} = inertia(M.inner, b)
+is_factorized(M::ScaledShiftedSolver{T, <:BatchCSC}, b) where {T} = is_factorized(M.inner, b)
+improve!(M::ScaledShiftedSolver{T, <:BatchCSC}, b) where {T} = improve!(M.inner, b)
 
 is_inertia(M::ScaledShiftedSolver) = is_inertia(M.inner)
 inertia(M::ScaledShiftedSolver) = inertia(M.inner)

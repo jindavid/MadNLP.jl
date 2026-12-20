@@ -221,12 +221,14 @@ struct LinearSolverBarrier{T} <: AbstractLinearSolver{T}
     wrapped::AbstractLinearSolver{T}
     counters::Base.RefValue{Union{Nothing, MadNLPCounters}}
     # The linear solvers of the instances of a batch of several instances, each the barrier of
-    # one solver; empty for one solver. `wrapped` is then that of member 1.
+    # one solver; empty for one solver. `wrapped` is then that of member 1, or, if `batched`,
+    # the linear solver of all instances, whose members are its `BatchMember`s.
     members::Vector{LinearSolverBarrier{T}}
     error::Base.RefValue{Any} # the exception of a member, see member_error
+    batched::Bool
 end
 LinearSolverBarrier(s::AbstractLinearSolver{T}) where {T} =
-    LinearSolverBarrier{T}(s, Ref{Union{Nothing, MadNLPCounters}}(nothing), LinearSolverBarrier{T}[], Ref{Any}(nothing))
+    LinearSolverBarrier{T}(s, Ref{Union{Nothing, MadNLPCounters}}(nothing), LinearSolverBarrier{T}[], Ref{Any}(nothing), false)
 LinearSolverBarrier(s::LinearSolverBarrier) = s
 """
     LinearSolverBarrier(members::Vector{LinearSolverBarrier{T}})
@@ -237,7 +239,60 @@ the KKT system of its instance, is caught and kept ([`member_error`](@ref)): it 
 instance.
 """
 LinearSolverBarrier(members::Vector{LinearSolverBarrier{T}}) where {T} =
-    LinearSolverBarrier{T}(first(members).wrapped, Ref{Union{Nothing, MadNLPCounters}}(nothing), members, Ref{Any}(nothing))
+    LinearSolverBarrier{T}(first(members).wrapped, Ref{Union{Nothing, MadNLPCounters}}(nothing), members, Ref{Any}(nothing), false)
+
+"""
+    batch_linear_solver(s::AbstractLinearSolver)
+
+The barrier of the linear solver `s` of all instances of a batch, which factorizes
+([`factorize!`](@ref)`(s, M)`) and solves ([`solve!`](@ref)`(s, X, M)`) the matrices of the
+instances of a mask together, `X` a matrix with a column per instance. Its member `b` is
+`BatchMember(s, b)`, with the result of instance `b`. An exception of `s` ends the instances of
+its call.
+"""
+function batch_linear_solver(s::AbstractLinearSolver{T}) where {T}
+    members = [LinearSolverBarrier(BatchMember(s, b)) for b in 1:nbatch(s)]
+    return LinearSolverBarrier{T}(s, Ref{Union{Nothing, MadNLPCounters}}(nothing), members, Ref{Any}(nothing), true)
+end
+
+"""
+    BatchMember(ls, b)
+
+Member `b` of the linear solver `ls` of the instances of a batch: its status and inertia are
+those of instance `b` in the last factorization of `ls` that took it ([`is_factorized`](@ref)`(ls, b)`,
+[`inertia`](@ref)`(ls, b)`). It factorizes and solves within `ls` only.
+"""
+struct BatchMember{T, LS <: AbstractLinearSolver{T}} <: AbstractLinearSolver{T}
+    batch::LS
+    b::Int
+end
+is_factorized(m::BatchMember) = is_factorized(m.batch, m.b)
+inertia(m::BatchMember) = inertia(m.batch, m.b)
+improve!(m::BatchMember) = improve!(m.batch, m.b)
+is_inertia(m::BatchMember) = is_inertia(m.batch)
+introduce(m::BatchMember) = introduce(m.batch)
+is_async(m::BatchMember) = is_async(m.batch)
+factorize!(m::BatchMember) = throw(ArgumentError("a member of the linear solver of a batch is factorized by factorize!(ls, M)"))
+solve_linear_system!(m::BatchMember, x::AbstractVector) =
+    throw(ArgumentError("a member of the linear solver of a batch solves by solve!(ls, X, M)"))
+
+"""
+    is_batched(ls)
+
+Whether `ls` is the barrier of a linear solver of all instances of a batch
+([`batch_linear_solver`](@ref)).
+"""
+is_batched(ls) = false
+is_batched(s::LinearSolverBarrier) = getfield(s, :batched)
+
+"""
+    factorizes_batches(linear_solver::Type, opt)
+
+Whether the linear solver `linear_solver` with the options `opt` factorizes the matrices of the
+instances of a batch together: its `create_linear_solver` takes a [`BatchCSC`](@ref). The default
+is `false`: each instance has a linear solver of its own.
+"""
+factorizes_batches(linear_solver, opt) = false
 
 Base.getproperty(s::LinearSolverBarrier, name::Symbol) =
     name === :wrapped ? getfield(s, :wrapped) : getproperty(getfield(s, :wrapped), name)
@@ -255,6 +310,17 @@ function factorize!(s::LinearSolverBarrier, M)
         end
         return s
     end
+    if is_batched(s)
+        for b in M
+            getfield(_members(s)[b], :error)[] = nothing
+        end
+        try
+            Base.invokelatest(factorize!, s.wrapped, M)
+        catch e
+            foreach(b -> record_error!(_members(s)[b], e), M)
+        end
+        return s
+    end
     for b in M
         m = _members(s)[b]
         getfield(m, :error)[] = nothing
@@ -265,6 +331,22 @@ function factorize!(s::LinearSolverBarrier, M)
         end
     end
     return s
+end
+
+# The solves of the linear solver of all instances: counted for each instance, an exception kept
+# by the members of the mask
+function solve!(s::LinearSolverBarrier, X, M)
+    is_batched(s) || return invoke(solve!, Tuple{AbstractLinearSolver, Any, Any}, s, X, M)
+    for b in M
+        cnt = getfield(_members(s)[b], :counters)[]
+        cnt === nothing || (cnt.triangular_solve_cnt += 1)
+    end
+    try
+        Base.invokelatest(solve!, s.wrapped, X, M)
+    catch e
+        foreach(b -> record_error!(_members(s)[b], e), M)
+    end
+    return X
 end
 
 """
