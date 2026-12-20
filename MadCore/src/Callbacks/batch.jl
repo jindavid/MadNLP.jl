@@ -275,7 +275,7 @@ end
 # all variables with the fixed ones, of which the callbacks of the instances keep no copy.
 _full_point(E::BatchEvaluation, cb, X) = E.x_full === nothing ? X.data : _full_point!(E, cb, X)
 function _full_point!(E::BatchEvaluation, cb, X)
-    view(E.x_full.data, E.free.variables, :) .= X.data
+    _rows(E.x_full.data, E.free.variables) .= X.data
     for b in 1:nbatch(cb)
         column(cb, b).fixed_handler.hash_x[] = NaN
     end

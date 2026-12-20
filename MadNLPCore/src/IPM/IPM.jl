@@ -197,7 +197,11 @@ end
 @inline Base.getproperty(v::InstanceView, name::Symbol) =
     _instance_field(getfield(v, :solver), name, getfield(v, :b))
 @inline _instance_field(solver::MadNLPSolver, name::Symbol, b) =
-    name === :cnt ? solver.icnt[b] : column(getfield(solver, name), b)
+    name === :cnt ? solver.icnt[b] : name === :nlp ? _instance_nlp(solver.cb, solver.nlp, b) : column(getfield(solver, name), b)
+# The model of instance `b`: in a batch of several instances, that of its callback, which the
+# batch builds once (the model of an instance of a batch model is built from the batch)
+_instance_nlp(cb::MadCore.BatchCallback, nlp, b) = column(cb, b).nlp
+_instance_nlp(cb, nlp, b) = column(nlp, b)
 Base.propertynames(v::InstanceView) = fieldnames(typeof(getfield(v, :solver)))
 
 get_cnt(solver::MadNLPSolver, b) = solver.icnt[b]

@@ -795,6 +795,14 @@ function MadCore.jtprod!(y::GPUColumns{T}, kkt::GPUBatchSparseKKT{T}, x::GPUColu
     _batch_mul!(y.data, _cached_rows(kkt, :jac_t, kkt.jac_com, :transpose), jv, x.data, M, one(T), zero(T))
     return y
 end
+function MadCore.jtprod!(y::GPUColumns{T}, kkt::GPUBatchCondensedKKT{T}, x::GPUColumns{T}, M) where {T}
+    n = size(kkt.hess_com, 1)
+    jv = MadCore.batch_values(kkt, nonzeros(kkt.jt_csc))
+    _batch_mul!(MadCore._rows(y.data, 1:n), _cached_rows(kkt, :jt, kkt.jt_csc, :rows), jv, x.data, M, one(T), zero(T))
+    ys = MadCore._rows(y.data, (n + 1):size(y, 1))
+    _assign_columns!(M, ys, _bc(-, MadCore._rows(x.data, kkt.ind_ineq)))
+    return y
+end
 
 function MadCore.foreach_column(::typeof(MadCore.set_aug_diagonal!), M, kkt::Union{GPUBatchSparseKKT, GPUBatchCondensedKKT})
     _assign_columns!(M, kkt.pr_diag, _bc(identity, kkt.reg))

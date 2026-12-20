@@ -42,5 +42,12 @@ MadCore._rows(A::AbstractGPUMatrix, rows::AbstractUnitRange) = SubArray(A, (rows
 # of the view would compose them on the host)
 MadCore._rows(A::SubArray{T, 2, <:AbstractGPUMatrix, <:Tuple{AbstractUnitRange, Base.Slice}}, rows::AbstractUnitRange) where {T} =
     MadCore._rows(parent(A), parentindices(A)[1][rows])
-MadCore._rows(A::SubArray{T, 2, <:AbstractGPUMatrix, <:Tuple{AbstractUnitRange, Base.Slice}}, rows::AbstractVector{<:Integer}) where {T} =
-    view(parent(A), rows .+ (first(parentindices(A)[1]) - 1), :)
+function MadCore._rows(A::SubArray{T, 2, <:AbstractGPUMatrix, <:Tuple{AbstractUnitRange, Base.Slice}}, rows::AbstractVector{<:Integer}) where {T}
+    shift = first(parentindices(A)[1]) - 1
+    return MadCore._rows(parent(A), shift == 0 ? rows : rows .+ shift)
+end
+# Rows of a GPU matrix, or of a column, given by an index array of the solver, which is in bounds
+# by construction: the bounds check of an index array on the device would cost a kernel and a
+# copy to the host at each view.
+MadCore._rows(A::AbstractGPUMatrix, rows::AbstractGPUVector{<:Integer}) = @inbounds view(A, rows, :)
+MadCore._column_rows(c::AbstractVector, rows::AbstractGPUVector{<:Integer}) = @inbounds view(c, rows)

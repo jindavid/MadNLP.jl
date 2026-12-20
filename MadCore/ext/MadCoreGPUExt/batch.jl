@@ -226,6 +226,7 @@ function MadCore.colmap!(out::AbstractVector, ::typeof(norm), M, x::GPUColumns{T
     end
     return out
 end
+MadCore.colmap!(out::AbstractVector, ::typeof(norm), M, x::GPUColumns) = MadCore.colmap!(out, norm, M, x, 2)
 MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.get_inf_pr), M, c::GPUColumns) = MadCore.colmap!(out, norm, M, c, Inf)
 function MadCore.colmap!(out::AbstractVector, ::typeof(dot), M, x::GPUColumns{T}, y::GPUColumns{T}) where {T}
     R = MadCore.reduce_columns!(x.data, M, (+, zero(T), *, x, y))

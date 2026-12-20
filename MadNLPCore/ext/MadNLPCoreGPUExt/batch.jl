@@ -45,7 +45,7 @@ function colmap!(out::AbstractVector, ::typeof(get_inf_pr_orig), M, buf::GPUColu
     masked_broadcast!(M, buf, _broadcast(identity, c))
     masked_broadcast!(
         M, MadCore._rows(buf.data, ind_ineq),
-        _broadcast((c, s, l, u, y) -> max(bound_violation(c + s, l, u), abs(y) * abs(c)), view(c.data, ind_ineq, :), s, xl_s, xu_s, view(y.data, ind_ineq, :)),
+        _broadcast((c, s, l, u, y) -> max(bound_violation(c + s, l, u), abs(y) * abs(c)), MadCore._rows(c.data, ind_ineq), s, xl_s, xu_s, MadCore._rows(y.data, ind_ineq)),
     )
     return colmap!(out, norm, M, buf, Inf)
 end

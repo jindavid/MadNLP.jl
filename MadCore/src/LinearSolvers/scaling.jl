@@ -155,7 +155,7 @@ _per_instance(A, v) = v
 _per_instance(A::BatchCSC, v) = repeat(v, 1, nbatch(A))
 # the entries `i` of a vector, or of each column of a matrix
 _entries(v::AbstractVector, i) = view(v, i)
-_entries(V::AbstractMatrix, i) = view(V, i, :)
+_entries(V::AbstractMatrix, i) = _rows(V, i)
 
 nbatch(M::ScaledShiftedSolver) = nbatch(M.A)
 # all instances are scaled; those of the mask `mask` factorized

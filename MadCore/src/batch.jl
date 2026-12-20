@@ -61,11 +61,13 @@ Base.Broadcast.broadcastable(A::BatchMatrix) = A.data
 Base.view(A::BatchOfOne, rows::Union{AbstractVector, Colon}) = view(A.data, rows)
 Base.view(A::BatchOfOne, rows::Union{AbstractVector, Colon}, ::Colon) = BatchMatrix(view(A.data, rows))
 Base.view(A::BatchMatrix, rows::Union{AbstractVector, Colon}, ::Colon) =
-    BatchMatrix(_rows(A.data, rows), [view(c, rows) for c in A.cols])
+    BatchMatrix(_rows(A.data, rows), [_column_rows(c, rows) for c in A.cols])
 
-# The rows `rows` of all columns of the matrix `A`, as a view of `A`. (The GPU extension makes
-# them a `SubArray` of the matrix whatever the rows, as on the CPU.)
+# The rows `rows` of all columns of the matrix `A`, as a view of `A`, and of a column `c`. (The
+# GPU extension makes them a `SubArray` of the matrix whatever the rows, as on the CPU, and skips
+# the bounds check of the index arrays of the solver.)
 _rows(A::AbstractMatrix, rows) = view(A, rows, :)
+_column_rows(c::AbstractVector, rows) = view(c, rows)
 _madnlp_unsafe_wrap(A::BatchOfOne, n, shift = 1) = BatchMatrix(_madnlp_unsafe_wrap(A.data, n, shift))
 
 """

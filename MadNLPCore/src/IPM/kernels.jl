@@ -96,13 +96,16 @@ get_varphi(solver::AbstractMadNLPSolver) = get_varphi(get_obj_val(solver), get_x
 
 # The iteration line of each instance of the mask `M`. In a batch of several instances, the line
 # of an instance is at DEBUG level, after its number, and each sweep has a line at INFO level
-# (print_sweep).
+# (print_sweep); the measures of the lines are computed only for a log at DEBUG level.
 function print_iter(solver::MadNLPSolver, M; is_resto = false)
+    nbatch(solver) > 1 && !_logs(get_logger(solver), DEBUG) && return
     for b in M
         print_iter(instance(solver, b); is_resto)
     end
     return
 end
+# whether the logger prints messages of level `level`, on the screen or to its file
+_logs(logger, level) = get_level(logger) <= level || (MadCore.get_file(logger) !== nothing && MadCore.get_file_level(logger) <= level)
 const ITER_HEADER = "iter    objective    inf_pr   inf_du inf_compl lg(mu) lg(rg) alpha_pr ir ls"
 function print_iter(solver::InstanceView; is_resto = false)
     single = nbatch(getfield(solver, :solver)) == 1
