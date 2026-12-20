@@ -34,8 +34,14 @@ nothing
 On the CPU the result of each model is the one that `madnlp` returns for that model alone.
 
 The models share the options of the solve. A batch needs a sparse KKT system with the exact
-Hessian, on the CPU; `madnlp` throws an `ArgumentError` for an option that a batch does not
-support. The instances run their iterations together: each sweep of the solve takes every
+Hessian; `madnlp` throws an `ArgumentError` for an option that a batch does not support. The
+models may also be on a GPU (for instance models of ExaModels on `CUDABackend()`): the
+operations of the instances then run as one kernel for all of them, and cuDSS factorizes their
+KKT matrices together, in its uniform batch mode (`cudss_uniform_batch = false` gives each
+instance a solver of its own, as does `cudss_deterministic = true`). A model of the batch API of NLPModels, an
+`NLPModels.AbstractBatchNLPModel` whose evaluations take a matrix with a column per instance,
+is solved by `madnlp(nlp)` in the same way, with one call of the model for all instances at
+each evaluation. The instances run their iterations together: each sweep of the solve takes every
 instance that runs one iteration further, in its own phase (regular, restoration). At the
 `INFO` print level, the log has a line per sweep: the numbers of instances in the regular phase,
 in a restoration phase and finished, and the largest primal and dual infeasibility of the

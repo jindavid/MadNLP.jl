@@ -1,7 +1,8 @@
 # Batches of several instances on a GPU: each instance against its single solve on the GPU (status
 # and iterations, solutions to 1e-8) and on the CPU, the batch against batches of other
 # compositions (to 1e-8, and bit for bit with the deterministic mode of cuDSS), with the uniform
-# batch of cuDSS and with a solver per instance, under ShiftedPreset and CondensedPreset.
+# batch of cuDSS and with a solver per instance, under ShiftedPreset and CondensedPreset; a model
+# of the batch API against the vector of its models.
 
 import MadNLPTests: NLPModelsJuMP, @variable, @constraint, @objective
 using LinearAlgebra: norm
@@ -17,6 +18,38 @@ function batch_family_model(p)
     return NLPModelsJuMP.MathOptNLPModel(m)
 end
 gpu_model(model) = MadCore.SparseWrapperModel(CuArray, model)
+
+# A model of the batch API whose instances are the models `models`, each evaluated in turn
+struct StackedModels{T, MT, M} <: MadCore.NLPModels.AbstractBatchNLPModel{T, MT}
+    models::Vector{M}
+    meta::MadCore.NLPModels.BatchNLPModelMeta{T, MT}
+end
+StackedModels(models) = StackedModels(models, MadCore.BatchedModels(models).meta)
+const NLPM = MadCore.NLPModels
+function NLPM.obj!(s::StackedModels, X::AbstractMatrix, F::AbstractVector)
+    return copyto!(F, [NLPM.obj(m, X[:, b]) for (b, m) in enumerate(s.models)])
+end
+for (f, n) in ((:grad!, :nvar), (:cons!, :ncon), (:jac_coord!, :nnzj))
+    @eval function NLPM.$f(s::StackedModels, X::AbstractMatrix, out::AbstractMatrix)
+        for (b, m) in enumerate(s.models)
+            v = similar(out, s.meta.$n)
+            NLPM.$f(m, X[:, b], v)
+            copyto!(view(out, :, b), v)
+        end
+        return out
+    end
+end
+function NLPM.hess_coord!(s::StackedModels, X::AbstractMatrix, Y::AbstractMatrix, w::AbstractVector, H::AbstractMatrix)
+    weights = Array(w)
+    for (b, m) in enumerate(s.models)
+        v = similar(H, s.meta.nnzh)
+        NLPM.hess_coord!(m, X[:, b], Y[:, b], v; obj_weight = weights[b])
+        copyto!(view(H, :, b), v)
+    end
+    return H
+end
+NLPM.jac_structure!(s::StackedModels, rows::AbstractVector, cols::AbstractVector) = NLPM.jac_structure!(first(s.models), rows, cols)
+NLPM.hess_structure!(s::StackedModels, rows::AbstractVector, cols::AbstractVector) = NLPM.hess_structure!(first(s.models), rows, cols)
 
 @testset "Batches of several instances on a GPU" begin
     ps = (0.0, 0.3, 0.7, 1.2, 2.0)
@@ -56,6 +89,13 @@ gpu_model(model) = MadCore.SparseWrapperModel(CuArray, model)
                     @test isequal(solution(r), solution(all_[b]))
                     @test isequal(r.objective, all_[b].objective)
                 end
+            end
+            # a model of the batch API, evaluated in one call: the solves of its instances
+            stacked = madnlp(StackedModels(models); options...)
+            for (r, s) in zip(stacked, results)
+                @test r.status == s.status
+                @test r.iter == s.iter
+                @test norm(solution(r) - solution(s), Inf) <= 1.0e-8 * max(1, norm(solution(s), Inf))
             end
         end
     end

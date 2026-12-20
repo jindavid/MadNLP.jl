@@ -640,27 +640,37 @@ function initialize!(
     bound_push = 1e-2,
     bound_fac = 1e-2,
 )
+    initialize_point!(cb, x, xl, xu, y0; tol, bound_push, bound_fac)
+    eval_cons_callback!(cb, variable(x), cb.con_buffer)
+    initialize_slacks!(cb, x, xl, xu, rhs, ind_ineq; tol, bound_push, bound_fac)
+    return
+end
+
+# The variables of the starting point, their bounds and the multipliers
+function initialize_point!(cb::AbstractCallback, x, xl, xu, y0; tol, bound_push, bound_fac)
     x0 = variable(x)
     lvar = variable(xl)
     uvar = variable(xu)
-
-    nlp = cb.nlp
-    con_buffer = cb.con_buffer
-    grad_buffer = cb.grad_buffer
 
     x0 .= get_x0(cb)
     y0 .= get_y0(cb)
     lvar .= get_lvar(cb)
     uvar .= get_uvar(cb)
-    lcon = get_lcon(nlp)
-    ucon = get_ucon(nlp)
 
     treat_fixed_variable_initialize!(cb, x0, lvar, uvar)
 
     set_initial_bounds!(lvar, uvar, tol)
     initialize_variables!(x0, lvar, uvar, bound_push, bound_fac)
+    return
+end
 
-    eval_cons_callback!(cb, x0, con_buffer)
+# The slacks of the starting point and their bounds, the constraints at the starting point in
+# `cb.con_buffer`
+function initialize_slacks!(cb::AbstractCallback, x, xl, xu, rhs, ind_ineq; tol, bound_push, bound_fac)
+    nlp = cb.nlp
+    con_buffer = cb.con_buffer
+    lcon = get_lcon(nlp)
+    ucon = get_ucon(nlp)
 
     slack(xl) .= view(lcon, ind_ineq)
     slack(xu) .= view(ucon, ind_ineq)
@@ -780,21 +790,23 @@ function set_scaling!(
 )
     x0 = variable(x)
 
-    nlp = cb.nlp
+    # Set scaling
+    jac = similar(cb.con_buffer, cb.nnzj)
+    eval_jac_callback!(cb, x0, jac)
+    eval_grad_f_callback!(cb, x0, cb.grad_buffer)
+    return apply_scaling!(cb, x, xl, xu, y0, rhs, ind_ineq, nlp_scaling_max_gradient, jac)
+end
+
+# The scaling of `cb` from its Jacobian `jac` and its gradient in `cb.grad_buffer` at `x`, applied
+# to `y0`, `rhs` and the slacks
+function apply_scaling!(cb::SparseCallback, x, xl, xu, y0, rhs, ind_ineq, nlp_scaling_max_gradient, jac)
     obj_scale = cb.obj_scale
     con_scale = cb.con_scale
     jac_scale = cb.jac_scale
-    con_buffer = cb.con_buffer
-    grad_buffer = cb.grad_buffer
 
-    # Set scaling
-    jac = similar(con_buffer, cb.nnzj)
-    eval_jac_callback!(cb, x0, jac)
     set_con_scale_sparse!(con_scale, cb.jac_I, jac, nlp_scaling_max_gradient)
     set_jac_scale_sparse!(jac_scale, con_scale, cb.jac_I)
-
-    eval_grad_f_callback!(cb, x0, grad_buffer)
-    set_obj_scale!(obj_scale, grad_buffer, nlp_scaling_max_gradient)
+    set_obj_scale!(obj_scale, cb.grad_buffer, nlp_scaling_max_gradient)
 
     con_scale_slk = @view(con_scale[ind_ineq])
     y0 ./= con_scale

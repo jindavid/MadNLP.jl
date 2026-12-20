@@ -60,6 +60,20 @@ get_cnt(solver::AbstractMadNLPSolver, b) = get_cnt(solver)
     return
 end
 
+# A batch model: one evaluation of all instances (the batch API has no mask), and the results of
+# the instances of the mask. An exception ends the instances of the mask.
+function _eval_columns!(
+        solver::AbstractMadNLPSolver, out, f!::F, M, cb::BatchCallback{T, VT, FH, CB, <:BatchEvaluation}, args::Vararg{Any, N},
+    ) where {F, T, VT, FH, CB, N}
+    try
+        eval_together!(cb, out, f!, M, args...)
+    catch e
+        e isa InterruptException && rethrow()
+        foreach(b -> fail!(solver, b, e), M)
+    end
+    return
+end
+
 # An evaluation of `callback` (`:obj`, ...) of each instance of the mask `M`, counted in
 # `getfield(cnt, field)` of its counters; its first evaluation must give valid numbers, the
 # columns of `out`, or the instance fails.
@@ -251,3 +265,56 @@ function eval_lag_hess_wrapper!(
     return get_hessian(kkt)
 end
 
+# The evaluations of the instances of a batch model, with the arithmetic of the callbacks of one
+# instance (eval_f_callback, eval_grad_f_callback!, ...) in each column
+@noinline function eval_together!(cb::BatchCallback, f, ::typeof(_eval_f_signed), M, x, sense)
+    E = cb.evaluation
+    NLPModels.obj!(E.nlp, _full_point(E, cb, x), E.obj)
+    copyto!(E.obj_host, E.obj)
+    for b in M
+        f[b] = sense * (E.obj_host[b] * column(cb, b).obj_scale[])
+    end
+    return
+end
+@noinline function eval_together!(cb::BatchCallback, ::Nothing, ::typeof(eval_grad_f_callback!), M, x, g)
+    E = cb.evaluation
+    if E.g_full === nothing
+        NLPModels.grad!(E.nlp, x.data, E.grad_buffer.data)
+        @masked M g .= E.grad_buffer .* E.obj_scale
+    else
+        NLPModels.grad!(E.nlp, _full_point(E, cb, x), E.g_full.data)
+        @masked M g .= E.free.g .* E.obj_scale
+    end
+    return
+end
+@noinline function eval_together!(cb::BatchCallback, ::Nothing, ::typeof(eval_cons_callback!), M, x, c)
+    E = cb.evaluation
+    NLPModels.cons!(E.nlp, _full_point(E, cb, x), E.con_buffer.data)
+    @masked M c .= E.con_buffer .* E.con_scale
+    return
+end
+@noinline function eval_together!(cb::BatchCallback, ::Nothing, ::typeof(eval_jac_callback!), M, x, jac)
+    E = cb.evaluation
+    NLPModels.jac_coord!(E.nlp, _full_point(E, cb, x), E.jac_buffer.data)
+    if E.free === nothing
+        @masked M jac .= E.jac_buffer .* E.jac_scale
+    else
+        @masked M jac .= E.free.jac .* E.jac_scale
+    end
+    return
+end
+@noinline function eval_together!(cb::BatchCallback, ::Nothing, ::typeof(_eval_lag_hess!), M, x, l, hess, scale)
+    E = cb.evaluation
+    E.con_buffer .= l .* E.con_scale
+    for b in 1:nbatch(cb)
+        E.weights_host[b] = scale * column(cb, b).obj_scale[]
+    end
+    copyto!(E.weights, E.weights_host)
+    NLPModels.hess_coord!(E.nlp, _full_point(E, cb, x), E.con_buffer.data, E.weights, E.hess_buffer.data)
+    if E.free === nothing
+        @masked M hess .= E.hess_buffer
+    else
+        @masked M hess .= E.free.hess
+    end
+    return
+end

@@ -44,7 +44,19 @@ function madnlp(@nospecialize(models::AbstractVector{<:AbstractNLPModel}); speci
     return Base.invokelatest(_madnlp, batch; kwargs...)
 end
 
-function _madnlp(nlp::Union{AbstractNLPModel, BatchedModels}; kwargs...)
+"""
+    madnlp(nlp::NLPModels.AbstractBatchNLPModel; options...)
+
+Solve the instances of the batch model `nlp` (the batch API of NLPModels) as one batch, as
+`madnlp(models)` does: each evaluation evaluates all instances in one call of the batch API.
+Return a vector of [`MadNLPExecutionStats`](@ref), the result of each instance. As with one
+model, the model is wrapped in a `MadNLP.BatchModelBarrier`, unless `specialize_model = true`.
+"""
+function madnlp(@nospecialize(nlp::NLPModels.AbstractBatchNLPModel); specialize_model::Bool = false, kwargs...)
+    return Base.invokelatest(_madnlp, specialize_model ? nlp : BatchModelBarrier(nlp); kwargs...)
+end
+
+function _madnlp(nlp::Union{AbstractNLPModel, NLPModels.AbstractBatchNLPModel}; kwargs...)
     solver = MadNLPSolver(nlp; kwargs...)
     # The solver type depends on runtime options, so it is not inferred here. A direct
     # call would make inference compile solve! for the abstract MadNLPSolver type, and
@@ -62,29 +74,26 @@ function initialize!(solver::AbstractMadNLPSolver{T}) where T
 
     # Initializing variables
     @trace(get_logger(solver),"Initializing variables.")
-    foreach_column(M, get_cb(solver), get_x(solver), get_xl(solver), get_xu(solver), get_y(solver), get_rhs(solver)) do cb, x, xl, xu, y, rhs
-        initialize!(
-            cb,
-            x,
-            xl,
-            xu,
-            y,
-            rhs,
-            get_ind_ineq(solver);
-            tol = opt.bound_relax_factor,
-            bound_push = opt.bound_push,
-            bound_fac = opt.bound_fac,
-        )
-    end
+    initialize!(
+        get_cb(solver),
+        get_x(solver),
+        get_xl(solver),
+        get_xu(solver),
+        get_y(solver),
+        get_rhs(solver),
+        get_ind_ineq(solver),
+        M;
+        tol = opt.bound_relax_factor,
+        bound_push = opt.bound_push,
+        bound_fac = opt.bound_fac,
+    )
     foreach_column(fill!, M, get_jacl(solver), zero(T))
     foreach_column(fill!, M, get_zl_r(solver), T(opt.bound_mult_init_val))
     foreach_column(fill!, M, get_zu_r(solver), T(opt.bound_mult_init_val))
 
     # Initializing scaling factors
     if opt.nlp_scaling
-        foreach_column(
-            set_scaling!,
-            M,
+        set_scaling!(
             get_cb(solver),
             get_x(solver),
             get_xl(solver),
@@ -92,7 +101,8 @@ function initialize!(solver::AbstractMadNLPSolver{T}) where T
             get_y(solver),
             get_rhs(solver),
             get_ind_ineq(solver),
-            opt.nlp_scaling_max_gradient
+            opt.nlp_scaling_max_gradient,
+            M,
         )
     end
 
@@ -269,7 +279,7 @@ end
 # The statistics of a solve: of the solver of one model, those of its instance; of the solver of
 # a batch of models, those of each instance.
 execution_stats(solver, nlp) = MadNLPExecutionStats(instance(solver))
-execution_stats(solver, nlp::BatchedModels) = [MadNLPExecutionStats(instance(solver, b)) for b in allcolumns(solver)]
+execution_stats(solver, nlp::NLPModels.AbstractBatchNLPModel) = [MadNLPExecutionStats(instance(solver, b)) for b in allcolumns(solver)]
 update_stats!(stats::MadNLPExecutionStats, solver) = update!(stats, instance(solver))
 function update_stats!(stats::AbstractVector{<:MadNLPExecutionStats}, solver)
     for b in allcolumns(solver)

@@ -20,7 +20,7 @@ const PUBLIC_NAMES = (
     :mask!, :var"@masked", :nbatch, :similar_batch,
     # Callbacks
     :AbstractCallback, :AbstractEqualityTreatment, :AbstractFixedVariableTreatment,
-    :AbstractUserCallback, :BatchCallback, :BatchedModels, :create_array, :create_callback, :create_sparse_fixed_handler,
+    :AbstractUserCallback, :BatchCallback, :BatchedModels, :BatchModelBarrier, :create_array, :create_callback, :create_sparse_fixed_handler,
     :DenseCallback, :EnforceEquality, :eval_cons_callback!, :eval_cons_wrapper!,
     :eval_f_callback, :eval_f_wrapper, :eval_f_wrapper!, :eval_grad_f_callback!, :eval_grad_f_wrapper!,
     :eval_jac_callback!, :eval_jac_wrapper!, :eval_lag_hess_callback!,

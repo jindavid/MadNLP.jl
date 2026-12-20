@@ -246,15 +246,18 @@ as the solver of one model.
 
 A batch of several instances needs a sparse KKT system with the exact Hessian; its arrays are
 those of the models, CPU or GPU arrays. On a GPU, the operations of the instances run as one
-kernel for all of them, and cuDSS factorizes their matrices together (`cudss_uniform_batch`). An
+kernel for all of them, and cuDSS factorizes their matrices together (`cudss_uniform_batch`). A
+model of the batch API of NLPModels (`NLPModels.AbstractBatchNLPModel`) is a batch too: each
+evaluation evaluates all its instances in one call. An
 exception of the model or of the linear solver of an instance ends that instance with its
 status, whatever `rethrow_error`, and the other instances run on. Its log has a line per sweep
 at the `INFO` level, the iteration lines of the instances at the `DEBUG` level, and a line per
 instance in its summary. A batch of one model is the solver of that model.
 """
 MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; kwargs...) = MadNLPSolver(BatchedModels(models); kwargs...)
-# The solver of the batch of the instances `nlp`, with the options of a solve of instance 1
-function MadNLPSolver(nlp::BatchedModels; kwargs...)
+# The solver of the batch of the instances `nlp` (a vector of models as `BatchedModels`, or a model
+# of the batch API, evaluated in one call), with the options of a solve of instance 1
+function MadNLPSolver(nlp::NLPModels.AbstractBatchNLPModel; kwargs...)
     options = load_options(column(nlp, 1); kwargs...)
     nbatch(nlp) > 1 && check_batch_options(options)
     # through invokelatest, the solver is compiled for the type of the options, as a solver of one
