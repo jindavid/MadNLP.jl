@@ -93,10 +93,11 @@ _device_arg(x, like) = x
 `reduce_columns!(like, M, reductions...)`: for the active columns `b` of the mask `M`, each reduction
 `(op, init, f, args...)` of the entries of column `b` of the broadcast `f.(args...)`, read on the
 host in one copy: entry `(b, k)` of the matrix returned is reduction `k` of column `b`. The
-columns are split into chunks of `REDUCE_GROUP * REDUCE_ITEMS` rows: a first kernel reduces each
-chunk of each column with a workgroup (strided partial results of its work items, combined in
-local memory by halves), a second the chunks of a column in order. The chunks depend on the
-number of rows only, so that the result of a column does not depend on the other columns.
+columns are split into chunks of `REDUCE_GROUP * REDUCE_ITEMS` rows: a kernel reduces each chunk
+of each column with a workgroup (strided partial results of its work items, combined in local
+memory by halves), and the host combines the chunks of a column in order, after one copy of the
+partial results (a few per column). The chunks depend on the number of rows only, so that the
+result of a column does not depend on the other columns.
 =#
 const REDUCE_GROUP = 256
 const REDUCE_ITEMS = 4
@@ -104,15 +105,13 @@ const REDUCE_CHUNK = REDUCE_GROUP * REDUCE_ITEMS
 
 const REDUCE_BUFFERS = Dict{Any, Any}()
 
-# the partial results, the results and their copy on the host, of the types of `proto_vector`
-# and `proto_matrix`
-function _reduce_buffers(proto_vector::P, proto_matrix::R, ::Type{T}, npartials, B, K) where {P, R, T}
-    key = (P, R)
-    partials, results, host = get!(() -> (similar(proto_vector, 0), similar(proto_matrix, 0, 0), Matrix{T}(undef, 0, 0)), REDUCE_BUFFERS, key)::Tuple{P, R, Matrix{T}}
-    length(partials) < npartials && (partials = similar(proto_vector, npartials))
-    size(results) == (B, K) || (results = similar(proto_matrix, B, K); host = Matrix{T}(undef, B, K))
-    REDUCE_BUFFERS[key] = (partials, results, host)
-    return partials, results, host
+# the partial results on the device (of the type of `proto`) and on the host, and the results
+function _reduce_buffers(proto::P, ::Type{T}, npartials, B, K) where {P, T}
+    partials, host_partials, host = get!(() -> (similar(proto, 0), T[], Matrix{T}(undef, 0, 0)), REDUCE_BUFFERS, P)::Tuple{P, Vector{T}, Matrix{T}}
+    length(partials) < npartials && (partials = similar(proto, npartials); host_partials = Vector{T}(undef, npartials))
+    size(host) == (B, K) || (host = Matrix{T}(undef, B, K))
+    REDUCE_BUFFERS[P] = (partials, host_partials, host)
+    return partials, host_partials, host
 end
 
 # the offsets of the workgroups of each reduction: `B` columns of `chunks[k]` chunks each
@@ -129,13 +128,21 @@ _sum_first(chunks, j) = j == 0 ? 0 : chunks[j] + _sum_first(chunks, j - 1)
     B = length(axes(first(prepared)[3])[2])
     chunks = map(p -> p[5], prepared)
     offsets = _offsets(chunks, B)
-    partials, results, host = _reduce_buffers(similar(like, T, 0), similar(like, T, 0, 0), T, sum(chunks) * B, B, K)
+    npartials = sum(chunks) * B
+    partials, host_partials, host = _reduce_buffers(similar(like, T, 0), T, npartials, B, K)
     isempty(M) && return host
     flags = device_flags_or_all(M, like, B)
-    backend = get_backend(like)
-    _reduce_chunks_kernel!(backend, REDUCE_GROUP)(partials, prepared, offsets, flags, B; ndrange = REDUCE_GROUP * sum(chunks) * B)
-    _reduce_partials_kernel!(backend)(results, partials, prepared, offsets, flags, B; ndrange = (B, K))
-    return copyto!(host, results)
+    _reduce_chunks_kernel!(get_backend(like), REDUCE_GROUP)(partials, prepared, offsets, flags, B; ndrange = REDUCE_GROUP * npartials)
+    copyto!(host_partials, 1, partials, 1, npartials)
+    for k in 1:K, b in 1:B
+        nc, first_partial = chunks[k], offsets[k] + (b - 1) * chunks[k]
+        acc = host_partials[first_partial + 1]
+        for c in 2:nc
+            acc = _combine(prepared, k, acc, host_partials[first_partial + c])
+        end
+        host[b, k] = acc
+    end
+    return host
 end
 
 # The flags of the mask `M` on the device; all columns for a mask of all columns
@@ -188,19 +195,6 @@ end
         s ÷= 2
     end
     @inbounds t == 1 && (partials[g] = shared[1])
-end
-
-@kernel function _reduce_partials_kernel!(results, @Const(partials), prepared, offsets, @Const(flags), B)
-    b, k = @index(Global, NTuple)
-    nc = _chunks(prepared, k)
-    first_partial = offsets[k] + (b - 1) * nc
-    @inbounds begin
-        acc = partials[first_partial + 1]
-        for c in 2:nc
-            acc = _combine(prepared, k, acc, partials[first_partial + c])
-        end
-        results[b, k] = acc
-    end
 end
 
 #=
