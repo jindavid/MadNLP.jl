@@ -314,6 +314,17 @@ function same_stats(a::MadNLP.MadNLPExecutionStats, b::MadNLP.MadNLPExecutionSta
         all(f -> getfield(a.counters, f) == getfield(b.counters, f), counts)
 end
 
+# The lines of the log file `path` but the first one, which has the versions, with the digits of
+# the decimal numbers masked, since they depend on the arithmetic of the platform (and the times,
+# on the run)
+masked_lines(path) = [replace(line, r"\d+\.\d+(e[-+]\d+)?" => m -> replace(m, r"\d" => "#")) for line in readlines(path)[2:end]]
+# The masked log of the solve of `models`
+function masked_log(models; options...)
+    path = tempname()
+    madnlp(models; print_level = MadNLP.ERROR, output_file = path, options...)
+    return masked_lines(path)
+end
+
 @testset "The interface for batches" begin
     models = [disk_model(c, x0) for (c, x0) in ((1.0, [0.5, 0.5]), (3.0, [1.0, 1.0]), (1.2, [0.2, -0.3]))]
     singles = [madnlp(model; print_level = MadNLP.ERROR) for model in models]
@@ -353,5 +364,23 @@ end
         m = hs15.meta
         meta = NLPModels.NLPModelMeta(2; ncon = 2, nnzj = 4, nnzh = 3, x0 = m.x0, lvar = m.lvar, uvar = [Inf, Inf], lcon = m.lcon, ucon = m.ucon)
         @test_throws ArgumentError madnlp([hs15, typeof(hs15)(meta, NLPModels.Counters())]; print_level = MadNLP.ERROR)
+    end
+    @testset "log" begin
+        # a solve of one instance logs as before batches: the log of #691 (07aa67fc)
+        log_691 = masked_lines(joinpath(@__DIR__, "hs15_log.txt"))
+        hs15 = MadNLPTests.HS15Model(; x0 = [1.0, 1.0], dense = false)
+        @test masked_log(hs15) == log_691
+        @test masked_log([hs15]) == log_691
+        # a batch of several instances: a line per sweep, the iteration lines of the instances
+        # at DEBUG level, a line per instance in the summary
+        log = masked_log(models)
+        sweeps = parse(Int, last(split(only(filter(startswith("Number of sweeps"), log)))))
+        @test count(startswith("sweep  regular"), log) == cld(sweeps, 10)
+        @test count(l -> occursin(r"^ {0,4}\d+  +\d+  +\d+  +\d+  ", l), log) == sweeps
+        @test !any(startswith("iter    objective"), log)
+        @test any(startswith("instance  iter"), log)
+        debug = masked_log(models; file_print_level = MadNLP.DEBUG)
+        @test any(startswith("inst iter    objective"), debug)
+        @test any(l -> occursin(r"^   2 +\d+r", l), debug)
     end
 end

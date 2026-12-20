@@ -1,0 +1,51 @@
+This is [34mMad[31mN[32mL[35mP[0m version v0.12.0, running with MUMPS v5.9.1
+
+Number of nonzeros in constraint Jacobian............:        4
+Number of nonzeros in Lagrangian Hessian.............:        3
+
+Total number of variables............................:        2
+                     variables with only lower bounds:        0
+                variables with lower and upper bounds:        0
+                     variables with only upper bounds:        1
+Total number of equality constraints.................:        0
+Total number of inequality constraints...............:        2
+        inequality constraints with only lower bounds:        2
+   inequality constraints with lower and upper bounds:        0
+        inequality constraints with only upper bounds:        0
+
+iter    objective    inf_pr   inf_du inf_compl lg(mu) lg(rg) alpha_pr ir ls
+   0  5.8004900e+01 2.68e+01 8.04e+01 1.49e+00  -1.0     -   0.00e+00  1  0 
+   1  5.5900651e+01 2.64e+01 7.60e+01 1.43e+00  -1.0     -   9.17e-03  1  1h
+   2  5.3726392e+01 2.58e+01 8.07e+01 2.01e+00  -1.0     -   1.04e-02  1  1h
+   3  5.3797218e+01 2.56e+01 1.75e+02 1.85e-02  -1.0     -   1.25e-03  1  1h
+   4  3.0774740e+02 1.56e-04 1.67e+02 8.90e-02  -1.0     -   1.00e+00  1  1H
+   5  3.0672128e+02 5.58e-04 3.22e+01 2.61e-02  -1.0     -   5.21e-01  1  1h
+   6  3.0680411e+02 5.83e-06 2.45e-03 1.86e-02  -1.0     -   1.00e+00  1  1h
+   7  3.0650052e+02 3.12e-05 1.75e-05 4.05e-05  -3.8     -   1.00e+00  1  1f
+   8  3.0649998e+02 1.12e-10 5.31e-11 3.43e-07  -5.7     -   1.00e+00  2  1h
+   9  3.0649998e+02 4.95e-25 2.74e-14 4.66e-10  -8.6     -   1.00e+00  2  1f
+
+Number of Iterations....: 9
+
+                                   (scaled)                 (unscaled)
+Objective...............:   2.0167125901459036e+02    3.0649997549761770e+02
+Dual infeasibility......:   2.7416893944611301e-14    4.1668194879649125e-14
+Constraint violation....:   8.8817841970012523e-16    8.8817841970012523e-16
+Complementarity.........:   3.0672296994580529e-10    4.6615756371186460e-10
+Overall NLP error.......:   4.6615756371186460e-10    4.6615756371186460e-10
+
+Number of objective function evaluations              = 11
+Number of objective gradient evaluations              = 10
+Number of constraint evaluations                      = 11
+Number of constraint Jacobian evaluations             = 10
+Number of Lagrangian Hessian evaluations              = 9
+Number of KKT factorizations                          = 10
+Number of KKT backsolves                              = 13
+
+Total wall secs in initialization                     =  0.000 s
+Total wall secs in linear solver                      =  0.000 s
+Total wall secs in NLP function evaluations           =  0.000 s
+Total wall secs in solver (w/o init./fun./lin. alg.)  =  0.000 s
+Total wall secs                                       =  0.001 s
+
+[32mEXIT: Optimal Solution Found (tol = 1.0e-08).[0m

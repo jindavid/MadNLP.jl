@@ -244,8 +244,9 @@ as the solver of one model.
 
 A batch of several instances needs a sparse KKT system with the exact Hessian, on the CPU. An
 exception of the model or of the linear solver of an instance ends that instance with its
-status, whatever `rethrow_error`, and the other instances run on. A batch of one model is the
-solver of that model.
+status, whatever `rethrow_error`, and the other instances run on. Its log has a line per sweep
+at the `INFO` level, the iteration lines of the instances at the `DEBUG` level, and a line per
+instance in its summary. A batch of one model is the solver of that model.
 """
 MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; kwargs...) = MadNLPSolver(BatchedModels(models); kwargs...)
 # The solver of the batch of the instances `nlp`, with the options of a solve of instance 1

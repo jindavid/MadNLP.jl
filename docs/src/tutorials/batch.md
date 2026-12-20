@@ -36,9 +36,13 @@ On the CPU the result of each model is the one that `madnlp` returns for that mo
 The models share the options of the solve. A batch needs a sparse KKT system with the exact
 Hessian, on the CPU; `madnlp` throws an `ArgumentError` for an option that a batch does not
 support. The instances run their iterations together: each sweep of the solve takes every
-instance that runs one iteration further, in its own phase (regular, restoration). An instance
-that fails (an invalid number in its functions, an exception of its model or of its linear
-solver) ends with its status, and the others run on.
+instance that runs one iteration further, in its own phase (regular, restoration). At the
+`INFO` print level, the log has a line per sweep: the numbers of instances in the regular phase,
+in a restoration phase and finished, and the largest primal and dual infeasibility of the
+instances in the regular phase. At the `DEBUG` level, the iteration line of each instance
+follows, after its number. The summary has a line per instance. An instance that fails (an
+invalid number in its functions, an exception of its model or of its linear solver) ends with
+its status, and the others run on.
 
 The solver of a batch is built from the vector of models, and [`solve!`](@ref) returns the
 vector of results. `MadNLP.instance(solver, b)` is instance `b` as the solver of one model, with
