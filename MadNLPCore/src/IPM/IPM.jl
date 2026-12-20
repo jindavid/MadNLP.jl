@@ -231,9 +231,43 @@ algorithm, so the main algorithm remains allocation free.
 function MadNLPSolver(nlp::AbstractNLPModel; kwargs...)
     return build_solver(nlp, load_options(nlp; kwargs...))
 end
-# The solver of the batch of the instances `nlp`, with the options of a solve of instance 1. (The
-# interface for batches is to come; this constructor is internal.)
-MadNLPSolver(nlp::BatchedModels; kwargs...) = build_solver(nlp, load_options(column(nlp, 1); kwargs...))
+
+"""
+    MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; options...)
+
+Instantiate a `MadNLPSolver` of the batch of the instances `models`, models of one structure
+(see [`madnlp`](@ref)). Its instances share the options `options`, those of a solve of one
+model, and run their iterations together: each sweep of the solve takes every instance that
+runs one iteration further, in its own phase. [`solve!`](@ref) returns the result of each
+instance, a vector of [`MadNLPExecutionStats`](@ref), and `instance(solver, b)` is instance `b`
+as the solver of one model.
+
+A batch of several instances needs a sparse KKT system with the exact Hessian, on the CPU. An
+exception of the model or of the linear solver of an instance ends that instance with its
+status, whatever `rethrow_error`, and the other instances run on. A batch of one model is the
+solver of that model.
+"""
+MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; kwargs...) = MadNLPSolver(BatchedModels(models); kwargs...)
+# The solver of the batch of the instances `nlp`, with the options of a solve of instance 1
+function MadNLPSolver(nlp::BatchedModels; kwargs...)
+    options = load_options(column(nlp, 1); kwargs...)
+    nbatch(nlp) > 1 && check_batch_options(options)
+    return build_solver(nlp, options)
+end
+
+# The options of a batch of several instances: a sparse KKT system with the exact Hessian, on
+# the CPU
+function check_batch_options(options)
+    opt = options.interior_point
+    message = if !(opt.kkt_system <: MadCore.SparseBatchKKTSystem)
+        "kkt_system = $(opt.kkt_system); it needs SparseKKTSystem, SparseCondensedKKTSystem or SparseUnreducedKKTSystem"
+    elseif !(opt.hessian_approximation <: ExactHessian)
+        "hessian_approximation = $(opt.hessian_approximation); it needs ExactHessian"
+    end
+    message === nothing && return
+    finalize(options.logger)
+    throw(ArgumentError("[options] a batch of several instances does not support $message"))
+end
 
 # The solver for loaded options. Separate from the keyword constructor so that it is
 # compiled once per model and option types, not again for every set of keyword names and

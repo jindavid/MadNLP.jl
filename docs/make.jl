@@ -27,6 +27,7 @@ makedocs(
             "Apple silicon" => "tutorials/apple.md",
             "Multi-precision" => "tutorials/multiprecision.md",
             "Warm-start" => "tutorials/warmstart.md",
+            "Batches" => "tutorials/batch.md",
             "Quasi-Newton" => "tutorials/quasi_newton.md",
             "Custom KKT system" => "tutorials/kktsystem.md",
         ],

@@ -305,3 +305,53 @@ end
         @test !hasproperty(kkt, :eq_shift) || cols[1].eq_shift !== cols[2].eq_shift
     end
 end
+
+# Two results are the same, but for their options and the times of their counters
+function same_stats(a::MadNLP.MadNLPExecutionStats, b::MadNLP.MadNLPExecutionStats)
+    fields = (:status, :solution, :objective, :constraints, :dual_feas, :primal_feas, :multipliers, :multipliers_L, :multipliers_U, :iter)
+    counts = filter(f -> fieldtype(MadNLP.MadNLPCounters, f) == Int, fieldnames(MadNLP.MadNLPCounters))
+    return all(f -> isequal(getfield(a, f), getfield(b, f)), fields) &&
+        all(f -> getfield(a.counters, f) == getfield(b.counters, f), counts)
+end
+
+@testset "The interface for batches" begin
+    models = [disk_model(c, x0) for (c, x0) in ((1.0, [0.5, 0.5]), (3.0, [1.0, 1.0]), (1.2, [0.2, -0.3]))]
+    singles = [madnlp(model; print_level = MadNLP.ERROR) for model in models]
+    @testset "madnlp of a vector of models" begin
+        results = madnlp(models; print_level = MadNLP.ERROR)
+        @test results isa Vector{<:MadNLP.MadNLPExecutionStats}
+        @test all(same_stats.(results, singles))
+        # each instance ends with its status
+        @test [r.status for r in results] == [MadNLP.SOLVE_SUCCEEDED, MadNLP.INFEASIBLE_PROBLEM_DETECTED, MadNLP.SOLVE_SUCCEEDED]
+        # an instance that fails ends with its status, and the others run on
+        failing = [FailingModel(m; obj_nan) for (m, obj_nan) in zip(models, (0, 1, 0))]
+        results = madnlp(failing; print_level = MadNLP.ERROR)
+        @test [r.status for r in results] == [MadNLP.SOLVE_SUCCEEDED, MadNLP.INVALID_NUMBER_OBJECTIVE, MadNLP.SOLVE_SUCCEEDED]
+        @test same_stats(results[3], singles[3])
+    end
+    @testset "a batch of one is a single solve" begin
+        results = madnlp(models[1:1]; print_level = MadNLP.ERROR)
+        @test length(results) == 1 && same_stats(only(results), singles[1])
+    end
+    @testset "MadNLPSolver and solve!" begin
+        solver = MadNLP.MadNLPSolver(models; print_level = MadNLP.ERROR)
+        @test MadNLP.nbatch(solver) == 3
+        results = MadNLP.solve!(solver)
+        @test all(same_stats.(results, singles))
+        @test MadNLP.instance(solver, 2).status == MadNLP.INFEASIBLE_PROBLEM_DETECTED
+        @test MadNLP.get_obj_val(MadNLP.instance(solver, 3)) == MadNLP.instance(solver, 3).obj_val
+    end
+    @testset "options and models that a batch does not take" begin
+        @test_throws ArgumentError madnlp(models; kkt_system = MadNLP.DenseKKTSystem, linear_solver = MadNLP.LapackCPUSolver, print_level = MadNLP.ERROR)
+        @test_throws ArgumentError madnlp(models; hessian_approximation = MadNLP.CompactLBFGS, print_level = MadNLP.ERROR)
+        # dense models: a dense KKT system
+        @test_throws ArgumentError madnlp([MadNLPTests.HS15Model(), MadNLPTests.HS15Model()]; print_level = MadNLP.ERROR)
+        # models of two structures
+        @test_throws ArgumentError madnlp([models[1], line_search_model(-1.0, zeros(4))]; print_level = MadNLP.ERROR)
+        # bounds of different classes: HS15 with and without its upper bound on x1
+        hs15 = MadNLPTests.HS15Model(; dense = false)
+        m = hs15.meta
+        meta = NLPModels.NLPModelMeta(2; ncon = 2, nnzj = 4, nnzh = 3, x0 = m.x0, lvar = m.lvar, uvar = [Inf, Inf], lcon = m.lcon, ucon = m.ucon)
+        @test_throws ArgumentError madnlp([hs15, typeof(hs15)(meta, NLPModels.Counters())]; print_level = MadNLP.ERROR)
+    end
+end

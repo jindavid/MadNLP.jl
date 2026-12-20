@@ -1,0 +1,50 @@
+# Solving a batch of models
+
+```@meta
+CurrentModule = MadNLP
+```
+```@setup batch
+using NLPModels
+using MadNLP
+include("hs15.jl")
+
+```
+
+MadNLP solves several models of one structure together, as one batch. The models must have
+the same numbers of variables and constraints, the same sparsity patterns of the Jacobian and of
+the Hessian, the same sense of optimization, and bounds of the same classes: the same variables
+and constraints have finite lower and upper bounds, and the same ones are fixed or equalities.
+Their data may differ: the starting points, the values of the bounds, the values of their
+functions. A family of instances of one parameterized model is such a batch.
+
+We use the parameterized version of HS15 of the [warm-start tutorial](warmstart.md), whose
+objective is ``p_1 (x_2 - x_1^2)^2 + (p_2 - x_1)^2``, with four values of ``p_1``:
+```@example batch
+models = [HS15Model() for _ in 1:4]
+for (nlp, p1) in zip(models, (100.0, 30.0, 10.0, 1.0))
+    nlp.params[1] = p1
+end
+results = madnlp(models)
+nothing
+```
+`madnlp` returns a vector of [`MadNLPExecutionStats`](@ref), the result of each model:
+```@example batch
+[(r.status, r.iter, r.objective) for r in results]
+```
+On the CPU the result of each model is the one that `madnlp` returns for that model alone.
+
+The models share the options of the solve. A batch needs a sparse KKT system with the exact
+Hessian, on the CPU; `madnlp` throws an `ArgumentError` for an option that a batch does not
+support. The instances run their iterations together: each sweep of the solve takes every
+instance that runs one iteration further, in its own phase (regular, restoration). An instance
+that fails (an invalid number in its functions, an exception of its model or of its linear
+solver) ends with its status, and the others run on.
+
+The solver of a batch is built from the vector of models, and [`solve!`](@ref) returns the
+vector of results. `MadNLP.instance(solver, b)` is instance `b` as the solver of one model, with
+the fields and getters of a single solve:
+```@example batch
+solver = MadNLPSolver(models; print_level = MadNLP.ERROR)
+results = MadNLP.solve!(solver)
+MadNLP.get_obj_val(MadNLP.instance(solver, 2))
+```
