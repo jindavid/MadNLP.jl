@@ -1222,12 +1222,10 @@ function accurate_solve!(solver::AbstractMadNLPSolver{T}, A) where {T}
     return
 end
 
-# The inertia `(num_pos, num_zero, num_neg)` of the factorization of instance `b`, as integers. (A
-# function barrier: the linear solver, behind its barrier, is not inferred.)
-function _set_inertia!(w, b, (num_pos, num_zero, num_neg))
-    w.num_pos[b], w.num_zero[b], w.num_neg[b] = num_pos, num_zero, num_neg
-    return
-end
+# The inertia `(num_pos, num_zero, num_neg)` of a factorization, as integers. (A function barrier:
+# the linear solver, behind its barrier, is not inferred. Only the inertia passes through the
+# dynamic call, not the work arrays of the solver, which it would copy to the heap.)
+_inertia_ints((num_pos, num_zero, num_neg)) = (Int(num_pos), Int(num_zero), Int(num_neg))
 
 # The inertia of the factorization of each instance of the mask `N` (`num_pos`, `num_zero`,
 # `num_neg`, `inertia_ok`), and where it is correct, the solve of the Newton step (`solved`).
@@ -1236,7 +1234,7 @@ function _inertia_solve!(solver::AbstractMadNLPSolver, N; max_iter_factor::Integ
     w = solver._work
     S = empty!(solver._masks.ic_solve)
     for b in N
-        _set_inertia!(w, b, inertia(ls, b))
+        w.num_pos[b], w.num_zero[b], w.num_neg[b] = _inertia_ints(inertia(ls, b))::NTuple{3, Int}
         w.inertia_ok[b] = is_inertia_correct(column(get_kkt(solver), b), w.num_pos[b], w.num_zero[b], w.num_neg[b])
         w.solved[b] = false
         # Try a backsolve. If the factorization has failed, solve_refine_wrapper returns false.
