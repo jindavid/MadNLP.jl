@@ -599,3 +599,319 @@ function MadCore._build_scale_augmented_system_coo!(dest, src, scaling::Abstract
     )
     return
 end
+
+#=
+    Batches of sparse KKT systems
+
+The operations of the KKT systems of the instances of a mask, for a batch of several instances
+on a GPU: one kernel each on the matrices of values of the batch (`MadCore.batch_values`),
+instead of the operation of each instance. A product with a sparse matrix of the instances runs
+by rows of its pattern (`_SparseRows`), one work item per row and instance.
+=#
+const GPUBatchKKTVector{T} = MadCore.AbstractKKTVector{T, <:GPUColumns{T}}
+const GPUBatchSparseKKT{T} = MadCore.SparseKKTSystem{T, VT, MT, QN, LS, VI, VI32, <:GPUColumns{T}} where {VT, MT, QN, LS, VI, VI32}
+const GPUBatchCondensedKKT{T} =
+    MadCore.SparseCondensedKKTSystem{T, VT, MT, QN, LS, VI, VI32, VTu1, VTu2, EXT, <:GPUColumns{T}} where {VT, MT, QN, LS, VI, VI32, VTu1, VTu2, EXT}
+
+_flags(M, A) = device_flags_or_all(M, A, size(A, 2))
+_rows(A::MadCore.BatchMatrix, rows) = MadCore._rows(A.data, rows)
+
+# The nonzeros of CSC slots from COO values grouped by slot (`ptr`, `ptrptr`), as
+# `_transfer_to_csc_kernel!` sums them for one instance
+@noinline function _batch_transfer!(Y, X, ptr, ptrptr, M)
+    length(ptrptr) > 1 && size(Y, 2) > 0 &&
+        _batch_transfer_kernel!(get_backend(Y))(Y, ptr, ptrptr, X, _flags(M, Y); ndrange = (length(ptrptr) - 1, size(Y, 2)))
+    return
+end
+@kernel function _batch_transfer_kernel!(y, @Const(ptr), @Const(ptrptr), @Const(x), @Const(flags))
+    g, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        acc = zero(eltype(y))
+        slot = 0
+        for k in ptrptr[g]:(ptrptr[g + 1] - 1)
+            slot, j = ptr[k]
+            acc += x[j, b]
+        end
+        y[slot, b] = acc
+    end
+end
+function _batch_transfer!(kkt, dest, src::MadCore.SparseMatrixCOO, map, M)
+    ptr, ptrptr = _csc_grouping(map)
+    return _batch_transfer!(MadCore.batch_values(kkt, nonzeros(dest)), MadCore.batch_values(kkt, src.V), ptr, ptrptr, M)
+end
+
+MadCore.build_kkt!(kkt::GPUBatchSparseKKT, M) = _batch_transfer!(kkt, kkt.aug_com, kkt.aug_raw, kkt.aug_csc_map, M)
+function MadCore.compress_jacobian!(kkt::GPUBatchSparseKKT{T}, M) where {T}
+    ns, nj = length(kkt.ind_ineq), size(kkt.jac, 1)
+    _assign_columns!(M, _rows(kkt.jac, (nj - ns + 1):nj), Base.Broadcast.broadcasted(identity, -one(T)))
+    return _batch_transfer!(kkt, kkt.jac_com, kkt.jac_raw, kkt.jac_csc_map, M)
+end
+MadCore.compress_hessian!(kkt::GPUBatchSparseKKT, M) = _batch_transfer!(kkt, kkt.hess_com, kkt.hess_raw, kkt.hess_csc_map, M)
+
+MadCore.compress_jacobian!(kkt::GPUBatchCondensedKKT, M) = _batch_transfer!(
+    MadCore.batch_values(kkt, nonzeros(kkt.jt_csc)), MadCore.batch_values(kkt, kkt.jt_coo.V), kkt.ext.jt_csc_ptr, kkt.ext.jt_csc_ptrptr, M,
+)
+MadCore.compress_hessian!(kkt::GPUBatchCondensedKKT, M) = _batch_transfer!(
+    MadCore.batch_values(kkt, nonzeros(kkt.hess_com)), MadCore.batch_values(kkt, kkt.hess_raw.V), kkt.ext.hess_com_ptr, kkt.ext.hess_com_ptrptr, M,
+)
+
+# The pattern of a sparse matrix by rows: the entries of row `i` are `ptr[i]:(ptr[i + 1] - 1)`,
+# entry `p` in column `ind[p]` with its value at position `nz[p]` of the nonzeros. For a
+# symmetric matrix stored as its lower triangle, `ptr`, `ind`, `nz` are the entries left of the
+# diagonal of each row, and `lo[i]:hi[i]` the nonzeros of column `i` from the diagonal down,
+# nonzero `j` in row `row[j]`.
+struct _SparseRows{VI}
+    ptr::VI
+    ind::VI
+    nz::VI
+    lo::VI
+    hi::VI
+    row::VI
+end
+Adapt.adapt_structure(to, r::_SparseRows) =
+    _SparseRows(adapt(to, r.ptr), adapt(to, r.ind), adapt(to, r.nz), adapt(to, r.lo), adapt(to, r.hi), adapt(to, r.row))
+
+# The rows of the CSC matrix `A` (`transpose = false`), of its transpose, or of the symmetric
+# matrix of its lower triangle
+function _sparse_rows(A, which::Symbol)
+    colptr, rowval = Vector{Int32}(Array(getcolptr(A))), Vector{Int32}(Array(rowvals(A)))
+    m, n = size(A)
+    like(v) = copyto!(similar(colptr_device(A), Int32, length(v)), v)
+    none = Int32[]
+    if which === :transpose
+        return _SparseRows(like(colptr), like(rowval), like(collect(Int32, 1:length(rowval))), like(none), like(none), like(none))
+    end
+    lo, hi = zeros(Int32, which === :symmetric ? n : 0), zeros(Int32, which === :symmetric ? n : 0)
+    ptr = zeros(Int32, m + 1)
+    for col in 1:n, j in colptr[col]:(colptr[col + 1] - 1)
+        (which === :symmetric && rowval[j] <= col) || (ptr[rowval[j] + 1] += 1)
+    end
+    if which === :symmetric
+        for col in 1:n
+            first_nz = colptr[col]
+            while first_nz < colptr[col + 1] && rowval[first_nz] < col
+                first_nz += 1
+            end
+            lo[col], hi[col] = first_nz, colptr[col + 1] - 1
+        end
+    end
+    ptr[1] = 1
+    for i in 2:length(ptr)
+        ptr[i] += ptr[i - 1]
+    end
+    ind, nz, next = zeros(Int32, ptr[end] - 1), zeros(Int32, ptr[end] - 1), copy(ptr)
+    for col in 1:n, j in colptr[col]:(colptr[col + 1] - 1)
+        which === :symmetric && rowval[j] <= col && continue
+        p = next[rowval[j]]
+        ind[p], nz[p] = col, j
+        next[rowval[j]] = p + 1
+    end
+    return _SparseRows(like(ptr), like(ind), like(nz), like(lo), like(hi), like(rowval))
+end
+colptr_device(A) = getcolptr(A)
+
+# The rows of the sparse matrices of the batch `kkt`, kept with it (`kkt.cols.cache`): `name` the
+# matrix `A` of instance 1 by rows (`which`)
+_cached_rows(kkt, name::Symbol, A, which::Symbol) = _cached_rows(kkt, name, A, which, similar(getcolptr(A), Int32, 0))
+_cached_rows(kkt, name::Symbol, A, which::Symbol, ::VI) where {VI} = get!(() -> _sparse_rows(A, which), kkt.cols.cache, name)::_SparseRows{VI}
+
+# `y` scaled by `beta`, as `mul!` scales its destination before it adds the product
+@inline _scaled(y, beta) = isone(beta) ? y : (iszero(beta) ? zero(y) : y * beta)
+
+# Y = beta Y + alpha A X for the columns of the mask `M`, the matrices `A` of the instances with
+# the pattern `rows` and their values in the columns of `V`
+@noinline function _batch_mul!(Y, rows::_SparseRows, V, X, M, alpha, beta)
+    T = eltype(Y)
+    (size(Y, 1) == 0 || size(Y, 2) == 0) && return Y
+    _batch_mul_kernel!(get_backend(Y))(
+        Y, rows.ptr, rows.ind, rows.nz, rows.lo, rows.hi, rows.row, V, X, _flags(M, Y), T(alpha), T(beta); ndrange = size(Y),
+    )
+    return Y
+end
+@kernel function _batch_mul_kernel!(
+        y, @Const(ptr), @Const(ind), @Const(nz), @Const(lo), @Const(hi), @Const(row), @Const(v), @Const(x), @Const(flags), alpha, beta,
+    )
+    i, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        acc = zero(eltype(y))
+        for p in ptr[i]:(ptr[i + 1] - 1)
+            acc += v[nz[p], b] * x[ind[p], b]
+        end
+        # the column of a symmetric matrix from the diagonal down
+        if i <= length(lo)
+            for j in lo[i]:hi[i]
+                acc += v[j, b] * x[row[j], b]
+            end
+        end
+        y[i, b] = _scaled(y[i, b], beta) + alpha * acc
+    end
+end
+
+_bc(f, args...) = Base.Broadcast.broadcasted(f, args...)
+
+# kktmul! on the columns of the mask `M`
+function _batch_kktmul!(M, w, x, reg, du_diag, l_lower, u_lower, l_diag, u_diag, alpha, beta)
+    _assign_columns!(M, MadCore.primal(w), _bc((w, r, x) -> w + alpha * r * x, MadCore.primal(w), reg, MadCore.primal(x)))
+    _assign_columns!(M, MadCore.dual(w), _bc((w, d, x) -> w + alpha * d * x, MadCore.dual(w), du_diag, MadCore.dual(x)))
+    _assign_columns!(M, w.xp_lr, _bc((w, z) -> w - alpha * z, w.xp_lr, MadCore.dual_lb(x)))
+    _assign_columns!(M, w.xp_ur, _bc((w, z) -> w + alpha * z, w.xp_ur, MadCore.dual_ub(x)))
+    _assign_columns!(
+        M, MadCore.dual_lb(w),
+        _bc((w, x, l, z, d) -> beta * w + alpha * (x * l - z * d), MadCore.dual_lb(w), x.xp_lr, l_lower, MadCore.dual_lb(x), l_diag),
+    )
+    _assign_columns!(
+        M, MadCore.dual_ub(w),
+        _bc((w, x, u, z, d) -> beta * w + alpha * (x * u + z * d), MadCore.dual_ub(w), x.xp_ur, u_lower, MadCore.dual_ub(x), u_diag),
+    )
+    return w
+end
+
+function MadCore.mul!(w::GPUBatchKKTVector{T}, kkt::GPUBatchSparseKKT{T}, x::GPUBatchKKTVector{T}, alpha, beta, M) where {T}
+    hv, jv = MadCore.batch_values(kkt, nonzeros(kkt.hess_com)), MadCore.batch_values(kkt, nonzeros(kkt.jac_com))
+    wx, xx, wz, xz = MadCore.primal(w).data, MadCore.primal(x).data, MadCore.dual(w).data, MadCore.dual(x).data
+    _batch_mul!(wx, _cached_rows(kkt, :hess, kkt.hess_com, :symmetric), hv, xx, M, alpha, beta)
+    _batch_mul!(wx, _cached_rows(kkt, :jac_t, kkt.jac_com, :transpose), jv, xz, M, alpha, one(T))
+    _batch_mul!(wz, _cached_rows(kkt, :jac, kkt.jac_com, :rows), jv, xx, M, alpha, beta)
+    return _batch_kktmul!(M, w, x, kkt.reg, kkt.du_diag, kkt.l_lower, kkt.u_lower, kkt.l_diag, kkt.u_diag, alpha, beta)
+end
+
+function MadCore.mul!(w::GPUBatchKKTVector{T}, kkt::GPUBatchCondensedKKT{T}, x::GPUBatchKKTVector{T}, alpha, beta, M) where {T}
+    n, m, ns = size(kkt.hess_com, 1), size(kkt.jt_csc, 2), length(kkt.ind_ineq)
+    X, W = MadCore.full(x).data, MadCore.full(w).data
+    xx, xs, xz = MadCore._rows(X, 1:n), MadCore._rows(X, (n + 1):(n + ns)), MadCore._rows(X, (n + ns + 1):(n + ns + m))
+    wx, ws, wz = MadCore._rows(W, 1:n), MadCore._rows(W, (n + 1):(n + ns)), MadCore._rows(W, (n + ns + 1):(n + ns + m))
+    hv, jv = MadCore.batch_values(kkt, nonzeros(kkt.hess_com)), MadCore.batch_values(kkt, nonzeros(kkt.jt_csc))
+    _batch_mul!(wx, _cached_rows(kkt, :hess, kkt.hess_com, :symmetric), hv, xx, M, alpha, beta)
+    _batch_mul!(wx, _cached_rows(kkt, :jt, kkt.jt_csc, :rows), jv, xz, M, alpha, one(T))
+    _batch_mul!(wz, _cached_rows(kkt, :jt_t, kkt.jt_csc, :transpose), jv, xx, M, alpha, beta)
+    _assign_columns!(M, ws, _bc((w, z) -> beta * w - alpha * z, ws, MadCore._rows(xz, kkt.ind_ineq)))
+    wz_ineq = MadCore._rows(wz, kkt.ind_ineq)
+    _assign_columns!(M, wz_ineq, _bc((w, s) -> w - alpha * s, wz_ineq, xs))
+    return _batch_kktmul!(M, w, x, kkt.reg, kkt.du_diag, kkt.l_lower, kkt.u_lower, kkt.l_diag, kkt.u_diag, alpha, beta)
+end
+
+function MadCore.jtprod!(y::GPUColumns{T}, kkt::GPUBatchSparseKKT{T}, x::GPUColumns{T}, M) where {T}
+    jv = MadCore.batch_values(kkt, nonzeros(kkt.jac_com))
+    _batch_mul!(y.data, _cached_rows(kkt, :jac_t, kkt.jac_com, :transpose), jv, x.data, M, one(T), zero(T))
+    return y
+end
+
+function MadCore.foreach_column(::typeof(MadCore.set_aug_diagonal!), M, kkt::Union{GPUBatchSparseKKT, GPUBatchCondensedKKT})
+    _assign_columns!(M, kkt.pr_diag, _bc(identity, kkt.reg))
+    p_lb, p_ub = _rows(kkt.pr_diag, kkt.ind_lb), _rows(kkt.pr_diag, kkt.ind_ub)
+    _assign_columns!(M, p_lb, _bc((p, l, d) -> p - l / d, p_lb, kkt.l_lower, kkt.l_diag))
+    _assign_columns!(M, p_ub, _bc((p, u, d) -> p - u / d, p_ub, kkt.u_lower, kkt.u_diag))
+    return
+end
+
+# reduce_rhs! and finish_aug_solve! on the columns of the mask `M`
+function _batch_reduce_rhs!(M, kkt, w)
+    _assign_columns!(M, w.xp_lr, _bc((x, z, d) -> x - z / d, w.xp_lr, MadCore.dual_lb(w), kkt.l_diag))
+    _assign_columns!(M, w.xp_ur, _bc((x, z, d) -> x - z / d, w.xp_ur, MadCore.dual_ub(w), kkt.u_diag))
+    return
+end
+function _batch_finish_aug_solve!(M, kkt, w)
+    _assign_columns!(M, MadCore.dual_lb(w), _bc((z, l, x, d) -> (-z + l * x) / d, MadCore.dual_lb(w), kkt.l_lower, w.xp_lr, kkt.l_diag))
+    _assign_columns!(M, MadCore.dual_ub(w), _bc((z, u, x, d) -> (z - u * x) / d, MadCore.dual_ub(w), kkt.u_lower, w.xp_ur, kkt.u_diag))
+    return
+end
+
+function MadCore.solve_kkt_together!(kkt::GPUBatchSparseKKT, w::GPUBatchKKTVector, M)
+    _batch_reduce_rhs!(M, kkt, w)
+    MadCore.solve!(kkt.linear_solver, MadCore._rows(MadCore.full(w).data, 1:size(MadCore.primal_dual(w), 1)), M)
+    _batch_finish_aug_solve!(M, kkt, w)
+    return w
+end
+
+function MadCore.solve_kkt_together!(kkt::GPUBatchCondensedKKT{T}, w::GPUBatchKKTVector{T}, M) where {T}
+    n, m, ns = size(kkt.hess_com, 1), size(kkt.jt_csc, 2), length(kkt.ind_ineq)
+    W = MadCore.full(w).data
+    wx, ws, wz = MadCore._rows(W, 1:n), MadCore._rows(W, (n + 1):(n + ns)), MadCore._rows(W, (n + ns + 1):(n + ns + m))
+    Σs = MadCore._rows(kkt.pr_diag.data, (n + 1):(n + ns))
+    buffer, buffer2, buffer3, D = kkt.buffer.data, kkt.buffer2.data, kkt.buffer3.data, kkt.diag_buffer.data
+    jv = MadCore.batch_values(kkt, nonzeros(kkt.jt_csc))
+    Jt, JtT = _cached_rows(kkt, :jt, kkt.jt_csc, :rows), _cached_rows(kkt, :jt_t, kkt.jt_csc, :transpose)
+    _batch_reduce_rhs!(M, kkt, w)
+    # as condense_rhs!
+    if ns == m
+        _assign_columns!(M, buffer, _bc((d, z, s, σ) -> d * (z + s / σ), D, wz, ws, Σs))
+        _batch_mul!(wx, Jt, jv, buffer, M, one(T), one(T))
+    else
+        _assign_columns!(M, buffer, _bc(identity, wz))
+        b_ineq = MadCore._rows(buffer, kkt.ind_ineq)
+        _assign_columns!(M, b_ineq, _bc((r, s, σ) -> r + s / σ, b_ineq, ws, Σs))
+        _assign_columns!(M, buffer3, _bc(*, D, buffer))
+        _batch_mul!(wx, Jt, jv, buffer3, M, one(T), one(T))
+    end
+    MadCore.solve!(kkt.linear_solver, wx, M)
+    # as expand_solution!
+    _batch_mul!(buffer2, JtT, jv, wx, M, one(T), zero(T))
+    if ns == m
+        _assign_columns!(M, wz, _bc((r, d, y) -> -r + d * y, buffer, D, buffer2))
+        _assign_columns!(M, ws, _bc((s, z, σ) -> (s + z) / σ, ws, wz, Σs))
+    else
+        _assign_columns!(M, wz, _bc((d, y, r) -> d * (y - r), D, buffer2, buffer))
+        _assign_columns!(M, ws, _bc((s, z, σ) -> (s + z) / σ, ws, MadCore._rows(wz, kkt.ind_ineq), Σs))
+    end
+    _batch_finish_aug_solve!(M, kkt, w)
+    return w
+end
+
+# build_kkt! of the condensed systems of the instances of the mask `M`: the diagonal D of the
+# condensed rows (with the equality shift of each instance), then the condensed matrices, with
+# the additions of `build_condensed_aug_coord!` in its order.
+function MadCore.build_kkt!(kkt::GPUBatchCondensedKKT{T}, M) where {T}
+    n, ns = size(kkt.hess_com, 1), length(kkt.ind_ineq)
+    Σs = MadCore._rows(kkt.pr_diag.data, (n + 1):(n + ns))
+    Σd, D = kkt.du_diag.data, kkt.diag_buffer.data
+    if isempty(kkt.ind_eq)
+        _assign_columns!(M, D, _bc((s, d) -> s / (1 - d * s), Σs, Σd))
+    else
+        _assign_columns!(M, D, _bc(identity, zero(T)))
+        D_ineq = MadCore._rows(D, kkt.ind_ineq)
+        _assign_columns!(M, D_ineq, _bc((s, d) -> s / (1 - d * s), Σs, MadCore._rows(Σd, kkt.ind_ineq)))
+        # the shift of each instance, as _set_eq_weights!
+        δ = _eq_shifts!(kkt, M)
+        D_eq = MadCore._rows(D, kkt.ind_eq)
+        _assign_columns!(M, D_eq, _bc((δ, d) -> one(T) / (δ - d), δ, MadCore._rows(Σd, kkt.ind_eq)))
+    end
+    aug, hv, jv = MadCore.batch_values(kkt, nonzeros(kkt.aug_com)), MadCore.batch_values(kkt, nonzeros(kkt.hess_com)), MadCore.batch_values(kkt, nonzeros(kkt.jt_csc))
+    backend, flags, B = get_backend(aug), _flags(M, aug), size(aug, 2)
+    _assign_columns!(M, aug, _bc(identity, zero(T)))
+    length(kkt.hptr) > 0 && _batch_add_map_kernel!(backend)(aug, kkt.hptr, hv, flags; ndrange = (length(kkt.hptr), B))
+    length(kkt.dptr) > 0 && _batch_add_map_kernel!(backend)(aug, kkt.dptr, kkt.pr_diag.data, flags; ndrange = (length(kkt.dptr), B))
+    length(kkt.ext.jptrptr) > 1 &&
+        _batch_jtsj_kernel!(backend)(aug, kkt.jptr, kkt.ext.jptrptr, jv, D, flags; ndrange = (length(kkt.ext.jptrptr) - 1, B))
+    return
+end
+
+# The equality shift of each instance of the mask `M` for its factorization, as _set_eq_weights!:
+# a row on the device
+function _eq_shifts!(kkt, M)
+    T = eltype(kkt.du_diag)
+    δ = get!(() -> MadCore.BatchVector{T}(MadCore.nbatch(kkt)), kkt.cols.cache, :eq_shift)::MadCore.BatchVector{T}
+    for b in M
+        e = MadCore.column(kkt, b).eq_shift
+        δ[b] = e.override > 0 ? e.override : e.base
+        e.override = zero(e.override)
+        e.current = δ[b]
+    end
+    return device_row(δ, kkt.du_diag.data)
+end
+
+@kernel function _batch_add_map_kernel!(y, @Const(ptr), @Const(x), @Const(flags))
+    k, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        i, j = ptr[k]
+        y[i, b] += x[j, b]
+    end
+end
+@kernel function _batch_jtsj_kernel!(y, @Const(ptr), @Const(ptrptr), @Const(x), @Const(s), @Const(flags))
+    g, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        for k in ptrptr[g]:(ptrptr[g + 1] - 1)
+            i, (j, l, r) = ptr[k]
+            y[i, b] += s[j, b] * x[l, b] * x[r, b]
+        end
+    end
+end

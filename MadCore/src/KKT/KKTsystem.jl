@@ -388,7 +388,8 @@ function batch(kkt::K, B::Integer, linear_solver; together::Bool = false) where 
     fields = map(1:fieldcount(K)) do i
         name, f = fieldname(K, i), Base.inferencebarrier(getfield(kkt, i))
         if name === :cols
-            (; systems = cols, storage = map(r -> store[r], roots))
+            # the data that the GPU methods of the operations of the batch keep
+            (; systems = cols, storage = map(r -> store[r], roots), cache = Dict{Symbol, Any}())
         elseif name === :linear_solver
             batch_solver === nothing ? LinearSolverBarrier([c.linear_solver for c in cols]) : batch_solver
         elseif f isa VT
@@ -425,6 +426,24 @@ _within(a, r) = a === r || (
 _systems(cols::AbstractVector) = cols
 _systems(cols::NamedTuple) = cols.systems
 column(kkt::SparseBatchKKTSystem, b) = kkt.cols === nothing ? kkt : _systems(kkt.cols)[b]
+
+"""
+    batch_values(kkt, a)
+
+The values of the KKT systems of the batch `kkt` of several instances whose array of values is
+`a` in instance 1 (`column(kkt, 1)`, whose arrays the batch shares as its structure: the
+nonzeros of its sparse matrices, the values of its COO matrices): a matrix with a column per
+instance. The batched kernels of the GPU extension read the values of a sparse matrix of the
+instances this way.
+"""
+function batch_values(kkt::SparseBatchKKTSystem, a::AbstractVector)
+    for S in kkt.cols.storage
+        UInt(pointer(S)) <= UInt(pointer(a)) || continue
+        offset = Int((UInt(pointer(a)) - UInt(pointer(S))) ÷ sizeof(eltype(a)))
+        offset + length(a) <= size(S, 1) && return _rows(S, (offset + 1):(offset + length(a)))
+    end
+    throw(ArgumentError("the array is not an array of values of instance 1 of the batch"))
+end
 nbatch(kkt::SparseBatchKKTSystem) = kkt.cols === nothing ? 1 : length(_systems(kkt.cols))
 _vector_type(::AbstractKKTSystem{T, VT}) where {T, VT} = VT
 
