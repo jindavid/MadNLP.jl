@@ -1185,9 +1185,7 @@ function second_order_correction(
             end
         end
         # c_soc <- alpha_soc * c_soc + c(x_soc), as in Ipopt
-        foreach_column(P, c_soc, alpha_soc, get_c_trial(solver)) do c_soc, alpha_soc, c_trial
-            c_soc .= alpha_soc .* c_soc .+ c_trial
-        end
+        foreach_column(_update_c_soc!, P, c_soc, alpha_soc, get_c_trial(solver))
     end
     @trace(get_logger(solver),"Second-order correction terminated.")
 

@@ -100,3 +100,62 @@ NLPM.hess_structure!(s::StackedModels, rows::AbstractVector, cols::AbstractVecto
         end
     end
 end
+
+# Families that go through the restoration phases and the second-order correction (as in
+# MadNLP/test/batch_test.jl): the example of Wächter and Biegler (2000), which enters the
+# restoration phase from x0 = (-2, 1, 1) with a = -1 and b = 1/2; the disk with the half-plane
+# x1 + x2 >= c, infeasible for c > sqrt(2) (the robust phase, then the feasibility rescue); the
+# Maratos example, whose full steps the second-order correction takes.
+function wachbieg_model(a, b, x0)
+    m = MadNLPTests.Model()
+    @variable(m, x1, start = x0[1])
+    @variable(m, x2 >= 0, start = x0[2])
+    @variable(m, x3 >= 0, start = x0[3])
+    @constraint(m, x1^2 - x2 + a == 0)
+    @constraint(m, x1 - x3 - b == 0)
+    @objective(m, Min, x1)
+    return NLPModelsJuMP.MathOptNLPModel(m)
+end
+function disk_model(c, x0)
+    m = MadNLPTests.Model()
+    @variable(m, x[i = 1:2], start = x0[i])
+    @constraint(m, x[1]^2 + x[2]^2 <= 1.0)
+    @constraint(m, x[1] + x[2] >= c)
+    @objective(m, Min, x[1]^2 - x[2]^2 + 0.1 * x[1] * x[2] / (x[1]^2 + x[2]^2))
+    return NLPModelsJuMP.MathOptNLPModel(m)
+end
+function maratos_model(t)
+    m = MadNLPTests.Model()
+    @variable(m, x[i = 1:2], start = (cos(t), sin(t))[i])
+    @constraint(m, x[1]^2 + x[2]^2 == 1)
+    @objective(m, Min, 2 * (x[1]^2 + x[2]^2 - 1) - x[1])
+    return NLPModelsJuMP.MathOptNLPModel(m)
+end
+
+@testset "Restoration phases and second-order corrections of a batch on a GPU" begin
+    families = (
+        "restoration" => [
+            wachbieg_model(a, b, x0) for (a, b, x0) in ((-1.0, 0.5, [-2.0, 1.0, 1.0]), (1.0, 0.5, [-2.0, 1.0, 1.0]), (-1.0, 0.5, [3.0, 1.0, 1.0]), (-2.0, 1.0, [-2.0, 2.0, 1.0]))
+        ],
+        "infeasible" => [disk_model(c, x0) for (c, x0) in ((1.0, [0.5, 0.5]), (3.0, [1.0, 1.0]), (1.2, [0.2, -0.3]), (3.0, [0.5, 2.0]))],
+        "second-order correction" => [maratos_model(t) for t in range(0.2, 6.0; length = 5)],
+    )
+    solution(r) = Array(r.solution)
+    for (name, cpu_models) in families, preset in (MadNLP.ShiftedPreset, MadNLP.CondensedPreset)
+        @testset "$name, $(nameof(preset))" begin
+            models = map(gpu_model, cpu_models)
+            options = (; preset, print_level = MadNLP.ERROR)
+            singles = [madnlp(m; options...) for m in models]
+            results = madnlp(models; options...)
+            for (r, s) in zip(results, singles)
+                @test r.status == s.status
+                # the path of an infeasible instance to its detection depends on the last bits of
+                # its reductions, whose order differs between a batch and a single solve on a GPU
+                s.status == MadNLP.INFEASIBLE_PROBLEM_DETECTED && continue
+                @test r.iter == s.iter
+                @test r.counters.restoration_cnt == s.counters.restoration_cnt
+                @test norm(solution(r) - solution(s), Inf) <= 1.0e-8 * max(1, norm(solution(s), Inf))
+            end
+        end
+    end
+end

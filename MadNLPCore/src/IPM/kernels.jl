@@ -225,11 +225,24 @@ end
 
 # the primal regularization of the restoration phase, of one instance
 _set_reg_RR!(reg, r, zeta, D_R) = (reg .= r .+ zeta .* D_R .^ 2; reg)
+# the duals of the slacks of the restoration phase at its start, of one instance
+_set_RR_duals!(zp, zn, pp, nn, mu) = (zp .= mu ./ pp; zn .= mu ./ nn; nothing)
+# the gradient of the proximal term of the restoration phase, of one instance
+_set_f_R!(f_R, zeta, D_R, x, x_ref) = (f_R .= zeta .* D_R .^ 2 .* (x .- x_ref); nothing)
+# the constraint rows of the right-hand side of the restoration phase, of one instance
+_set_rhs_RR!(py, c, y, pp, nn, zp, zn, mu, rho) = (
+    py .= .- c .+ pp .- nn .+
+        (mu .- (rho .- y) .* pp) ./ zp .-
+        (mu .- (rho .+ y) .* nn) ./ zn; nothing
+)
+# the right-hand side of the next second-order correction, c_soc <- alpha_soc * c_soc + c(x_soc),
+# of one instance
+_update_c_soc!(c_soc, alpha, c_trial) = (c_soc .= alpha .* c_soc .+ c_trial; nothing)
+# the gradient of the barrier problem in the inertia-free test, of one instance
+_set_g_ifr!(g, f, x, xl, xu, jacl, mu) = (g .= f .- mu ./ (x .- xl) .+ mu ./ (xu .- x) .+ jacl; nothing)
 
 function set_f_RR!(solver::AbstractMadNLPSolver, RR::RobustRestorer, M)
-    foreach_column(M, RR.f_R, RR.zeta, RR.D_R, full(get_x(solver)), RR.x_ref) do f_R, zeta, D_R, x, x_ref
-        f_R .= zeta .* D_R .^ 2 .* (x .- x_ref)
-    end
+    foreach_column(_set_f_R!, M, RR.f_R, RR.zeta, RR.D_R, full(get_x(solver)), RR.x_ref)
     return
 end
 
@@ -246,11 +259,7 @@ function set_aug_rhs_RR!(
     pzu = dual_ub(get_p(solver))
 
     @masked M px .= .- RR.f_R .+ zl .- zu .- get_jacl(solver)
-    foreach_column(M, py, get_c(solver), get_y(solver), RR.pp, RR.nn, RR.zp, RR.zn, RR.mu_R) do py, c, y, pp, nn, zp, zn, mu
-        py .= .- c .+ pp .- nn .+
-            (mu .- (rho .- y) .* pp) ./ zp .-
-            (mu .- (rho .+ y) .* nn) ./ zn
-    end
+    foreach_column(_set_rhs_RR!, M, py, get_c(solver), get_y(solver), RR.pp, RR.nn, RR.zp, RR.zn, RR.mu_R, rho)
 
     foreach_column(
         _set_compl_rhs!, M, pzl, pzu,
@@ -275,9 +284,7 @@ function set_g_ifr!(solver::AbstractMadNLPSolver, g::AbstractArray, M)
     x = full(get_x(solver))
     xl = full(get_xl(solver))
     xu = full(get_xu(solver))
-    return foreach_column(M, g, f, x, xl, xu, get_jacl(solver), solver.mu) do g, f, x, xl, xu, jacl, mu
-        g .= f .- mu ./ (x .- xl) .+ mu ./ (xu .- x) .+ jacl
-    end
+    return foreach_column(_set_g_ifr!, M, g, f, x, xl, xu, get_jacl(solver), solver.mu)
 end
 
 # Finish RR

@@ -136,10 +136,7 @@ function initialize_robust_restorer!(solver::AbstractMadNLPSolver{T}, M = allcol
     rho = get_opt(solver).rho
     foreach_column(populate_RR_nn!, M, RR.nn, get_c(solver), RR.mu_R, rho)
     @masked M RR.pp .= get_c(solver) .+ RR.nn
-    foreach_column(M, RR.zp, RR.zn, RR.pp, RR.nn, RR.mu_R) do zp, zn, pp, nn, mu
-        zp .= mu ./ pp
-        zn .= mu ./ nn
-    end
+    foreach_column(_set_RR_duals!, M, RR.zp, RR.zn, RR.pp, RR.nn, RR.mu_R)
 
     colmap!(RR.obj_val_R, get_obj_val_R, M, RR.pp, RR.nn, RR.D_R, full(get_x(solver)), RR.x_ref, get_opt(solver).rho, RR.zeta)
     foreach_column(fill!, M, RR.f_R, zero(T))
