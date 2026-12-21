@@ -275,13 +275,29 @@ updates_z_together(cb) = false
 updates_z_together(::BatchCallback{T, VT, <:MakeParameter, CB, <:BatchEvaluation}) where {T, VT, CB} = true
 function update_z_together!(cb::BatchCallback{T}, stats) where {T}
     E = cb.evaluation
-    X, G = E.x_full.data, E.g_full.data
-    B, nvar = nbatch(cb), size(X, 1)
+    X = E.x_full.data
+    B = nbatch(cb)
     Y = similar(X, size(E.con_buffer, 1), B)
     for b in 1:B
         copyto!(view(X, :, b), stats[b].solution)
         copyto!(view(Y, :, b), stats[b].multipliers)
     end
+    G = lagrangian_gradient!(cb, X, Y)
+    ind_fixed, sign = cb.fixed_handler.fixed, cb.obj_sign
+    for b in 1:B
+        g_fixed = _column_rows(view(G, :, b), ind_fixed)
+        _column_rows(stats[b].multipliers_L, ind_fixed) .= sign .* max.(zero(T), sign .* g_fixed)
+        _column_rows(stats[b].multipliers_U, ind_fixed) .= sign .* max.(zero(T), .-sign .* g_fixed)
+    end
+    return
+end
+
+# The gradients of the Lagrangians of the instances of a batch model, ∇f + ∇cᵀy at the points `X`
+# (in all variables) with the multipliers `Y`, in `cb.evaluation.g_full`
+function lagrangian_gradient!(cb::BatchCallback{T}, X, Y) where {T}
+    E = cb.evaluation
+    G = E.g_full.data
+    B, nvar = nbatch(cb), size(X, 1)
     NLPModels.grad!(E.nlp, X, G) # ∇f
     JTV = similar(G) # ∇cᵀ y
     if E.nlp.meta.jtprod_available
@@ -297,13 +313,7 @@ function update_z_together!(cb::BatchCallback{T}, stats) where {T}
         copyto!(JTV, out)
     end
     G .+= JTV
-    ind_fixed, sign = cb.fixed_handler.fixed, cb.obj_sign
-    for b in 1:B
-        g_fixed = _column_rows(view(G, :, b), ind_fixed)
-        _column_rows(stats[b].multipliers_L, ind_fixed) .= sign .* max.(zero(T), sign .* g_fixed)
-        _column_rows(stats[b].multipliers_U, ind_fixed) .= sign .* max.(zero(T), .-sign .* g_fixed)
-    end
-    return
+    return G
 end
 
 # The instances of a batch model have bounds of the same classes as instance 1: the index sets

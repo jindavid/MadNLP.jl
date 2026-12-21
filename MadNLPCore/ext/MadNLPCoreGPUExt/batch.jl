@@ -192,3 +192,69 @@ end
 foreach_column(::typeof(MadNLPCore._cgls_gradient!), M, s::GPUColumns, free, d, lambda) =
     masked_broadcast!(M, s, _broadcast((s, f, l, d) -> s * f - l * d, s, free, lambda, d))
 foreach_column(::typeof(MadNLPCore._cgls_direction!), M, p::GPUColumns, s, beta) = masked_broadcast!(M, p, _broadcast((s, b, p) -> s + b * p, s, beta, p))
+
+#=
+    The statistics of the instances of a model of the batch API on a GPU (solver.jl): the vectors
+    of the results of all instances computed together, with the arithmetic of `update!` of each
+    instance (and of `update_z_together!` for the fixed variables), then copied to the vectors of
+    the statistics of each instance. The vectors of the statistics are allocated without values,
+    which `update_stats!` gives them at the end of the solve.
+=#
+_results_together(solver) = MadCore.nbatch(solver) > 1 && (cb = MadCore.get_cb(solver); cb isa MadCore.BatchCallback && cb.evaluation isa MadCore.BatchEvaluation)
+
+function MadNLPCore.execution_stats(solver::MadNLPCore.MadNLPSolver{T, VT}, nlp::MadCore.NLPModels.AbstractBatchNLPModel) where {T, VT <: AbstractGPUVector}
+    _results_together(solver) || return invoke(MadNLPCore.execution_stats, Tuple{Any, MadCore.NLPModels.AbstractBatchNLPModel}, solver, nlp)
+    v = MadCore.get_x0(MadCore.get_nlp(MadNLPCore.instance(solver, 1)))
+    n, m = MadCore.get_nvar(nlp), MadCore.get_ncon(nlp)
+    return [
+        MadCore.MadNLPExecutionStats(
+                MadCore.get_opt(solver), solver.status[b], similar(v, n), zero(T), similar(v, m), zero(T), zero(T),
+                similar(v, m), similar(v, n), similar(v, n), 0, solver.icnt[b],
+            ) for b in MadCore.allcolumns(solver)
+    ]
+end
+
+function MadNLPCore.update_stats!(stats::AbstractVector{<:MadCore.MadNLPExecutionStats}, solver::MadNLPCore.MadNLPSolver{T, VT}) where {T, VT <: AbstractGPUVector}
+    _results_together(solver) || return invoke(MadNLPCore.update_stats!, Tuple{AbstractVector{<:MadCore.MadNLPExecutionStats}, Any}, stats, solver)
+    cb = MadCore.get_cb(solver)
+    E = cb.evaluation
+    sign = cb.obj_sign
+    x, xs = MadCore.variable(MadCore.get_x(solver)), MadCore.slack(MadCore.get_x(solver))
+    # unpack_x!: all variables, the fixed ones with their values
+    X = MadCore._full_point(E, cb, x)
+    # unpack_y!
+    Y = similar(X, size(E.con_buffer, 1), size(X, 2))
+    Y .= (MadCore.get_y(solver).data .* E.con_scale.data) .* (sign ./ E.obj_scale.data)
+    # unpack_z!, and the multipliers of the fixed variables
+    ZL, ZU = similar(X), similar(X)
+    zl, zu = MadCore.variable(MadCore.get_zl(solver)).data, MadCore.variable(MadCore.get_zu(solver)).data
+    if E.free === nothing
+        ZL .= zl .* (sign ./ E.obj_scale.data)
+        ZU .= zu .* (sign ./ E.obj_scale.data)
+    else
+        MadCore._rows(ZL, E.free.variables) .= zl .* (sign ./ E.obj_scale.data)
+        MadCore._rows(ZU, E.free.variables) .= zu .* (sign ./ E.obj_scale.data)
+        G = MadCore.lagrangian_gradient!(cb, X, Y)
+        fixed = cb.fixed_handler.fixed
+        MadCore._rows(ZL, fixed) .= sign .* max.(zero(T), sign .* MadCore._rows(G, fixed))
+        MadCore._rows(ZU, fixed) .= sign .* max.(zero(T), .-sign .* MadCore._rows(G, fixed))
+    end
+    # the constraints, with the right-hand side and the slacks, without their scaling
+    C = MadCore.get_c(solver).data .+ MadCore.get_rhs(solver).data
+    MadCore._rows(C, MadCore.get_ind_ineq(solver)) .+= xs.data
+    C ./= E.con_scale.data
+    for b in MadCore.allcolumns(solver)
+        s = stats[b]
+        s.status = solver.status[b]
+        copyto!(s.solution, view(X, :, b))
+        copyto!(s.multipliers, view(Y, :, b))
+        copyto!(s.multipliers_L, view(ZL, :, b))
+        copyto!(s.multipliers_U, view(ZU, :, b))
+        copyto!(s.constraints, view(C, :, b))
+        s.objective = MadCore.unpack_obj(MadCore.column(cb, b), solver.obj_val[b])
+        s.dual_feas = solver.inf_du[b]
+        s.primal_feas = solver.inf_pr[b]
+        s.iter = solver.icnt[b].k
+    end
+    return stats
+end
