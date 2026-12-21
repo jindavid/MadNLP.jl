@@ -277,14 +277,81 @@ all_active(::Base.OneTo) = true
 
 For each column `b` of the mask `M`, `out[b] = f(column(args[1], b), column(args[2], b), ...)`;
 the other entries of `out` are left as they are. `f` is the function of one instance, on the
-objects of one instance, so `out[b]` is the value of a single solve, bit for bit.
+objects of one instance, so `out[b]` is the value of a single solve, bit for bit. (A batch of
+several instances on a GPU computes the reductions of `f` for all columns in one kernel instead:
+[`column_reductions`](@ref).)
 """
-@inline function colmap!(out::AbstractVector, f::F, M, args::Vararg{Any, N}) where {F, N}
+@inline colmap!(out::AbstractVector, f::F, M, args::Vararg{Any, N}) where {F, N} =
+    _colmap!(column_reductions(f, args...), out, f, M, args...)
+@inline function _colmap!(::Nothing, out::AbstractVector, f::F, M, args::Vararg{Any, N}) where {F, N}
     for b in M
         out[b] = f(map(a -> column(a, b), args)...)
     end
     return out
 end
+
+"""
+    colmaps!(M, (out₁, f₁, args₁...), (out₂, f₂, args₂...), ...)
+
+`colmap!(outₖ, fₖ, M, argsₖ...)` for k = 1, 2, ..., in this order: the reductions of a stage on
+the columns of one mask. A batch of several instances on a GPU computes them in one kernel and
+reads them in one copy, so the arguments of `fₖ` on the device must not depend on an earlier
+`outⱼ`; `fₖ` may use the value `outⱼ[b]` on the host, after its reductions.
+"""
+@inline colmaps!(M, maps::Vararg{Tuple, K}) where {K} = _colmaps!(map(_column_reductions, maps), M, maps)
+@inline function _colmaps!(specs, M, maps::Tuple)
+    map(m -> colmap!(m[1], m[2], M, Base.tail(Base.tail(m))...), maps)
+    return
+end
+# the reductions of the map `(out, f, args...)`
+_column_reductions(m::Tuple) = column_reductions(m[2], Base.tail(Base.tail(m))...)
+
+"""
+    column_reductions(f, args...)
+
+The reductions over the columns that give `colmap!(out, f, M, args...)` on a batch whose columns a
+kernel reduces together (a batch of several instances on a GPU), or `nothing`: then `colmap!`
+calls `f` column by column.
+"""
+column_reductions(f, args...) = nothing
+
+"""
+    ColumnReductions(like, reductions, finish)
+
+The reductions over the columns of a `colmap!` on a batch whose data is on the device of the
+array `like` (a `BatchMatrix`: its data): the tuple `reductions` of `(op, init, f, args...)`, as
+[`reduce_columns!`](@ref) takes them, and the function `finish(r, b)` that gives the value of
+column `b` from the tuple `r` of its results.
+"""
+struct ColumnReductions{L, R <: Tuple, F}
+    like::L
+    reductions::R
+    finish::F
+end
+ColumnReductions(x::BatchMatrix, reductions::Tuple, finish) = ColumnReductions(x.data, reductions, finish)
+
+_colmap!(spec::ColumnReductions, out::AbstractVector, f, M, args...) = (_reduce_together!(M, ((spec, out),)); out)
+_colmaps!(specs::Tuple{Vararg{ColumnReductions}}, M, maps::Tuple) = _reduce_together!(M, map((spec, m) -> (spec, m[1]), specs, maps))
+
+# The reductions of the pairs `(spec, out)` in one call of `reduce_columns!`, then the values of
+# each pair, in their order
+function _reduce_together!(M, pairs)
+    isempty(M) && return
+    R = reduce_columns!(first(first(pairs)).like, M, _all_reductions(pairs)...)
+    _finish!(pairs, R, M, 0)
+    return
+end
+_all_reductions(pairs::Tuple) = (first(pairs)[1].reductions..., _all_reductions(Base.tail(pairs))...)
+_all_reductions(::Tuple{}) = ()
+function _finish!(pairs::Tuple, R, M, offset)
+    spec, out = first(pairs)
+    K = length(spec.reductions)
+    for b in M
+        out[b] = spec.finish(ntuple(k -> R[b, offset + k], Val(K)), b)
+    end
+    return _finish!(Base.tail(pairs), R, M, offset + K)
+end
+_finish!(::Tuple{}, R, M, offset) = nothing
 
 """
     reduce_columns!(like, M, reductions...)

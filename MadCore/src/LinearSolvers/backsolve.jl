@@ -74,8 +74,7 @@ function solve_refine!(
 
         @timed_region iterator.cnt :kkt_mul_time mul!(w, iterator.kkt, x, -one(T), one(T), refining)
 
-        colmap!(norm_w, norm, refining, full(w), Inf)
-        colmap!(norm_x, norm, refining, full(x), Inf)
+        colmaps!(refining, (norm_w, norm, full(w), Inf), (norm_x, norm, full(x), Inf))
         for i in refining
             cnt = iterator.icnt[i]
             cnt.kkt_mul_cnt += 1

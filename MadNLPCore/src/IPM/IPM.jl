@@ -172,7 +172,7 @@ const MASKS = (
     :regular, :sub, # the stages of the regular iteration, and a subset of their instances
     :barrier, :monotone, :quality, :golden, # the barrier update
     :line_search, :soc, :soc_round, :watchdog, # the line search, its second-order correction; the watchdog
-    :ic, :ic_round, :ic_solve, :ic_accurate, :accurate, # the inertia correction
+    :ic, :ic_round, :ic_solve, :ic_accurate, # the inertia correction
     :restore, :robust, :start, :back, # the restoration phases, the instances that start one, that return
     :one, # one instance: the feasibility rescue
 )

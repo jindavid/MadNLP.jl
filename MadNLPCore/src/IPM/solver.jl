@@ -522,20 +522,18 @@ function _check_convergence!(solver::AbstractMadNLPSolver{T}, R) where {T}
     w = solver._work
     opt = get_opt(solver)
     jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver), R)
-    colmap!(w.sd, get_sd, R, get_y(solver), get_zl_r(solver), get_zu_r(solver), T(opt.s_max))
-    colmap!(w.sc, get_sc, R, get_zl_r(solver), get_zu_r(solver), T(opt.s_max))
-    colmap!(solver.inf_pr, get_inf_pr, R, get_c(solver))
-    colmap!(
-        solver.inf_du,
-        get_inf_du,
+    inf_pr_orig_entries!(solver, R)
+    colmaps!(
         R,
-        full(get_f(solver)),
-        full(get_zl(solver)),
-        full(get_zu(solver)),
-        get_jacl(solver),
-        w.sd,
+        (w.sd, get_sd, get_y(solver), get_zl_r(solver), get_zu_r(solver), T(opt.s_max)),
+        (w.sc, get_sc, get_zl_r(solver), get_zu_r(solver), T(opt.s_max)),
+        (solver.inf_pr, get_inf_pr, get_c(solver)),
+        (solver.inf_du, get_inf_du, full(get_f(solver)), full(get_zl(solver)), full(get_zu(solver)), get_jacl(solver), w.sd),
+        (solver.inf_compl, get_inf_compl, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), w.sc),
+        # the measure of the convergence test, and the norm of the divergence test
+        (w.inf_pr_orig, norm, _inf_pr_orig_buffer(solver), Inf),
+        (w.norm, norm, variable(get_x(solver)), Inf),
     )
-    colmap!(solver.inf_compl, get_inf_compl, R, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), w.sc)
 
     print_iter(solver, R)
 
@@ -544,9 +542,8 @@ function _check_convergence!(solver::AbstractMadNLPSolver{T}, R) where {T}
     for b in R
         !(get_intermediate_callback(solver)(instance(solver, b), UserCallbackRegular())::Bool) && end_regular!(solver, b, USER_REQUESTED_STOP)
     end
-    # The convergence test uses this measure in place of the slack residual; the filter and the
-    # barrier sub-problem keep the slack residual.
-    get_inf_pr_orig!(w.inf_pr_orig, solver, R)
+    # The convergence test uses the measure inf_pr_orig in place of the slack residual; the filter
+    # and the barrier sub-problem keep the slack residual.
     for b in R
         cnt = solver.icnt[b]
         inf_total = max(w.inf_pr_orig[b], solver.inf_du[b], solver.inf_compl[b])
@@ -562,10 +559,8 @@ function _check_convergence!(solver::AbstractMadNLPSolver{T}, R) where {T}
     # As in Ipopt, the iterates diverge when the primal variables grow past the tolerance.
     # A watchdog trial step may blow up the iterate before the rollback, so the test waits
     # until the watchdog ends.
-    sub = mask!(b -> !watchdog_active(solver, b), solver._masks.sub, R)
-    colmap!(w.norm, norm, sub, variable(get_x(solver)), Inf)
-    for b in sub
-        w.norm[b] > opt.diverging_iterates_tol && end_regular!(solver, b, DIVERGING_ITERATES)
+    for b in R
+        !watchdog_active(solver, b) && w.norm[b] > opt.diverging_iterates_tol && end_regular!(solver, b, DIVERGING_ITERATES)
     end
     for b in R
         if solver.icnt[b].k >= opt.max_iter
@@ -737,17 +732,12 @@ end
 function restore_iteration!(solver::AbstractMadNLPSolver{T}, S) where {T}
     w = solver._work
     opt = get_opt(solver)
-    alpha_max = colmap!(
-        w.alpha_max,
-        get_alpha_max,
+    alpha_max, alpha_du = w.alpha_max, w.alpha_du
+    colmaps!(
         S,
-        primal(get_x(solver)),
-        primal(get_xl(solver)),
-        primal(get_xu(solver)),
-        primal(get_d(solver)),
-        solver.tau,
+        (alpha_max, get_alpha_max, primal(get_x(solver)), primal(get_xl(solver)), primal(get_xu(solver)), primal(get_d(solver)), solver.tau),
+        (alpha_du, get_alpha_z, get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), solver.tau),
     )
-    alpha_du = colmap!(w.alpha_du, get_alpha_z, S, get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), solver.tau)
     for b in S
         solver.alpha[b] = min(alpha_max[b], alpha_du[b])
     end
@@ -797,8 +787,12 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}, S) where {T}
         solver.resto_error[b] = F_trial[b]
     end
 
-    theta = colmap!(w.theta, get_theta, S, get_c(solver))
-    varphi = colmap!(w.varphi, get_varphi, S, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu)
+    theta, varphi = w.theta, w.varphi
+    colmaps!(
+        S,
+        (theta, get_theta, get_c(solver)),
+        (varphi, get_varphi, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu),
+    )
 
     for b in S
         cnt = solver.icnt[b]
@@ -818,22 +812,16 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}, S) where {T}
     end
 
 
-    colmap!(w.sd, get_sd, S, get_y(solver), get_zl_r(solver), get_zu_r(solver), opt.s_max)
-    colmap!(w.sc, get_sc, S, get_zl_r(solver), get_zu_r(solver), opt.s_max)
-    colmap!(solver.inf_pr, get_inf_pr, S, get_c(solver))
-    colmap!(
-        solver.inf_du,
-        get_inf_du,
+    compl_args = (get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver))
+    colmaps!(
         S,
-        primal(get_f(solver)),
-        primal(get_zl(solver)),
-        primal(get_zu(solver)),
-        get_jacl(solver),
-        w.sd,
+        (w.sd, get_sd, get_y(solver), get_zl_r(solver), get_zu_r(solver), opt.s_max),
+        (w.sc, get_sc, get_zl_r(solver), get_zu_r(solver), opt.s_max),
+        (solver.inf_pr, get_inf_pr, get_c(solver)),
+        (solver.inf_du, get_inf_du, primal(get_f(solver)), primal(get_zl(solver)), primal(get_zu(solver)), get_jacl(solver), w.sd),
+        (solver.inf_compl, get_inf_compl, compl_args..., zero(T), w.sc),
+        (solver.inf_compl_mu, get_inf_compl, compl_args..., solver.mu, w.sc),
     )
-
-    colmap!(solver.inf_compl, get_inf_compl, S, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), w.sc)
-    colmap!(solver.inf_compl_mu, get_inf_compl, S, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), solver.mu, w.sc)
     print_iter(solver, S)
 
     !opt.hessian_constant && eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver), S)
@@ -936,29 +924,18 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}, U) where {T}
 
     # evaluate termination criteria
     @trace(get_logger(solver), "Evaluating restoration phase termination criteria.")
-    colmap!(w.sd, get_sd, U, get_y(solver), get_zl_r(solver), get_zu_r(solver), opt.s_max)
-    colmap!(w.sc, get_sc, U, get_zl_r(solver), get_zu_r(solver), opt.s_max)
-    colmap!(solver.inf_pr, get_inf_pr, U, get_c(solver))
-    colmap!(
-        solver.inf_du,
-        get_inf_du,
+    compl_args = (get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver))
+    colmaps!(
         U,
-        primal(get_f(solver)),
-        primal(get_zl(solver)),
-        primal(get_zu(solver)),
-        get_jacl(solver),
-        w.sd,
-    )
-    colmap!(solver.inf_compl, get_inf_compl, U, get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), w.sc)
-
-    # Robust restoration phase error
-    colmap!(RR.inf_pr_R, get_inf_pr_R, U, get_c(solver), RR.pp, RR.nn)
-    colmap!(RR.inf_du_R, get_inf_du_R, U, RR.f_R, get_y(solver), primal(get_zl(solver)), primal(get_zu(solver)), get_jacl(solver), RR.zp, RR.zn, opt.rho, w.sd)
-    colmap!(
-        RR.inf_compl_R,
-        get_inf_compl_R,
-        U,
-        get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), RR.pp, RR.zp, RR.nn, RR.zn, zero(T), w.sc
+        (w.sd, get_sd, get_y(solver), get_zl_r(solver), get_zu_r(solver), opt.s_max),
+        (w.sc, get_sc, get_zl_r(solver), get_zu_r(solver), opt.s_max),
+        (solver.inf_pr, get_inf_pr, get_c(solver)),
+        (solver.inf_du, get_inf_du, primal(get_f(solver)), primal(get_zl(solver)), primal(get_zu(solver)), get_jacl(solver), w.sd),
+        (solver.inf_compl, get_inf_compl, compl_args..., zero(T), w.sc),
+        # Robust restoration phase error
+        (RR.inf_pr_R, get_inf_pr_R, get_c(solver), RR.pp, RR.nn),
+        (RR.inf_du_R, get_inf_du_R, RR.f_R, get_y(solver), primal(get_zl(solver)), primal(get_zu(solver)), get_jacl(solver), RR.zp, RR.zn, opt.rho, w.sd),
+        (RR.inf_compl_R, get_inf_compl_R, compl_args..., RR.pp, RR.zp, RR.nn, RR.zn, zero(T), w.sc),
     )
 
     print_iter(solver, U; is_resto = true)
@@ -1069,8 +1046,12 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}, U) where {T}
     @trace(get_logger(solver), "Checking if going back to regular phase.")
     eval_f_wrapper!(solver, solver.obj_val, get_x(solver), U)
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver), U)
-    theta = colmap!(w.theta, get_theta, U, get_c(solver))
-    varphi = colmap!(w.varphi, get_varphi, U, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu)
+    theta, varphi = w.theta, w.varphi
+    colmaps!(
+        U,
+        (theta, get_theta, get_c(solver)),
+        (varphi, get_varphi, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu),
+    )
 
     back = mask!(solver._masks.back, U) do b
         is_filter_acceptable(solver.filter[b], theta[b], varphi[b]) &&
@@ -1154,8 +1135,12 @@ function second_order_correction(
         eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver), P)
         eval_f_wrapper!(solver, solver.obj_val_trial, get_x_trial(solver), P)
 
-        theta_soc = colmap!(w.theta_soc, get_theta, P, get_c_trial(solver))
-        varphi_soc = colmap!(w.varphi_soc, get_varphi, P, solver.obj_val_trial, get_x_trial_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_trial_ur(solver), solver.mu)
+        theta_soc, varphi_soc = w.theta_soc, w.varphi_soc
+        colmaps!(
+            P,
+            (theta_soc, get_theta, get_c_trial(solver)),
+            (varphi_soc, get_varphi, solver.obj_val_trial, get_x_trial_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_trial_ur(solver), solver.mu),
+        )
 
         for b in P
             if !is_filter_acceptable(solver.filter[b], theta_soc[b], varphi_soc[b])
@@ -1211,11 +1196,10 @@ function accurate_solve!(solver::AbstractMadNLPSolver{T}, A) where {T}
     d, p, w3 = get_d(solver), get_p(solver), get__w3(solver)
     foreach_column(copyto!, A, full(w3), full(p))
     mul!(w3, get_kkt(solver), d, -one(T), one(T), A)
-    norm_p = colmap!(w.norm_p, norm, A, full(p), Inf)
-    N = mask!(b -> norm_p[b] != zero(T), solver._masks.accurate, A)
-    norm_w = colmap!(w.norm_w, norm, N, full(w3), Inf)
-    norm_d = colmap!(w.norm_d, norm, N, full(d), Inf)
-    for b in N
+    norm_p, norm_w, norm_d = w.norm_p, w.norm_w, w.norm_d
+    colmaps!(A, (norm_p, norm, full(p), Inf), (norm_w, norm, full(w3), Inf), (norm_d, norm, full(d), Inf))
+    for b in A
+        norm_p[b] == zero(T) && continue
         ratio = norm_w[b] / (min(norm_d[b], T(1.0e6) * norm_p[b]) + norm_p[b])
         w.solved[b] = ratio < iterator.opt.richardson_tol
     end

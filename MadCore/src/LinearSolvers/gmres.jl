@@ -227,8 +227,7 @@ function solve_refine!(x::VT, it::KrylovIterator{T}, b::VT, w::VT, M; max_iter_f
         # the residual ratio of the refined solution, as in RichardsonIterator
         foreach_column(copyto!, refining, full(w), full(b))
         mul!(w, it.kkt, x, -one(T), one(T), refining)
-        colmap!(it.norm_w, norm, refining, full(w), Inf)
-        colmap!(it.norm_x, norm, refining, full(x), Inf)
+        colmaps!(refining, (it.norm_w, norm, full(w), Inf), (it.norm_x, norm, full(x), Inf))
         for i in refining
             r = it.norm_w[i] / (min(it.norm_x[i], 1.0e6 * norm_b[i]) + norm_b[i])
             ratio[i] = r

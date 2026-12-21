@@ -41,31 +41,16 @@ end
 function filter_line_search!(solver::AbstractMadNLPSolver{T}, L) where {T}
     w = solver._work
     opt = get_opt(solver)
-    theta = colmap!(w.theta, get_theta, L, get_c(solver))
-    varphi = colmap!(w.varphi, get_varphi, L, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu)
-    varphi_d = colmap!(
-        w.varphi_d,
-        get_varphi_d,
+    theta, varphi, varphi_d, alpha_max = w.theta, w.varphi, w.varphi_d, w.alpha_max
+    colmaps!(
         L,
-        primal(get_f(solver)),
-        primal(get_x(solver)),
-        primal(get_xl(solver)),
-        primal(get_xu(solver)),
-        primal(get_d(solver)),
-        solver.mu,
+        (theta, get_theta, get_c(solver)),
+        (varphi, get_varphi, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu),
+        (varphi_d, get_varphi_d, primal(get_f(solver)), primal(get_x(solver)), primal(get_xl(solver)), primal(get_xu(solver)), primal(get_d(solver)), solver.mu),
+        (alpha_max, get_alpha_max, primal(get_x(solver)), primal(get_xl(solver)), primal(get_xu(solver)), primal(get_d(solver)), solver.tau),
+        (solver.alpha_z, get_alpha_z, get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), solver.tau),
+        (w.norm, get_rel_search_norm, primal(get_x(solver)), primal(get_d(solver))),
     )
-    alpha_max = colmap!(
-        w.alpha_max,
-        get_alpha_max,
-        L,
-        primal(get_x(solver)),
-        primal(get_xl(solver)),
-        primal(get_xu(solver)),
-        primal(get_d(solver)),
-        solver.tau,
-    )
-    colmap!(solver.alpha_z, get_alpha_z, L, get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), solver.tau)
-    colmap!(w.norm, get_rel_search_norm, L, primal(get_x(solver)), primal(get_d(solver)))
     theta_trial, varphi_trial = w.theta_trial, w.varphi_trial
     for b in L
         # During a watchdog, steps are accepted relative to the saved reference, as in Ipopt.
@@ -95,8 +80,11 @@ function filter_line_search!(solver::AbstractMadNLPSolver{T}, L) where {T}
         eval_f_wrapper!(solver, solver.obj_val_trial, get_x_trial(solver), L)
         eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver), L)
 
-        colmap!(theta_trial, get_theta, L, get_c_trial(solver))
-        colmap!(varphi_trial, get_varphi, L, solver.obj_val_trial, get_x_trial_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_trial_ur(solver), solver.mu)
+        colmaps!(
+            L,
+            (theta_trial, get_theta, get_c_trial(solver)),
+            (varphi_trial, get_varphi, solver.obj_val_trial, get_x_trial_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_trial_ur(solver), solver.mu),
+        )
 
         empty!(soc)
         for b in L
@@ -243,33 +231,18 @@ function filter_line_search_RR!(solver::AbstractMadNLPSolver{T}, L) where {T}
     RR = get_RR(solver)
     w = solver._work
     opt = get_opt(solver)
-    theta_R = colmap!(w.theta, get_theta_R, L, get_c(solver), RR.pp, RR.nn)
-    varphi_R = colmap!(w.varphi, get_varphi_R, L, RR.obj_val_R, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), RR.pp, RR.nn, RR.mu_R)
-    varphi_d_R = colmap!(
-        w.varphi_d,
-        get_varphi_d_R,
+    theta_R, varphi_R, varphi_d_R, alpha_max = w.theta, w.varphi, w.varphi_d, w.alpha_max
+    x, xl, xu, dx = primal(get_x(solver)), primal(get_xl(solver)), primal(get_xu(solver)), primal(get_d(solver))
+    colmaps!(
         L,
-        RR.f_R,
-        primal(get_x(solver)),
-        primal(get_xl(solver)),
-        primal(get_xu(solver)),
-        primal(get_d(solver)),
-        RR.pp, RR.nn, RR.dpp, RR.dnn, RR.mu_R, opt.rho,
+        (theta_R, get_theta_R, get_c(solver), RR.pp, RR.nn),
+        (varphi_R, get_varphi_R, RR.obj_val_R, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), RR.pp, RR.nn, RR.mu_R),
+        (varphi_d_R, get_varphi_d_R, RR.f_R, x, xl, xu, dx, RR.pp, RR.nn, RR.dpp, RR.dnn, RR.mu_R, opt.rho),
+        # set alpha_min
+        (alpha_max, get_alpha_max_R, x, xl, xu, dx, RR.pp, RR.dpp, RR.nn, RR.dnn, RR.tau_R),
+        (solver.alpha_z, get_alpha_z_R, get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), RR.zp, RR.dzp, RR.zn, RR.dzn, RR.tau_R),
+        (w.norm, get_rel_search_norm, x, dx),
     )
-
-    # set alpha_min
-    alpha_max = colmap!(
-        w.alpha_max,
-        get_alpha_max_R,
-        L,
-        primal(get_x(solver)),
-        primal(get_xl(solver)),
-        primal(get_xu(solver)),
-        primal(get_d(solver)),
-        RR.pp,RR.dpp,RR.nn,RR.dnn,RR.tau_R,
-    )
-    colmap!(solver.alpha_z, get_alpha_z_R, L, get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), RR.zp, RR.dzp, RR.zn, RR.dzn, RR.tau_R)
-    colmap!(w.norm, get_rel_search_norm, L, primal(get_x(solver)), primal(get_d(solver)))
     theta_R_trial, varphi_R_trial = w.theta_trial, w.varphi_trial
     for b in L
         w.alpha_min[b] = get_alpha_min(
@@ -292,19 +265,16 @@ function filter_line_search_RR!(solver::AbstractMadNLPSolver{T}, L) where {T}
         foreach_column(axpy!, L, solver.alpha, RR.dpp, RR.pp_trial)
         foreach_column(axpy!, L, solver.alpha, RR.dnn, RR.nn_trial)
 
-        colmap!(
-            RR.obj_val_R_trial,
-            get_obj_val_R,
-            L,
-            RR.pp_trial, RR.nn_trial, RR.D_R, primal(get_x_trial(solver)), RR.x_ref, opt.rho, RR.zeta
-        )
         eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver), L)
-        colmap!(theta_R_trial, get_theta_R, L, get_c_trial(solver), RR.pp_trial, RR.nn_trial)
-        colmap!(
-            varphi_R_trial,
-            get_varphi_R,
+        colmaps!(
             L,
-            RR.obj_val_R_trial,get_x_trial_lr(solver),get_xl_r(solver),get_xu_r(solver),get_x_trial_ur(solver),RR.pp_trial,RR.nn_trial,RR.mu_R)
+            (RR.obj_val_R_trial, get_obj_val_R, RR.pp_trial, RR.nn_trial, RR.D_R, primal(get_x_trial(solver)), RR.x_ref, opt.rho, RR.zeta),
+            (theta_R_trial, get_theta_R, get_c_trial(solver), RR.pp_trial, RR.nn_trial),
+            (
+                varphi_R_trial, get_varphi_R, RR.obj_val_R_trial, get_x_trial_lr(solver), get_xl_r(solver), get_xu_r(solver),
+                get_x_trial_ur(solver), RR.pp_trial, RR.nn_trial, RR.mu_R,
+            ),
+        )
 
         for b in L
             cnt = solver.icnt[b]

@@ -122,11 +122,10 @@ end
     Adaptive updates
 =#
 
-# The average complementarity of each instance of the mask `M`
-average_complementarity!(solver::AbstractMadNLPSolver, M) = colmap!(
-    solver._work.mu_avg, get_average_complementarity, M,
-    get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_x_ur(solver), get_xu_r(solver), get_zu_r(solver),
-)
+# The average complementarity of each instance of the mask `M`, in `solver._work.mu_avg`
+average_complementarity!(solver::AbstractMadNLPSolver, M) = colmap!(_average_complementarity(solver)..., M, _average_complementarity_args(solver)...)
+_average_complementarity(solver) = (solver._work.mu_avg, get_average_complementarity)
+_average_complementarity_args(solver) = (get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_x_ur(solver), get_xu_r(solver), get_zu_r(solver))
 
 # Initial barrier parameter used when we fallback to the monotone barrier update.
 function set_fixed_mu!(solver::AbstractMadNLPSolver{T}, barrier::AbstractAdaptiveUpdate{T}, M) where {T}
@@ -152,8 +151,12 @@ function _check_progress(barrier::AbstractAdaptiveUpdate{T}, solver::AbstractMad
     kappa_1 = T(1e-5) # filter margin width
     kappa_2 = T(1.0)  # filter margin maximum width
     # Check current progress using filter line search
-    theta = colmap!(solver._work.theta, get_theta, M, get_c(solver))
-    varphi = colmap!(solver._work.varphi, get_varphi, M, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu)
+    theta, varphi = solver._work.theta, solver._work.varphi
+    colmaps!(
+        M,
+        (theta, get_theta, get_c(solver)),
+        (varphi, get_varphi, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu),
+    )
     for b in M
         kkt_error = _kkt_error(instance(solver, b))
         delta = kappa_1 * min(kappa_2, kkt_error)
@@ -176,8 +179,8 @@ function update_barrier!(barrier::AbstractAdaptiveUpdate{T}, solver::AbstractMad
     # entry and a decrease of the KKT error, or, when the steps are f-type (theta <= theta_min), once
     # the barrier subproblem is solved.
     mask!(b -> !solver.barrier_state[b].free_mode, S, M)
-    colmap!(solver.inf_compl_mu, get_inf_compl, S, compl_args..., mu, sc)
-    theta = colmap!(solver._work.theta, get_theta, S, get_c(solver))
+    theta = solver._work.theta
+    colmaps!(S, (solver.inf_compl_mu, get_inf_compl, compl_args..., mu, sc), (theta, get_theta, get_c(solver)))
     for b in S
         state = solver.barrier_state[b]
         entry = length(solver.filter[b]) > 1 && _kkt_error(instance(solver, b)) <= barrier.kkt_reduction * state.kkt_ref
@@ -232,33 +235,19 @@ function _evaluate_quality_function!(solver::AbstractMadNLPSolver{T}, phi, sigma
     d = get_d(solver) # Load buffer
     # Δ(σ) = Δ_aff + σ Δ_cen
     foreach_column(_combine_steps!, M, full(d), full(step_aff), sigma, full(step_cen))
-    # Primal step
-    alpha_pr = colmap!(
-        w.qf_alpha_pr, get_alpha_max, M,
-        primal(get_x(solver)),
-        primal(get_xl(solver)),
-        primal(get_xu(solver)),
-        primal(d),
-        tau,
+    # the primal and the dual step
+    alpha_pr, alpha_du = w.qf_alpha_pr, w.qf_alpha_du
+    colmaps!(
+        M,
+        (alpha_pr, get_alpha_max, primal(get_x(solver)), primal(get_xl(solver)), primal(get_xu(solver)), primal(d), tau),
+        (alpha_du, get_alpha_z, get_zl_r(solver), get_zu_r(solver), dual_lb(d), dual_ub(d), tau),
     )
-    # Dual step
-    alpha_du = colmap!(
-        w.qf_alpha_du, get_alpha_z, M,
-        get_zl_r(solver),
-        get_zu_r(solver),
-        dual_lb(d),
-        dual_ub(d),
-        tau,
-    )
-    # ||(X + αp ΔX - Xl) (Zl + αd ΔZl)||^2
-    inf_compl_lb = colmap!(
-        w.qf_compl_lb, _quality_compl_lb, M,
-        get_x_lr(solver), get_xl_r(solver), get_dx_lr(solver), get_zl_r(solver), dual_lb(d), alpha_pr, alpha_du,
-    )
-    # ||(Xu - X - αp ΔX) (Zu + αd ΔZu)||^2
-    inf_compl_ub = colmap!(
-        w.qf_compl_ub, _quality_compl_ub, M,
-        get_x_ur(solver), get_xu_r(solver), get_dx_ur(solver), get_zu_r(solver), dual_ub(d), alpha_pr, alpha_du,
+    # ||(X + αp ΔX - Xl) (Zl + αd ΔZl)||^2 and ||(Xu - X - αp ΔX) (Zu + αd ΔZu)||^2
+    inf_compl_lb, inf_compl_ub = w.qf_compl_lb, w.qf_compl_ub
+    colmaps!(
+        M,
+        (inf_compl_lb, _quality_compl_lb, get_x_lr(solver), get_xl_r(solver), get_dx_lr(solver), get_zl_r(solver), dual_lb(d), alpha_pr, alpha_du),
+        (inf_compl_ub, _quality_compl_ub, get_x_ur(solver), get_xu_r(solver), get_dx_ur(solver), get_zu_r(solver), dual_ub(d), alpha_pr, alpha_du),
     )
     for b in M
         # Primal infeasibility
@@ -426,14 +415,18 @@ function get_adaptive_mu!(solver::AbstractMadNLPSolver{T}, barrier::QualityFunct
     factorize_wrapper!(solver, F)
     # Affine step
     set_aug_rhs!(solver, get_kkt(solver), get_c(solver), zero(T), M)
-    # Get primal and dual infeasibility directly from the values in RHS p
-    res_primal = colmap!(solver._work.res_primal, norm, M, dual(get_p(solver)))
-    res_dual = colmap!(solver._work.res_dual, norm, M, primal(get_p(solver)))
+    # Get primal and dual infeasibility directly from the values in RHS p, and the average
+    # complementarity
+    res_primal, res_dual, mu = solver._work.res_primal, solver._work.res_dual, solver._work.mu_avg
+    colmaps!(
+        M,
+        (res_primal, norm, dual(get_p(solver))),
+        (res_dual, norm, primal(get_p(solver))),
+        (_average_complementarity(solver)..., _average_complementarity_args(solver)...),
+    )
     # Get approximate solution without iterative refinement
     foreach_column(copyto!, M, full(step_aff), full(get_p(solver)))
     @timed_region get_cnt(solver) :linear_solver_time @timed_region get_cnt(solver) :solve_time solve_kkt!(get_kkt(solver), step_aff, M)
-    # Get average complementarity
-    mu = average_complementarity!(solver, M)
     # Centering step
     set_centering_aug_rhs!(solver, get_kkt(solver), mu, M)
     # NOTE(@anton) Ipopt also applies the dual infeasibility perturbation for some reason???
@@ -491,10 +484,12 @@ function get_adaptive_mu!(solver::AbstractMadNLPSolver{T}, barrier::LOQOUpdate{T
         end
         return
     end
-    mu = average_complementarity!(solver, M) # get average complementarity.
-    min_cc = colmap!(
-        solver._work.min_compl, get_min_complementarity, M,
-        get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_x_ur(solver), get_xu_r(solver), get_zu_r(solver),
+    # the average and the smallest complementarity
+    mu, min_cc = solver._work.mu_avg, solver._work.min_compl
+    colmaps!(
+        M,
+        (_average_complementarity(solver)..., _average_complementarity_args(solver)...),
+        (min_cc, get_min_complementarity, _average_complementarity_args(solver)...),
     )
     for b in M
         xi = min_cc[b] / mu[b]

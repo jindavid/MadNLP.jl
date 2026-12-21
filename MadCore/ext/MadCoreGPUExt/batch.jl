@@ -200,125 +200,96 @@ end
 #=
     The reductions of one instance (colmap!) on the columns of a batch of several instances, each
     with the operations of its GPU method for one instance (IPM/kernels.jl): the reductions of
-    its arrays in one call of `reduce_columns!`, the arithmetic of the scalars on the host.
+    its arrays over the columns (`column_reductions`), computed together with those of the other
+    `colmap!`s of a `colmaps!` in one call of `reduce_columns!`, and the arithmetic of the scalars
+    on the host (`finish`).
 =#
 const GPUColumns{T} = MadCore.BatchMatrix{T, <:GPUData{T}}
 _value(x, b) = x
 _value(v::MadCore.BatchVector, b) = v[b]
+const ColumnReductions = MadCore.ColumnReductions
 
-function MadCore.colmap!(out::AbstractVector, ::typeof(norm), M, x::GPUColumns{T}, p::Real) where {T}
-    R = if p == Inf
-        MadCore.reduce_columns!(x.data, M, (max, zero(T), abs, x))
-    elseif p == 1
-        MadCore.reduce_columns!(x.data, M, (+, zero(T), abs, x))
-    else
-        p == 2 || return invoke(MadCore.colmap!, Tuple{AbstractVector, Any, Any, Vararg{Any}}, out, norm, M, x, p)
-        MadCore.reduce_columns!(x.data, M, (+, zero(T), abs2, x))
-    end
-    for b in M
-        out[b] = p == 2 ? sqrt(R[b, 1]) : R[b, 1]
-    end
-    return out
+# The p-norms of the columns for p = 1, 2, Inf
+struct _NormOp
+    inf::Bool
 end
-MadCore.colmap!(out::AbstractVector, ::typeof(norm), M, x::GPUColumns) = MadCore.colmap!(out, norm, M, x, 2)
-MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.get_inf_pr), M, c::GPUColumns) = MadCore.colmap!(out, norm, M, c, Inf)
-function MadCore.colmap!(out::AbstractVector, ::typeof(dot), M, x::GPUColumns{T}, y::GPUColumns{T}) where {T}
-    R = MadCore.reduce_columns!(x.data, M, (+, zero(T), *, x, y))
-    for b in M
-        out[b] = R[b, 1]
-    end
-    return out
+(op::_NormOp)(a, b) = op.inf ? max(a, b) : a + b
+struct _NormMap
+    square::Bool
 end
+(f::_NormMap)(x) = f.square ? abs2(x) : abs(x)
+function MadCore.column_reductions(::typeof(norm), x::GPUColumns{T}, p::Real) where {T}
+    (p == Inf || p == 1 || p == 2) || throw(ArgumentError("the $p-norm of the columns of a batch on a GPU"))
+    square = p == 2
+    return ColumnReductions(x, ((_NormOp(p == Inf), zero(T), _NormMap(square), x),), (r, b) -> square ? sqrt(r[1]) : r[1])
+end
+MadCore.column_reductions(::typeof(norm), x::GPUColumns) = MadCore.column_reductions(norm, x, 2)
+MadCore.column_reductions(::typeof(MadCore.get_inf_pr), c::GPUColumns) = MadCore.column_reductions(norm, c, Inf)
+MadCore.column_reductions(::typeof(dot), x::GPUColumns{T}, y::GPUColumns{T}) where {T} =
+    ColumnReductions(x, ((+, zero(T), *, x, y),), (r, b) -> r[1])
 
-function MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.get_inf_du), M, f::GPUColumns{T}, zl, zu, jacl, sd) where {T}
-    R = MadCore.reduce_columns!(f.data, M, (max, zero(T), (f, zl, zu, jacl) -> abs(f - zl + zu + jacl), f, zl, zu, jacl))
-    for b in M
-        out[b] = R[b, 1] / _value(sd, b)
-    end
-    return out
-end
+MadCore.column_reductions(::typeof(MadCore.get_inf_du), f::GPUColumns{T}, zl, zu, jacl, sd) where {T} = ColumnReductions(
+    f, ((max, zero(T), (f, zl, zu, jacl) -> abs(f - zl + zu + jacl), f, zl, zu, jacl),), (r, b) -> r[1] / _value(sd, b),
+)
 
-function MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.get_inf_compl), M, x_lr::GPUColumns{T}, xl_r, zl_r, xu_r, x_ur, zu_r, mu, sc) where {T}
-    R = MadCore.reduce_columns!(
-        x_lr.data, M,
+MadCore.column_reductions(::typeof(MadCore.get_inf_compl), x_lr::GPUColumns{T}, xl_r, zl_r, xu_r, x_ur, zu_r, mu, sc) where {T} = ColumnReductions(
+    x_lr,
+    (
         (max, zero(T), (x_lr, xl_r, zl_r, mu) -> abs((x_lr - xl_r) * zl_r - mu), x_lr, xl_r, zl_r, mu),
         (max, zero(T), (xu_r, x_ur, zu_r, mu) -> abs((xu_r - x_ur) * zu_r - mu), xu_r, x_ur, zu_r, mu),
-    )
-    for b in M
-        out[b] = max(R[b, 1], R[b, 2]) / _value(sc, b)
-    end
-    return out
-end
+    ),
+    (r, b) -> max(r[1], r[2]) / _value(sc, b),
+)
 
-function MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.get_min_complementarity), M, x_lr::GPUColumns{T}, xl_r, zl_r, x_ur, xu_r, zu_r) where {T}
-    R = MadCore.reduce_columns!(
-        x_lr.data, M,
+MadCore.column_reductions(::typeof(MadCore.get_min_complementarity), x_lr::GPUColumns{T}, xl_r, zl_r, x_ur, xu_r, zu_r) where {T} = ColumnReductions(
+    x_lr,
+    (
         (min, T(Inf), (x_l, xl, zl) -> (x_l - xl) * zl, x_lr, xl_r, zl_r),
         (min, T(Inf), (x_u, xu, zu) -> (xu - x_u) * zu, x_ur, xu_r, zu_r),
+    ),
+    (r, b) -> min(r[1], r[2]),
+)
+
+function MadCore.column_reductions(::typeof(MadCore.get_average_complementarity), x_lr::GPUColumns{T}, xl_r, zl_r, x_ur, xu_r, zu_r) where {T}
+    n = size(x_lr, 1) + size(x_ur, 1)
+    return ColumnReductions(
+        x_lr,
+        (
+            (+, zero(T), (x_l, xl, zl) -> (x_l - xl) * zl, x_lr, xl_r, zl_r),
+            (+, zero(T), (x_u, xu, zu) -> (xu - x_u) * zu, x_ur, xu_r, zu_r),
+        ),
+        (r, b) -> n == 0 ? zero(T) : (r[1] + r[2]) / n,
     )
-    for b in M
-        out[b] = min(R[b, 1], R[b, 2])
-    end
-    return out
 end
 
-function MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.get_average_complementarity), M, x_lr::GPUColumns{T}, xl_r, zl_r, x_ur, xu_r, zu_r) where {T}
-    n_lb, n_ub = size(x_lr, 1), size(x_ur, 1)
-    if n_lb + n_ub == 0
-        foreach(b -> out[b] = zero(T), M)
-        return out
-    end
-    R = MadCore.reduce_columns!(
-        x_lr.data, M,
-        (+, zero(T), (x_l, xl, zl) -> (x_l - xl) * zl, x_lr, xl_r, zl_r),
-        (+, zero(T), (x_u, xu, zu) -> (xu - x_u) * zu, x_ur, xu_r, zu_r),
-    )
-    for b in M
-        out[b] = (R[b, 1] + R[b, 2]) / (n_lb + n_ub)
-    end
-    return out
-end
-
-function MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.get_alpha_max), M, x::GPUColumns{T}, xl, xu, dx, tau) where {T}
-    R = MadCore.reduce_columns!(
-        x.data, M,
+MadCore.column_reductions(::typeof(MadCore.get_alpha_max), x::GPUColumns{T}, xl, xu, dx, tau) where {T} = ColumnReductions(
+    x,
+    (
         (min, one(T), (x, xl, dx, tau) -> dx < 0 ? (-x + xl) * tau / dx : T(Inf), x, xl, dx, tau),
         (min, one(T), (x, xu, dx, tau) -> dx > 0 ? (-x + xu) * tau / dx : T(Inf), x, xu, dx, tau),
-    )
-    for b in M
-        out[b] = min(R[b, 1], R[b, 2])
-    end
-    return out
-end
+    ),
+    (r, b) -> min(r[1], r[2]),
+)
 
-function MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.get_alpha_z), M, zl_r::GPUColumns{T}, zu_r, dzl, dzu, tau) where {T}
-    R = MadCore.reduce_columns!(
-        zl_r.data, M,
+MadCore.column_reductions(::typeof(MadCore.get_alpha_z), zl_r::GPUColumns{T}, zu_r, dzl, dzu, tau) where {T} = ColumnReductions(
+    zl_r,
+    (
         (min, one(T), (zl_r, dzl, tau) -> dzl < 0 ? (-zl_r) * tau / dzl : T(Inf), zl_r, dzl, tau),
         (min, one(T), (zu_r, dzu, tau) -> dzu < 0 ? (-zu_r) * tau / dzu : T(Inf), zu_r, dzu, tau),
-    )
-    for b in M
-        out[b] = min(R[b, 1], R[b, 2])
-    end
-    return out
-end
+    ),
+    (r, b) -> min(r[1], r[2]),
+)
 
-function MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.get_sd), M, l::GPUColumns{T}, zl_r, zu_r, s_max) where {T}
-    R = MadCore.reduce_columns!(l.data, M, (+, zero(T), abs, l), (+, zero(T), abs, zl_r), (+, zero(T), abs, zu_r))
+function MadCore.column_reductions(::typeof(MadCore.get_sd), l::GPUColumns{T}, zl_r, zu_r, s_max) where {T}
     n = max(1, size(l, 1) + size(zl_r, 1) + size(zu_r, 1))
-    for b in M
-        out[b] = max(s_max, (R[b, 1] + R[b, 2] + R[b, 3]) / n) / s_max
-    end
-    return out
+    return ColumnReductions(
+        l, ((+, zero(T), abs, l), (+, zero(T), abs, zl_r), (+, zero(T), abs, zu_r)), (r, b) -> max(s_max, (r[1] + r[2] + r[3]) / n) / s_max,
+    )
 end
 
-function MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.get_sc), M, zl_r::GPUColumns{T}, zu_r, s_max) where {T}
-    R = MadCore.reduce_columns!(zl_r.data, M, (+, zero(T), abs, zl_r), (+, zero(T), abs, zu_r))
+function MadCore.column_reductions(::typeof(MadCore.get_sc), zl_r::GPUColumns{T}, zu_r, s_max) where {T}
     n = max(1, size(zl_r, 1) + size(zu_r, 1))
-    for b in M
-        out[b] = max(s_max, (R[b, 1] + R[b, 2]) / n) / s_max
-    end
-    return out
+    return ColumnReductions(zl_r, ((+, zero(T), abs, zl_r), (+, zero(T), abs, zu_r)), (r, b) -> max(s_max, (r[1] + r[2]) / n) / s_max)
 end
 
 #=
@@ -347,8 +318,8 @@ MadCore.foreach_column(::typeof(MadCore.reset_bound_dual!), M, z::GPUColumns, x1
     _assign_columns!(M, z, Base.Broadcast.broadcasted((z, x1, x2, mu) -> max(min(z, (kappa_sigma * mu) / (x1 - x2)), (mu / kappa_sigma) / (x1 - x2)), z, x1, x2, mu))
 
 # GMRES (LinearSolvers/gmres.jl)
-MadCore.colmap!(out::AbstractVector, ::typeof(MadCore._kdot), M, x::GPUColumns, y::GPUColumns) = MadCore.colmap!(out, dot, M, x, y)
-MadCore.colmap!(out::AbstractVector, ::typeof(MadCore._knorm), M, x::GPUColumns) = MadCore.colmap!(out, norm, M, x, 2)
+MadCore.column_reductions(::typeof(MadCore._kdot), x::GPUColumns, y::GPUColumns) = MadCore.column_reductions(dot, x, y)
+MadCore.column_reductions(::typeof(MadCore._knorm), x::GPUColumns) = MadCore.column_reductions(norm, x, 2)
 
 # The right-hand side of the complementarity rows (IPM/kernels.jl)
 function MadCore.foreach_column(::typeof(MadCore._set_compl_rhs!), M, pzl::GPUColumns, pzu::GPUColumns, xl_r, x_lr, zl_r, xu_r, x_ur, zu_r, mu)
@@ -364,13 +335,8 @@ function MadCore.foreach_column(::typeof(MadCore.dual_inf_perturbation!), M, px:
 end
 
 # whether the entries of each column are finite (is_valid of each instance)
-function MadCore.colmap!(out::AbstractVector, ::typeof(MadCore.is_valid), M, x::GPUColumns{T}) where {T}
-    R = MadCore.reduce_columns!(x.data, M, (max, zero(T), x -> isfinite(x) ? zero(T) : one(T), x))
-    for b in M
-        out[b] = iszero(R[b, 1])
-    end
-    return out
-end
+MadCore.column_reductions(::typeof(MadCore.is_valid), x::GPUColumns{T}) where {T} =
+    ColumnReductions(x, ((max, zero(T), x -> isfinite(x) ? zero(T) : one(T), x),), (r, b) -> iszero(r[1]))
 
 #=
     The initialization and the scaling of the instances of a model of the batch API on a GPU

@@ -53,15 +53,18 @@ matter. In particular, a slack held at its bound with a nonzero multiplier, whil
 still has to close the gap for the solve to stop.
 """
 get_inf_pr_orig(solver::AbstractMadNLPSolver) = get_inf_pr_orig(_inf_pr_orig_args(solver)...)
-# the measure of each instance of the mask `M`, in `out`
-get_inf_pr_orig!(out, solver::AbstractMadNLPSolver, M) = colmap!(out, get_inf_pr_orig, M, _inf_pr_orig_args(solver)...)
+# The entries of the measure of each instance of the mask `M` (in a buffer); then the measure of
+# instance `b` is the norm of its column of the buffer (`_inf_pr_orig_buffer`).
+inf_pr_orig_entries!(solver::AbstractMadNLPSolver, M) = foreach_column(_inf_pr_orig_entries!, M, _inf_pr_orig_args(solver)...)
 # _w4 is scratch outside a linear solve; _w1 holds a backup during restore!
+_inf_pr_orig_buffer(solver) = dual(get__w4(solver))
 _inf_pr_orig_args(solver) = (
-    dual(get__w4(solver)), get_c(solver), get_y(solver),
+    _inf_pr_orig_buffer(solver), get_c(solver), get_y(solver),
     slack(get_x(solver)), slack(get_xl(solver)), slack(get_xu(solver)), get_ind_ineq(solver),
 )
 # the measure of one instance, computed in `buf`
-function get_inf_pr_orig(buf, c, y, s, xl_s, xu_s, ind_ineq)
+get_inf_pr_orig(buf, c, y, s, xl_s, xu_s, ind_ineq) = norm(_inf_pr_orig_entries!(buf, c, y, s, xl_s, xu_s, ind_ineq), Inf)
+function _inf_pr_orig_entries!(buf, c, y, s, xl_s, xu_s, ind_ineq)
     copyto!(buf, c)
     c = view(c, ind_ineq)
     y = view(y, ind_ineq)
@@ -69,7 +72,7 @@ function get_inf_pr_orig(buf, c, y, s, xl_s, xu_s, ind_ineq)
         bound_violation.(c .+ s, xl_s, xu_s),
         abs.(y) .* abs.(c),
     )
-    return norm(buf, Inf)
+    return buf
 end
 
 function set_initial_rhs!(solver::AbstractMadNLPSolver{T}, kkt::AbstractKKTSystem, M = allcolumns(solver)) where {T}

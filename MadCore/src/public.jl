@@ -16,7 +16,7 @@ const PUBLIC_NAMES = (
     :AbstractKKTVector, :dual, :dual_lb, :dual_ub, :full, :primal, :primal_dual,
     :PrimalVector, :slack, :UnreducedKKTVector, :variable,
     # Batches
-    :allcolumns, :batch, :BatchCSC, :BatchMatrix, :BatchVector, :colmap!, :column, :drop!, :foreach_column, :Mask,
+    :allcolumns, :batch, :BatchCSC, :BatchMatrix, :BatchVector, :colmap!, :colmaps!, :column, :drop!, :foreach_column, :Mask,
     :mask!, :var"@masked", :nbatch, :similar_batch,
     # Callbacks
     :AbstractCallback, :AbstractEqualityTreatment, :AbstractFixedVariableTreatment,
