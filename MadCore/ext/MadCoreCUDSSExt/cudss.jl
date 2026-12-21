@@ -281,8 +281,21 @@ Cholesky factorizations that succeeded; LDLᵀ factorizations that succeeded and
 add up to `k` times the inertia (n_primal, 0, n_dual) of a KKT matrix, which no member can exceed
 (a KKT matrix [W Jᵀ; J -D] with D positive semidefinite has at most n_primal positive
 eigenvalues, and with n_primal of them at most n_dual negative ones). Otherwise the members are
-factorized again in halves, down to single members, whose call reads their own result.
+factorized again in halves, down to single members, whose result is that of their own call or
+follows from the results of the calls of their groups (see `deduced`).
 =#
+# A group of members in the search of a factorization: the result of a factorization call of its
+# members ("info" and, for LDLᵀ, the sums of the numbers of positive and negative pivots), once
+# known. A second half has the results of the group it halves and of its first half, which may
+# tell its own result without a call.
+mutable struct SearchGroup
+    members::Vector{Int}
+    result::Union{Nothing, NTuple{3, Int}}
+    parent::Union{Nothing, NTuple{3, Int}}
+    first_half::Union{Nothing, SearchGroup}
+end
+SearchGroup(members) = SearchGroup(members, nothing, nothing, nothing)
+
 mutable struct CUDSSBatchState{T, M <: CuMatrix{T}} <: MadCore.AbstractLinearSolver{T}
     inner::CUDSS.CudssSolver{T}
     values::M                       # the values of the matrices, a column per instance
@@ -296,9 +309,7 @@ mutable struct CUDSSBatchState{T, M <: CuMatrix{T}} <: MadCore.AbstractLinearSol
     factorized::Vector{Bool}
     num_pos::Vector{Int}
     num_neg::Vector{Int}
-    # the work list of a search: members, whether they hold one without the expected result,
-    # whether they are the first half of a group
-    groups::Vector{Tuple{Vector{Int}, Bool, Bool}}
+    groups::Vector{SearchGroup}     # the work list of a search
     opt::CudssSolverOptions
     logger::MadCore.MadNLPLogger
 end
@@ -320,7 +331,7 @@ function MadCore.create_linear_solver(
     CUDSS.cudss_set(inner, "ubatch_mask", ones(Cint, B))
     return CUDSSBatchState(
         inner, values, CUDSS.CudssMatrix(T, n; nbatch = B), CUDSS.CudssMatrix(T, n; nbatch = B), similar(values, n, B),
-        ones(Cint, B), false, fill(false, B), zeros(Int, B), zeros(Int, B), Tuple{Vector{Int}, Bool, Bool}[], opt, logger,
+        ones(Cint, B), false, fill(false, B), zeros(Int, B), zeros(Int, B), SearchGroup[], opt, logger,
     )
 end
 MadCore.factorizes_batches(::Type{MadCore.CUDSSSolver}, opt::CudssSolverOptions) =
@@ -380,9 +391,9 @@ function factorize_call!(S::CUDSSBatchState, g)
     phase = S.inner.fresh_factorization || !S.opt.cudss_refactorization ? "factorization" : "refactorization"
     CUDSS.cudss(phase, S.inner, S.x_gpu, S.b_gpu; asynchronous = S.opt.cudss_asynchronous)
     info = CUDSS.cudss_get(S.inner, "info")
-    info == 0 && S.opt.cudss_algorithm == MadCore.LDL || return (info, 0, 0)
+    info == 0 && S.opt.cudss_algorithm == MadCore.LDL || return (Int(info), 0, 0)
     num_pos, num_neg = CUDSS.cudss_get(S.inner, "inertia")
-    return (info, Int(num_pos), Int(num_neg))
+    return (Int(info), Int(num_pos), Int(num_neg))
 end
 
 # Whether the result of a call for `k` members is the expected one for each
@@ -403,40 +414,46 @@ end
 
 # The members of the mask `M` in one call; if its result does not tell that of each member, a
 # search: a group of members without the expected result is factorized in halves, the first half
-# first. If the first half has the expected result, a member without it is in the second half,
-# which is then split without a call of its own. Each member keeps the factors of its last call,
-# which had the expected result or was of that member alone; a member known to fail a Cholesky
-# factorization takes no call alone.
+# first. The result of the second half follows from those of the group and of the first half if
+# they tell it (`deduced`), and takes a call otherwise. Each member keeps the factors of its last
+# call, which had the expected result or was of that member alone, or which succeeded if its
+# result follows from that of the call.
 function MadCore.factorize!(S::CUDSSBatchState, M)
     isempty(M) && return S
     analyze_batch!(S, M)
     groups = empty!(S.groups)
-    push!(groups, (collect(M), false, false))
+    push!(groups, SearchGroup(collect(M)))
     while !isempty(groups)
-        g, other, first_half = pop!(groups)
-        if other && length(g) > 1
-            push_halves!(groups, g)
-        elseif other && S.opt.cudss_algorithm == MadCore.CHOLESKY
-            record!(S, g, (Cint(1), 0, 0))
+        g = pop!(groups)
+        g.result === nothing && (g.result = deduced(S, g))
+        g.result === nothing && (g.result = factorize_call!(S, g.members))
+        k = length(g.members)
+        if expected(S, k, g.result) || k == 1
+            record!(S, g.members, g.result)
         else
-            result = factorize_call!(S, g)
-            if expected(S, length(g), result) || length(g) == 1
-                record!(S, g, result)
-                # the second half of its group holds a member without the expected result
-                first_half && expected(S, length(g), result) && (groups[end] = (groups[end][1], true, false))
-            else
-                push_halves!(groups, g)
-            end
+            first_half = SearchGroup(g.members[1:(k ÷ 2)])
+            push!(groups, SearchGroup(g.members[(k ÷ 2 + 1):end], nothing, g.result, first_half))
+            push!(groups, first_half)
         end
     end
     return S
 end
 
-function push_halves!(groups, g)
-    h = length(g) ÷ 2
-    push!(groups, (g[(h + 1):end], false, false))
-    push!(groups, (g[1:h], false, true))
-    return
+# The result of a second half from those of the group it halves and of its first half, or
+# `nothing` if they do not tell it. Cholesky: the group failed and its first half did not, so a
+# member of the second half fails. LDLᵀ: the calls of the group and of its first half succeeded,
+# so the sums of the second half are the differences, and its members keep the factors of the
+# call of the group; unless the differences are not counts of its matrices (cuDSS reported other
+# pivots for the first half than in the call of the group).
+function deduced(S::CUDSSBatchState, g::SearchGroup)
+    g.parent === nothing && return nothing
+    (info, num_pos, num_neg), (info₁, num_pos₁, num_neg₁) = g.parent, g.first_half.result
+    if S.opt.cudss_algorithm == MadCore.CHOLESKY
+        return info != 0 && info₁ == 0 ? (1, 0, 0) : nothing
+    end
+    info == 0 && info₁ == 0 || return nothing
+    p, q = num_pos - num_pos₁, num_neg - num_neg₁
+    return 0 <= p && 0 <= q && p + q <= length(g.members) * size(S.rhs, 1) ? (0, p, q) : nothing
 end
 
 # The columns `b` of `X` (n × B) for `b` in `M`, of the members factorized
