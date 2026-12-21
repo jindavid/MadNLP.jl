@@ -120,6 +120,19 @@ _sum_first(chunks, j) = j == 0 ? 0 : chunks[j] + _sum_first(chunks, j - 1)
 
 @noinline function MadCore.reduce_columns!(like::Union{AbstractGPUArray, SubArray{<:Any, <:Any, <:AbstractGPUArray}}, M, reductions::Vararg{Tuple, K}) where {K}
     T = promote_type(map(r -> typeof(r[2]), reductions)...)
+    prepared, B, chunks, offsets, npartials = _prepare_reductions(like, T, reductions)
+    partials, host_partials, host = _reduce_buffers(similar(like, T, 0), T, npartials, B, K)
+    isempty(M) && return host
+    flags = device_flags_or_all(M, like, B)
+    _reduce_chunks_kernel!(get_backend(like), REDUCE_GROUP)(partials, prepared, offsets, flags, B, 0; ndrange = REDUCE_GROUP * npartials)
+    copyto!(host_partials, 1, partials, 1, npartials)
+    _combine_partials!(host, host_partials, prepared, chunks, offsets, B, 0, 0)
+    return host
+end
+
+# The reductions with their arrays on the device of `like`, the number of columns, the chunks of a
+# column of each reduction, the offsets of the workgroups of each reduction, and their number
+function _prepare_reductions(like, ::Type{T}, reductions) where {T}
     prepared = map(reductions) do (op, init, f, args...)
         mapped = _extrude(Base.Broadcast.instantiate(Base.Broadcast.broadcasted(f, map(a -> _device_arg(a, like), args)...)))
         n = length(axes(mapped)[1])
@@ -128,19 +141,19 @@ _sum_first(chunks, j) = j == 0 ? 0 : chunks[j] + _sum_first(chunks, j - 1)
     B = length(axes(first(prepared)[3])[2])
     chunks = map(p -> p[5], prepared)
     offsets = _offsets(chunks, B)
-    npartials = sum(chunks) * B
-    partials, host_partials, host = _reduce_buffers(similar(like, T, 0), T, npartials, B, K)
-    isempty(M) && return host
-    flags = device_flags_or_all(M, like, B)
-    _reduce_chunks_kernel!(get_backend(like), REDUCE_GROUP)(partials, prepared, offsets, flags, B; ndrange = REDUCE_GROUP * npartials)
-    copyto!(host_partials, 1, partials, 1, npartials)
+    return prepared, B, chunks, offsets, sum(chunks) * B
+end
+
+# host[b, first_result + k] = reduction `k` of column `b`, from its partial results in
+# `host_partials`, after position `base`, combined in the order of the chunks
+function _combine_partials!(host, host_partials, prepared::NTuple{K, Any}, chunks, offsets, B, base, first_result) where {K}
     for k in 1:K, b in 1:B
-        nc, first_partial = chunks[k], offsets[k] + (b - 1) * chunks[k]
+        nc, first_partial = chunks[k], base + offsets[k] + (b - 1) * chunks[k]
         acc = host_partials[first_partial + 1]
         for c in 2:nc
             acc = _combine(prepared, k, acc, host_partials[first_partial + c])
         end
-        host[b, k] = acc
+        host[b, first_result + k] = acc
     end
     return host
 end
@@ -174,7 +187,7 @@ end
 @inline _init(prepared::Tuple, k) = k == 1 ? first(prepared)[2] : _init(Base.tail(prepared), k - 1)
 @inline _init(::Tuple{}, k) = 0
 
-@kernel function _reduce_chunks_kernel!(partials, prepared, offsets, @Const(flags), B)
+@kernel function _reduce_chunks_kernel!(partials, prepared, offsets, @Const(flags), B, base)
     g = @index(Group, Linear)
     t = @index(Local, Linear)
     # the reduction `k` of the workgroup, its column `b` and chunk `c`
@@ -195,7 +208,7 @@ end
         @synchronize
         s ÷= 2
     end
-    @inbounds t == 1 && (partials[g] = shared[1])
+    @inbounds t == 1 && (partials[base + g] = shared[1])
 end
 
 #=
@@ -209,6 +222,70 @@ const GPUColumns{T} = MadCore.BatchMatrix{T, <:GPUData{T}}
 _value(x, b) = x
 _value(v::MadCore.BatchVector, b) = v[b]
 const ColumnReductions = MadCore.ColumnReductions
+
+# colmaps_chain!: the values of the maps of `maps₁` on the device, written by a kernel over the
+# columns into the device rows of their `out` (whose finish uses no value of the host), for the
+# kernel of `maps₂`; the partial results of both read in one copy. The host gives the values of
+# `maps₁` the same arithmetic, and then marks the device rows as holding them.
+function MadCore._colmaps_chain!(specs₁::Tuple{Vararg{ColumnReductions}}, specs₂::Tuple{Vararg{ColumnReductions}}, M, maps₁, maps₂)
+    finishes = map(spec -> spec.finish, specs₁)
+    isbits(finishes) || return invoke(MadCore._colmaps_chain!, Tuple{Any, Any, Any, Any, Any}, specs₁, specs₂, M, maps₁, maps₂)
+    isempty(M) && return
+    like = first(specs₁).like
+    pairs₁, pairs₂ = map((spec, m) -> (spec, m[1]), specs₁, maps₁), map((spec, m) -> (spec, m[1]), specs₂, maps₂)
+    reductions₁, reductions₂ = MadCore._all_reductions(pairs₁), MadCore._all_reductions(pairs₂)
+    T = promote_type(map(r -> typeof(r[2]), (reductions₁..., reductions₂...))...)
+    # the device rows of the values of maps₁, holding the values of the host
+    rows = map(m -> device_row(m[1], like), maps₁)
+    prepared₁, B, chunks₁, offsets₁, n₁ = _prepare_reductions(like, T, reductions₁)
+    prepared₂, _, chunks₂, offsets₂, n₂ = _prepare_reductions(like, T, reductions₂)
+    partials, host_partials, host = _reduce_buffers(similar(like, T, 0), T, n₁ + n₂, B, length(reductions₁) + length(reductions₂))
+    flags = device_flags_or_all(M, like, B)
+    backend = get_backend(like)
+    _reduce_chunks_kernel!(backend, REDUCE_GROUP)(partials, prepared₁, offsets₁, flags, B, 0; ndrange = REDUCE_GROUP * n₁)
+    counts = map(spec -> Val(length(spec.reductions)), specs₁)
+    _finish_kernel!(backend)(rows, partials, prepared₁, offsets₁, finishes, counts, flags; ndrange = B)
+    _reduce_chunks_kernel!(backend, REDUCE_GROUP)(partials, prepared₂, offsets₂, flags, B, n₁; ndrange = REDUCE_GROUP * n₂)
+    copyto!(host_partials, 1, partials, 1, n₁ + n₂)
+    _combine_partials!(host, host_partials, prepared₁, chunks₁, offsets₁, B, 0, 0)
+    _combine_partials!(host, host_partials, prepared₂, chunks₂, offsets₂, B, n₁, length(reductions₁))
+    MadCore._finish!(pairs₁, host, M, 0)
+    foreach(m -> _mark_device_row!(m[1], M), maps₁)
+    MadCore._finish!(pairs₂, host, M, length(reductions₁))
+    return
+end
+
+# rows[j][1, b] = the value of map `j` of column `b`, from the partial results of its reductions
+@kernel function _finish_kernel!(rows, @Const(partials), prepared, offsets, finishes, counts, @Const(flags))
+    b = @index(Global, Linear)
+    @inbounds if flags[b]
+        _finish_maps!(rows, partials, prepared, offsets, finishes, counts, b, 0)
+    end
+end
+@inline _finish_maps!(::Tuple{}, partials, prepared, offsets, finishes, counts, b, k0) = nothing
+@inline function _finish_maps!(rows::Tuple, partials, prepared, offsets, finishes, counts::Tuple{Val{K}, Vararg}, b, k0) where {K}
+    r = ntuple(k -> _combined(partials, prepared, offsets, k0 + k, b), Val(K))
+    @inbounds first(rows)[1, b] = first(finishes)(r, b)
+    return _finish_maps!(Base.tail(rows), partials, prepared, offsets, Base.tail(finishes), Base.tail(counts), b, k0 + K)
+end
+# reduction `k` of column `b` from its partial results, combined in the order of the chunks
+@inline function _combined(partials, prepared, offsets, k, b)
+    nc = _chunks(prepared, k)
+    first_partial = offsets[k] + (b - 1) * nc
+    @inbounds acc = partials[first_partial + 1]
+    for c in 2:nc
+        @inbounds acc = _combine(prepared, k, acc, partials[first_partial + c])
+    end
+    return acc
+end
+# The device row of the values `v` holds those of the host for the columns of `M`.
+function _mark_device_row!(v::MadCore.BatchVector, M)
+    host, _ = v.mirror[]
+    for b in M
+        host[b] = v.values[b]
+    end
+    return
+end
 
 # The p-norms of the columns for p = 1, 2, Inf
 struct _NormOp

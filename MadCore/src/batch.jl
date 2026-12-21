@@ -307,6 +307,22 @@ end
 _column_reductions(m::Tuple) = column_reductions(m[2], Base.tail(Base.tail(m))...)
 
 """
+    colmaps_chain!(M, maps₁, maps₂)
+
+`colmaps!(M, maps₁...)`, then `colmaps!(M, maps₂...)`, whose arguments may hold the values `out`
+of the maps of `maps₁` (tuples of `(out, f, args...)`). A batch of several instances on a GPU keeps
+the values of `maps₁` on the device for the kernel of `maps₂`, and reads the results of both in one
+copy.
+"""
+@inline colmaps_chain!(M, maps₁::Tuple, maps₂::Tuple) =
+    _colmaps_chain!(map(_column_reductions, maps₁), map(_column_reductions, maps₂), M, maps₁, maps₂)
+@inline function _colmaps_chain!(specs₁, specs₂, M, maps₁, maps₂)
+    _colmaps!(specs₁, M, maps₁)
+    _colmaps!(specs₂, M, maps₂)
+    return
+end
+
+"""
     column_reductions(f, args...)
 
 The reductions over the columns that give `colmap!(out, f, M, args...)` on a batch whose columns a

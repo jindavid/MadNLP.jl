@@ -235,19 +235,20 @@ function _evaluate_quality_function!(solver::AbstractMadNLPSolver{T}, phi, sigma
     d = get_d(solver) # Load buffer
     # Δ(σ) = Δ_aff + σ Δ_cen
     foreach_column(_combine_steps!, M, full(d), full(step_aff), sigma, full(step_cen))
-    # the primal and the dual step
+    # the primal and the dual step, then ||(X + αp ΔX - Xl) (Zl + αd ΔZl)||^2 and
+    # ||(Xu - X - αp ΔX) (Zu + αd ΔZu)||^2
     alpha_pr, alpha_du = w.qf_alpha_pr, w.qf_alpha_du
-    colmaps!(
-        M,
-        (alpha_pr, get_alpha_max, primal(get_x(solver)), primal(get_xl(solver)), primal(get_xu(solver)), primal(d), tau),
-        (alpha_du, get_alpha_z, get_zl_r(solver), get_zu_r(solver), dual_lb(d), dual_ub(d), tau),
-    )
-    # ||(X + αp ΔX - Xl) (Zl + αd ΔZl)||^2 and ||(Xu - X - αp ΔX) (Zu + αd ΔZu)||^2
     inf_compl_lb, inf_compl_ub = w.qf_compl_lb, w.qf_compl_ub
-    colmaps!(
+    colmaps_chain!(
         M,
-        (inf_compl_lb, _quality_compl_lb, get_x_lr(solver), get_xl_r(solver), get_dx_lr(solver), get_zl_r(solver), dual_lb(d), alpha_pr, alpha_du),
-        (inf_compl_ub, _quality_compl_ub, get_x_ur(solver), get_xu_r(solver), get_dx_ur(solver), get_zu_r(solver), dual_ub(d), alpha_pr, alpha_du),
+        (
+            (alpha_pr, get_alpha_max, primal(get_x(solver)), primal(get_xl(solver)), primal(get_xu(solver)), primal(d), tau),
+            (alpha_du, get_alpha_z, get_zl_r(solver), get_zu_r(solver), dual_lb(d), dual_ub(d), tau),
+        ),
+        (
+            (inf_compl_lb, _quality_compl_lb, get_x_lr(solver), get_xl_r(solver), get_dx_lr(solver), get_zl_r(solver), dual_lb(d), alpha_pr, alpha_du),
+            (inf_compl_ub, _quality_compl_ub, get_x_ur(solver), get_xu_r(solver), get_dx_ur(solver), get_zu_r(solver), dual_ub(d), alpha_pr, alpha_du),
+        ),
     )
     for b in M
         # Primal infeasibility
