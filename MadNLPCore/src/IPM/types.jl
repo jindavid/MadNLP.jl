@@ -1,3 +1,28 @@
+# The state of the feasibility fallback of an instance (feasibility.jl): the tolerance on ‖c‖∞,
+# ½‖c‖², its last 10 values, the Barzilai-Borwein step `tau` or the Gauss-Newton damping `lambda`,
+# the step length and the trials of the line search, its reference and the slope of the direction
+# (the CGLS of a Gauss-Newton step keeps its γ in `slope` and its first γ in `ref`), the
+# infeasibility and the objective at the start of the rescue, the iterations, and its result:
+# REGULAR, the limit or stop that ends it, or `nothing`.
+mutable struct FallbackState{T}
+    tol::T
+    phi::T
+    const hist::Vector{T}
+    tau::T
+    lambda::T
+    alpha::T
+    trials::Int
+    ref::T
+    slope::T
+    theta_ref::T
+    obj_last::T
+    iter::Int
+    have_prev::Bool
+    accepted::Bool
+    result::Union{Nothing, Status}
+end
+FallbackState{T}() where {T} = FallbackState{T}(zero(T), zero(T), zeros(T, 10), one(T), zero(T), one(T), 0, zero(T), zero(T), zero(T), zero(T), 0, false, false, nothing)
+
 # Workspace of the robust restoration phase: arrays with a column per instance, and the
 # values of each instance
 
@@ -38,6 +63,7 @@ mutable struct RobustRestorer{T, VT}
     # feasibility fallback
     n_rescues::BatchVector{Int}
     infeasible_seen::BatchVector{Bool}
+    fallback::BatchVector{FallbackState{T}}
     x_last::VT
     c_last::VT
     g_fb::VT

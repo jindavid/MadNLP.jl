@@ -21,222 +21,346 @@ restoration_verdict(RR, b, status) =
 const MAX_RESCUES = 3
 
 """
-    feasibility_rescue!(solver, b, status; from_entry) -> Status
+    feasibility_rescue!(solver, F)
 
-Run the feasibility fallback of instance `b` after a failure exit `status`: from the point where
-the failed restoration phase started if `from_entry`, otherwise from the current point. Return
-`REGULAR` if the regular phase resumes from the fallback's point. Otherwise put the instance back
-at the point of the failure exit, where its gradient, multipliers and error measures still are,
-and return `status`, or the limit or stop that ended the fallback. A solve gets at most
-`MAX_RESCUES` rescues.
+Run the feasibility fallback of each instance `b` of the mask `F` after a failure exit with the
+status `solver._work.rescue_status[b]`: from the point where the failed restoration phase started
+if `solver._work.rescue_entry[b]`, otherwise from the current point. The status of the instance
+becomes `REGULAR` if the regular phase resumes from the fallback's point. Otherwise the instance
+is put back at the point of the failure exit, where its gradient, multipliers and error measures
+still are, and takes the status of the failure exit, or the limit or stop that ended the
+fallback. A solve gets at most `MAX_RESCUES` rescues.
 
-The rescue, the fallback and its Gauss-Newton steps run for the one instance `b`, on its vectors,
-with its evaluations and solves on the mask of that instance (`solver._masks.one`). An instance
-that fails there keeps the status of its failure.
+The fallbacks of the instances run together: their evaluations and solves on the masks of the
+instances whose fallback goes on. An instance that fails there keeps the status of its failure.
 """
-function feasibility_rescue!(solver::AbstractMadNLPSolver{T}, b, status; from_entry::Bool) where {T}
+function feasibility_rescue!(solver::AbstractMadNLPSolver{T}, F) where {T}
     RR = get_RR(solver)
     isempty(RR.f_R) && size_restorer!(RR, solver)
-    RR.n_rescues[b] < MAX_RESCUES || return status
-    RR.n_rescues[b] += 1
-    Mb = push!(empty!(solver._masks.one), b)
-    x, c = column(full(get_x(solver)), b), column(get_c(solver), b)
-    x_last, c_last = column(RR.x_last, b), column(RR.c_last, b)
-    copyto!(x_last, x)
-    copyto!(c_last, c)
-    obj_last = solver.obj_val[b]
-
-    if from_entry
-        copyto!(x, column(RR.x_ref, b))
-        eval_cons_wrapper!(solver, get_c(solver), get_x(solver), Mb)
-        theta_ref = RR.theta_ref[b]
-    else
-        theta_ref = get_theta(c)
+    failure = solver._work.rescue_status
+    filter!(F) do b
+        RR.n_rescues[b] < MAX_RESCUES && return true
+        solver.status[b] = failure[b]
+        return false
     end
-    @debug(get_logger(solver), "Feasibility rescue $(RR.n_rescues[b]) after $status, from $(from_entry ? "the restoration entry point" : "the current point").")
-    result = b in Mb ? feasibility_fallback!(solver, b, theta_ref) : nothing
-    result === REGULAR && return REGULAR
-    b in Mb || return solver.status[b]
+    any(F) || return
+    x, c = full(get_x(solver)), get_c(solver)
+    for b in F
+        RR.n_rescues[b] += 1
+        RR.fallback[b].obj_last = solver.obj_val[b]
+    end
+    foreach_column(copyto!, F, RR.x_last, x)
+    foreach_column(copyto!, F, RR.c_last, c)
 
-    copyto!(x, x_last)
-    copyto!(c, c_last)
-    solver.obj_val[b] = obj_last
+    E = mask!(b -> solver._work.rescue_entry[b], solver._masks.rescue_round, F)
+    foreach_column(copyto!, E, x, RR.x_ref)
+    eval_cons_wrapper!(solver, c, get_x(solver), E)
+    for b in E
+        RR.fallback[b].theta_ref = RR.theta_ref[b]
+        @debug(get_logger(solver), "Feasibility rescue $(RR.n_rescues[b]) after $(failure[b]), from the restoration entry point.")
+    end
+    N = mask!(b -> !solver._work.rescue_entry[b], solver._masks.rescue_round, F)
+    theta = colmap!(solver._work.theta, get_theta, N, c)
+    for b in N
+        RR.fallback[b].theta_ref = theta[b]
+        @debug(get_logger(solver), "Feasibility rescue $(RR.n_rescues[b]) after $(failure[b]), from the current point.")
+    end
+    feasibility_fallback!(solver, F)
+
+    # the instances that do not resume the regular phase go back to the point of the failure exit
+    R = mask!(b -> RR.fallback[b].result !== REGULAR, solver._masks.rescue_round, F)
+    foreach_column(copyto!, R, x, RR.x_last)
+    foreach_column(copyto!, R, c, RR.c_last)
+    for b in R
+        solver.obj_val[b] = RR.fallback[b].obj_last
+    end
     # the Jacobian was last evaluated at a point of the fallback
-    get_opt(solver).jacobian_constant || eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver), Mb)
-    b in Mb || return solver.status[b]
-    return result === nothing ? status : result
+    get_opt(solver).jacobian_constant || eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver), R)
+    for b in F
+        result = RR.fallback[b].result
+        solver.status[b] = result === nothing ? failure[b] : result
+    end
+    return
 end
 
 """
-    feasibility_fallback!(solver, b, theta_ref) -> Union{Status, Nothing}
+    feasibility_rescue!(solver, b, status; from_entry) -> Status
+
+The rescue of instance `b` alone after a failure exit `status`, from the point where the failed
+restoration phase started if `from_entry`: `feasibility_rescue!(solver, F)` with `F` the mask of
+`b`. Return the status of the instance after it.
+"""
+function feasibility_rescue!(solver::AbstractMadNLPSolver, b::Integer, status::Status; from_entry::Bool)
+    solver._work.rescue_entry[b] = from_entry
+    solver._work.rescue_status[b] = status
+    feasibility_rescue!(solver, push!(empty!(solver._masks.rescue), b))
+    return solver.status[b]
+end
+
+"""
+    feasibility_fallback!(solver, F)
 
 Minimize `½‖c(x)‖²` over the bounds by projected gradient descent, from the current iterate of
-instance `b`, with Barzilai-Borwein steps and a nonmonotone Armijo test over the last 10 values.
-Stop once `‖c‖∞` falls by the factor `feasibility_fallback_reduction`, or after
+each instance `b` of the mask `F`, with Barzilai-Borwein steps and a nonmonotone Armijo test over
+the last 10 values. Stop once `‖c‖∞` falls by the factor `feasibility_fallback_reduction`, or after
 `feasibility_fallback_max_iter` iterations. If the filter accepts the result and the
 violation is below `required_infeasibility_reduction * theta_ref`, set the multipliers,
-return to the regular phase and return `REGULAR`; otherwise return `nothing`. The wall time
-limit and the intermediate callback are checked at every iteration, and their status is
-returned when they end the fallback. An instance that fails (`fail!`) returns `nothing`.
+return to the regular phase, with the result `REGULAR`; otherwise the result is `nothing`. The wall
+time limit and the intermediate callback are checked at every iteration, and their status is the
+result when they end the fallback. The result of instance `b` is `RR.fallback[b].result`. An instance
+that fails (`fail!`) leaves `F` and the fallback.
 """
-function feasibility_fallback!(solver::AbstractMadNLPSolver{T}, b, theta_ref) where {T}
+function feasibility_fallback!(solver::AbstractMadNLPSolver{T}, F) where {T}
     opt = get_opt(solver)
     RR::RobustRestorer = get_RR(solver)
-    Mb = solver._masks.one
+    w = solver._work
     kkt = get_kkt(solver)
-    x, c = column(get_x(solver), b), column(get_c(solver), b)
-    xt, ct = column(get_x_trial(solver), b), column(get_c_trial(solver), b)
-    l, u = full(column(get_xl(solver), b)), full(column(get_xu(solver), b))
-    if opt.feasibility_fallback_method === :gauss_newton && size(RR.d_fb, 1) != size(RR.g_fb, 1)
+    x, c = full(get_x(solver)), get_c(solver)
+    xt, ct = full(get_x_trial(solver)), get_c_trial(solver)
+    l, u = full(get_xl(solver)), full(get_xu(solver))
+    gauss_newton = opt.feasibility_fallback_method === :gauss_newton
+    if gauss_newton && size(RR.d_fb, 1) != size(RR.g_fb, 1)
         # the method was chosen after the workspaces were sized
         RR.d_fb, RR.s_fb, RR.p_fb, RR.w_fb = ntuple(_ -> similar_batch(RR.g_fb, size(RR.g_fb, 1)), 4)
         RR.q_fb, RR.r_fb = ntuple(_ -> similar_batch(RR.c_last, size(RR.c_last, 1)), 2)
     end
-    g, gp, xp = column(RR.g_fb, b), column(RR.g_prev_fb, b), column(RR.x_prev_fb, b)
-    d_fb = column(RR.d_fb, b)
+    g, gp, xp, d_fb = RR.g_fb, RR.g_prev_fb, RR.x_prev_fb, RR.d_fb
+    states = RR.fallback
 
-    tol = max(T(opt.tol), opt.feasibility_fallback_reduction * norm(c, Inf))
-    phi = dot(c, c) / 2
-    hist = fill(phi, 10)
-    tau = one(T)
-    lambda = T(1.0e-8)
-    have_prev = false
-    iter = 0
-    max_iter = opt.feasibility_fallback_method === :gauss_newton ? min(opt.feasibility_fallback_max_iter, 500) : opt.feasibility_fallback_max_iter
-    while iter < max_iter && norm(c, Inf) > tol
-        _now() - get_cnt(solver).start_time >= opt.max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
-        !(get_intermediate_callback(solver)(instance(solver, b), UserCallbackRobust())::Bool) && return USER_REQUESTED_STOP
-        iter += 1
-        opt.jacobian_constant || eval_jac_wrapper!(solver, kkt, get_x(solver), Mb)
-        b in Mb || return nothing
-        jtprod!(g, column(kkt, b), c)
-        # projected gradient, for a stationarity test
-        full(xt) .= full(x) .- clamp.(full(x) .- g, _fallback_lo.(l, u), _fallback_hi.(l, u))
-        norm(full(xt), Inf) <= 1.0e-12 * max(one(T), norm(c, Inf)) && break
-        if opt.feasibility_fallback_method === :gauss_newton
-            # Gauss-Newton step over the variables not held at a bound by the gradient.
-            free = column(RR.w_fb, b)
-            free .= ifelse.(
-                ((full(x) .<= _fallback_lo.(l, u)) .& (g .> 0)) .| ((full(x) .>= _fallback_hi.(l, u)) .& (g .< 0)),
-                zero(T), one(T),
-            )
-            gauss_newton_step!(solver, b, d_fb, g, free, lambda)
-            b in Mb || return nothing
-            dg = dot(g, d_fb)
-            copyto!(xp, full(x))
-            alpha = one(T)
-            accepted = false
-            for _ in 1:30
-                full(xt) .= clamp.(full(x) .+ alpha .* d_fb, _fallback_lo.(l, u), _fallback_hi.(l, u))
-                eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver), Mb)
-                b in Mb || return nothing
-                phi_t = dot(ct, ct) / 2
-                if isfinite(phi_t) && phi_t < phi && phi_t <= phi + T(1.0e-4) * alpha * min(dg, zero(T))
-                    accepted = true
-                    phi = phi_t
-                    break
-                end
-                alpha /= 2
-            end
-            if accepted
-                lambda = alpha == 1 ? max(lambda / 3, T(1.0e-12)) : lambda
+    norm_c, dots = w.norm, w.norm_p
+    colmaps!(F, (norm_c, norm, c, Inf), (dots, dot, c, c))
+    for b in F
+        s = states[b]
+        s.tol = max(T(opt.tol), opt.feasibility_fallback_reduction * norm_c[b])
+        s.phi = dots[b] / 2
+        fill!(s.hist, s.phi)
+        s.tau = one(T)
+        s.lambda = T(1.0e-8)
+        s.have_prev = false
+        s.iter = 0
+        s.result = nothing
+    end
+    max_iter = gauss_newton ? min(opt.feasibility_fallback_max_iter, 500) : opt.feasibility_fallback_max_iter
+    # D: the instances whose descent goes on; the others then take the tests of its result, unless
+    # a limit or a stop ended their fallback (`stop!`)
+    D = copy!(solver._masks.fallback, F)
+    stop!(b, status) = (states[b].result = status; drop!(D, b))
+    while any(D)
+        for b in D
+            s = states[b]
+            if !(s.iter < max_iter && norm_c[b] > s.tol)
+                drop!(D, b)
+            elseif _now() - get_cnt(solver).start_time >= opt.max_wall_time
+                stop!(b, MAXIMUM_WALLTIME_EXCEEDED)
+            elseif !(get_intermediate_callback(solver)(instance(solver, b), UserCallbackRobust())::Bool)
+                stop!(b, USER_REQUESTED_STOP)
             else
-                lambda *= 100
-                lambda > 1.0e12 && break
-                continue
-            end
-        else
-            if have_prev
-                xp .= full(x) .- xp
-                gp .= g .- gp
-                sy = dot(xp, gp)
-                tau = sy > 0 ? clamp(dot(xp, xp) / sy, T(1.0e-10), T(1.0e10)) : 2tau
-            else
-                tau = one(T) / max(norm(g, Inf), one(T))
-            end
-            copyto!(xp, full(x))
-            copyto!(gp, g)
-            have_prev = true
-            gx = dot(g, xp)
-            ref = maximum(hist)
-            alpha = one(T)
-            accepted = false
-            for _ in 1:30
-                full(xt) .= clamp.(full(x) .- alpha .* tau .* g, _fallback_lo.(l, u), _fallback_hi.(l, u))
-                eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver), Mb)
-                b in Mb || return nothing
-                phi_t = dot(ct, ct) / 2
-                if isfinite(phi_t) && phi_t <= ref - T(1.0e-4) * (gx - dot(g, full(xt)))
-                    accepted = true
-                    phi = phi_t
-                    break
-                end
-                alpha /= 2
+                s.iter += 1
             end
         end
-        accepted || break
-        copyto!(full(x), full(xt))
-        copyto!(c, ct)
-        hist[mod1(iter, 10)] = phi
+        any(D) || break
+        opt.jacobian_constant || eval_jac_wrapper!(solver, kkt, get_x(solver), D)
+        jtprod!(g, kkt, c, D)
+        # projected gradient, for a stationarity test
+        @masked D xt .= x .- clamp.(x .- g, _fallback_lo.(l, u), _fallback_hi.(l, u))
+        colmap!(w.norm_w, norm, D, xt, Inf)
+        filter!(b -> !(w.norm_w[b] <= 1.0e-12 * max(one(T), norm_c[b])), D)
+        if gauss_newton
+            # Gauss-Newton step over the variables not held at a bound by the gradient.
+            free = RR.w_fb
+            @masked D free .= ifelse.(
+                ((x .<= _fallback_lo.(l, u)) .& (g .> 0)) .| ((x .>= _fallback_hi.(l, u)) .& (g .< 0)),
+                zero(T), one(T),
+            )
+            gauss_newton_step!(solver, D, d_fb, g, free)
+            colmap!(w.norm_d, dot, D, g, d_fb)
+            foreach_column(copyto!, D, xp, x)
+            for b in D
+                states[b].slope = w.norm_d[b]
+                states[b].alpha = one(T)
+            end
+        else
+            P = mask!(b -> states[b].have_prev, solver._masks.rescue_round, D)
+            @masked P begin
+                xp .= x .- xp
+                gp .= g .- gp
+            end
+            colmaps!(P, (w.norm_w, dot, xp, gp), (w.norm_d, dot, xp, xp))
+            for b in P
+                s, sy = states[b], w.norm_w[b]
+                s.tau = sy > 0 ? clamp(w.norm_d[b] / sy, T(1.0e-10), T(1.0e10)) : 2 * s.tau
+            end
+            N = mask!(b -> !states[b].have_prev, solver._masks.rescue_round, D)
+            colmap!(w.norm_w, norm, N, g, Inf)
+            for b in N
+                states[b].tau = one(T) / max(w.norm_w[b], one(T))
+            end
+            foreach_column(copyto!, D, xp, x)
+            foreach_column(copyto!, D, gp, g)
+            colmap!(w.norm_d, dot, D, g, xp)
+            for b in D
+                s = states[b]
+                s.have_prev = true
+                s.slope = w.norm_d[b]
+                s.ref = maximum(s.hist)
+                s.alpha = one(T)
+            end
+        end
+        # backtracking rounds over the instances whose line search goes on, at most 30 trials each
+        L = copy!(solver._masks.rescue_round, D)
+        for b in L
+            states[b].trials = 0
+            states[b].accepted = false
+        end
+        while any(L)
+            # the trial point: along d_fb (Gauss-Newton) or along -tau g
+            for b in L
+                s = states[b]
+                w.step[b] = gauss_newton ? s.alpha : -(s.alpha * s.tau)
+            end
+            foreach_column(_fallback_trial!, L, xt, x, gauss_newton ? d_fb : g, w.step, l, u)
+            eval_cons_wrapper!(solver, ct, get_x_trial(solver), L)
+            gauss_newton ? colmap!(w.norm_p, dot, L, ct, ct) : colmaps!(L, (w.norm_p, dot, ct, ct), (w.norm_w, dot, g, xt))
+            for b in L
+                s = states[b]
+                phi_t = w.norm_p[b] / 2
+                ok = gauss_newton ? phi_t < s.phi && phi_t <= s.phi + T(1.0e-4) * s.alpha * min(s.slope, zero(T)) :
+                    phi_t <= s.ref - T(1.0e-4) * (s.slope - w.norm_w[b])
+                if isfinite(phi_t) && ok
+                    s.accepted = true
+                    s.phi = phi_t
+                    drop!(L, b)
+                else
+                    s.alpha /= 2
+                    s.trials += 1
+                    s.trials == 30 && drop!(L, b)
+                end
+            end
+        end
+        if gauss_newton
+            for b in D
+                s = states[b]
+                if s.accepted
+                    s.lambda = s.alpha == 1 ? max(s.lambda / 3, T(1.0e-12)) : s.lambda
+                else
+                    s.lambda *= 100
+                    s.lambda > 1.0e12 && drop!(D, b)
+                end
+            end
+            # an instance without an accepted step takes the next iteration with the new lambda
+            A = mask!(b -> states[b].accepted, solver._masks.rescue_round, D)
+        else
+            A = filter!(b -> states[b].accepted, D)
+        end
+        foreach_column(copyto!, A, x, xt)
+        foreach_column(copyto!, A, c, ct)
+        for b in A
+            s = states[b]
+            s.hist[mod1(s.iter, 10)] = s.phi
+        end
+        colmap!(norm_c, norm, D, c, Inf)
     end
 
-    theta = get_theta(c)
-    eval_f_wrapper!(solver, solver.obj_val, get_x(solver), Mb)
-    b in Mb || return nothing
-    mu = solver.mu[b]
-    x_lr, xl_r, xu_r, x_ur = column(get_x_lr(solver), b), column(get_xl_r(solver), b), column(get_xu_r(solver), b), column(get_x_ur(solver), b)
-    varphi = get_varphi(solver.obj_val[b], x_lr, xl_r, xu_r, x_ur, mu)
-    ok = is_filter_acceptable(solver.filter[b], theta, varphi) &&
-        theta <= opt.required_infeasibility_reduction * theta_ref
-    @debug(get_logger(solver), "Feasibility fallback: $iter iterations, theta $theta, accepted $ok.")
-    ok || return nothing
-    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver), Mb)
-    opt.jacobian_constant || eval_jac_wrapper!(solver, kkt, get_x(solver), Mb)
-    b in Mb || return nothing
-    column(get_zl_r(solver), b) .= mu ./ (x_lr .- xl_r)
-    column(get_zu_r(solver), b) .= mu ./ (xu_r .- x_ur)
-    return_to_regular!(solver, Mb)
-    b in Mb || return nothing
-    return REGULAR
+    # the tests of the result
+    K = mask!(b -> states[b].result === nothing, solver._masks.fallback, F)
+    theta = colmap!(w.theta, get_theta, K, c)
+    eval_f_wrapper!(solver, solver.obj_val, get_x(solver), K)
+    varphi = colmap!(w.varphi, get_varphi, K, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu)
+    G = mask!(solver._masks.rescue_round, K) do b
+        ok = is_filter_acceptable(solver.filter[b], theta[b], varphi[b]) &&
+            theta[b] <= opt.required_infeasibility_reduction * states[b].theta_ref
+        @debug(get_logger(solver), "Feasibility fallback: $(states[b].iter) iterations, theta $(theta[b]), accepted $ok.")
+        return ok
+    end
+    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver), G)
+    opt.jacobian_constant || eval_jac_wrapper!(solver, kkt, get_x(solver), G)
+    foreach_column(_fallback_duals!, G, get_zl_r(solver), get_zu_r(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu)
+    return_to_regular!(solver, G)
+    for b in G
+        states[b].result = REGULAR
+    end
+    return
+end
+
+# The trial point of the fallback of one instance, `x + step d` projected into the bounds
+_fallback_trial!(xt, x, d, step, l, u) = (xt .= clamp.(x .+ step .* d, _fallback_lo.(l, u), _fallback_hi.(l, u)); xt)
+# The bound multipliers at the point of a fallback of one instance
+function _fallback_duals!(zl_r, zu_r, x_lr, xl_r, xu_r, x_ur, mu)
+    zl_r .= mu ./ (x_lr .- xl_r)
+    zu_r .= mu ./ (xu_r .- x_ur)
+    return
 end
 
 """
-    gauss_newton_step!(solver, b, d, g, free, lambda)
+    gauss_newton_step!(solver, M, d, g, free)
 
-Approximately solve `min ‖J D d + c‖² + lambda ‖d‖²` by CGLS for instance `b`, where `D` is the
-diagonal 0/1 mask `free` and `g = J'c`. Products `J v` are forward differences of the constraints.
+Approximately solve `min ‖J D d + c‖² + lambda ‖d‖²` by CGLS for each instance `b` of the mask
+`M`, where `D` is the diagonal 0/1 mask `free`, `g = J'c` and `lambda = RR.fallback[b].lambda`.
+Products `J v` are forward differences of the constraints.
 """
-function gauss_newton_step!(solver::AbstractMadNLPSolver{T}, b, d, g, free, lambda; maxcg = 500, cgtol = 1.0e-2) where {T}
+function gauss_newton_step!(solver::AbstractMadNLPSolver{T}, M, d, g, free; maxcg = 500, cgtol = 1.0e-2) where {T}
     RR::RobustRestorer = get_RR(solver)
-    Mb = solver._masks.one
-    kkt = column(get_kkt(solver), b)
-    x, c = column(get_x(solver), b), column(get_c(solver), b)
-    xt, ct = column(get_x_trial(solver), b), column(get_c_trial(solver), b)
-    s, p, q, r = column(RR.s_fb, b), column(RR.p_fb, b), column(RR.q_fb, b), column(RR.r_fb, b)
-    fill!(d, zero(T))
-    r .= .-c
-    s .= .-g .* free
-    copyto!(p, s)
-    gamma = gamma0 = dot(s, s)
-    gamma0 > 0 || return d
+    w = solver._work
+    kkt = get_kkt(solver)
+    states = RR.fallback
+    x, c = full(get_x(solver)), get_c(solver)
+    xt, ct = full(get_x_trial(solver)), get_c_trial(solver)
+    s, p, q, r = RR.s_fb, RR.p_fb, RR.q_fb, RR.r_fb
+    foreach_column(fill!, M, d, zero(T))
+    @masked M begin
+        r .= .-c
+        s .= .-g .* free
+    end
+    foreach_column(copyto!, M, p, s)
+    # the instances whose CGLS goes on; gamma in `slope`, its first value in `ref`
+    C = copy!(solver._masks.cgls, M)
+    colmap!(w.norm_p, dot, C, s, s)
+    for b in C
+        states[b].slope = states[b].ref = w.norm_p[b]
+        w.norm_p[b] > 0 || drop!(C, b)
+    end
     for _ in 1:maxcg
+        any(C) || break
         # q = J (free .* p) by a forward difference
-        h = sqrt(eps(T)) * (one(T) + norm(full(x), Inf)) / max(norm(p, Inf), eps(T))
-        full(xt) .= full(x) .+ h .* free .* p
-        eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver), Mb)
-        b in Mb || return d
-        q .= (ct .- c) ./ h
-        delta = dot(q, q) + lambda * dot(p, p)
-        delta > 0 || break
-        a = gamma / delta
-        d .+= a .* p
-        r .-= a .* q
-        jtprod!(s, kkt, r)
-        s .= s .* free .- lambda .* d
-        gamma_new = dot(s, s)
-        gamma_new <= cgtol^2 * gamma0 && break
-        p .= s .+ (gamma_new / gamma) .* p
-        gamma = gamma_new
+        colmaps!(C, (w.norm_w, norm, x, Inf), (w.norm_d, norm, p, Inf))
+        for b in C
+            w.step[b] = sqrt(eps(T)) * (one(T) + w.norm_w[b]) / max(w.norm_d[b], eps(T))
+        end
+        foreach_column(_cgls_probe!, C, xt, x, free, p, w.step)
+        eval_cons_wrapper!(solver, ct, get_x_trial(solver), C)
+        foreach_column(_cgls_difference!, C, q, ct, c, w.step)
+        colmaps!(C, (w.norm_w, dot, q, q), (w.norm_d, dot, p, p))
+        for b in C
+            delta = w.norm_w[b] + states[b].lambda * w.norm_d[b]
+            delta > 0 || (drop!(C, b); continue)
+            w.step[b] = states[b].slope / delta
+        end
+        foreach_column(_cgls_update!, C, d, r, p, q, w.step)
+        jtprod!(s, kkt, r, C)
+        for b in C
+            w.norm_d[b] = states[b].lambda
+        end
+        foreach_column(_cgls_gradient!, C, s, free, d, w.norm_d)
+        colmap!(w.norm_w, dot, C, s, s)
+        for b in C
+            st = states[b]
+            gamma_new = w.norm_w[b]
+            gamma_new <= cgtol^2 * st.ref && (drop!(C, b); continue)
+            w.step[b] = gamma_new / st.slope
+            st.slope = gamma_new
+        end
+        foreach_column(_cgls_direction!, C, p, s, w.step)
     end
     return d
 end
+
+# The steps of CGLS on the vectors of one instance (gauss_newton_step!)
+_cgls_probe!(xt, x, free, p, h) = (xt .= x .+ h .* free .* p; xt)
+_cgls_difference!(q, ct, c, h) = (q .= (ct .- c) ./ h; q)
+function _cgls_update!(d, r, p, q, a)
+    d .+= a .* p
+    r .-= a .* q
+    return
+end
+_cgls_gradient!(s, free, d, lambda) = (s .= s .* free .- lambda .* d; s)
+_cgls_direction!(p, s, beta) = (p .= s .+ beta .* p; p)

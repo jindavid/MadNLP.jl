@@ -94,7 +94,7 @@ function RobustRestorer(y::AbstractMatrix{T}) where {T}
         each(zero(T)), empty, empty, each(zero(T)), empty, each(zero(T)),
         empty, empty, empty, empty, empty, empty, empty, empty, empty, empty,
         each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)),
-        BatchVector([Tuple{T, T}[] for _ in 1:B]), each(0), each(0), each(false),
+        BatchVector([Tuple{T, T}[] for _ in 1:B]), each(0), each(0), each(false), BatchVector(FallbackState{T}[]),
         empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty,
     )
 end
@@ -113,6 +113,8 @@ function size_restorer!(RR::RobustRestorer, solver::AbstractMadNLPSolver)
     # Gauss-Newton workspaces, empty unless that method is selected
     RR.d_fb, RR.s_fb, RR.p_fb, RR.w_fb = vec(ngn), vec(ngn), vec(ngn), vec(ngn)
     RR.q_fb, RR.r_fb = vec(mgn), vec(mgn)
+    T = eltype(RR.mu_R)
+    isempty(RR.fallback) && append!(RR.fallback.values, (FallbackState{T}() for _ in 1:nbatch(get_y(solver))))
     return RR
 end
 

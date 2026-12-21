@@ -147,13 +147,13 @@ const WORK_VALUES = (
     :theta_soc, :varphi_soc, :sc, :sd, :inf_pr_orig, :inf_compl_mu_R, :resto_error_trial,
     :mu_prev, :mu_avg, :min_compl, :res_primal, :res_dual, :varphi0, :varphi1, :varphi_d0,
     :varphi_d1, :norm, :norm_p, :norm_w, :norm_d, :alpha_min, :theta_soc_old, :del_w_prev,
-    :del_c_prev, :dc, :reg_primal, :reg_dual, :old_mu, :qf_sigma, :qf_phi, :qf_phi1,
+    :del_c_prev, :dc, :reg_primal, :reg_dual, :step, :old_mu, :qf_sigma, :qf_phi, :qf_phi1,
     :qf_alpha_pr, :qf_alpha_du, :qf_compl_lb, :qf_compl_ub,
 )
 # Flags of each instance, the locals of the loops of a step (`MadNLPSolver._work`)
 const WORK_FLAGS = (
     :flag, :small_search_norm, :switching, :armijo, :unsuccessful, :backtrack, :soc_accepted, :solved,
-    :inertia_ok, :started_dw, :corrected, :progress, :tiny,
+    :inertia_ok, :started_dw, :corrected, :progress, :tiny, :rescue_entry,
 )
 work_values(::Type{T}, B) where {T} = (;
     NamedTuple{WORK_VALUES}(ntuple(_ -> BatchVector{T}(B), Val(length(WORK_VALUES))))...,
@@ -161,6 +161,7 @@ work_values(::Type{T}, B) where {T} = (;
     # the inertia of the last factorization, and the trials of the inertia-free correction
     NamedTuple{(:num_pos, :num_zero, :num_neg, :n_trial)}(ntuple(_ -> BatchVector{Int}(B), Val(4)))...,
     status = BatchVector{Status}(B), # the status of the line search, or with which a phase ends
+    rescue_status = BatchVector{Status}(B), # the status of the failure exit before a feasibility rescue
     golden = BatchVector([GoldenSearch{T}() for _ in 1:B]), # the golden-section search of the barrier update
 )
 
@@ -174,7 +175,7 @@ const MASKS = (
     :line_search, :soc, :soc_round, :backtrack, :watchdog, # the line search, its second-order correction and backtracking; the watchdog
     :ic, :ic_round, :ic_solve, :ic_accurate, # the inertia correction
     :restore, :robust, :start, :back, # the restoration phases, the instances that start one, that return
-    :one, # one instance: the feasibility rescue
+    :rescue, :rescue_round, :fallback, :cgls, # the feasibility rescue: its fallback and the CGLS of a Gauss-Newton step
 )
 batch_masks(B) = NamedTuple{MASKS}(ntuple(_ -> Mask(B), Val(length(MASKS))))
 

@@ -171,3 +171,24 @@ function foreach_column(::typeof(MadNLPCore.finish_aug_solve_RR!), M, dpp::GPUCo
     masked_broadcast!(M, dnn, _broadcast((n, z, dz, mu) -> -n + mu / z - (n / z) * dz, nn, zn, dzn, mu_R))
     return
 end
+
+# The feasibility fallback (feasibility.jl)
+foreach_column(::typeof(MadNLPCore._fallback_trial!), M, xt::GPUColumns, x, d, step, l, u) = masked_broadcast!(
+    M, xt, _broadcast((x, d, s, l, u) -> clamp(x + s * d, MadNLPCore._fallback_lo(l, u), MadNLPCore._fallback_hi(l, u)), x, d, step, l, u),
+)
+function foreach_column(::typeof(MadNLPCore._fallback_duals!), M, zl_r::GPUColumns, zu_r, x_lr, xl_r, xu_r, x_ur, mu)
+    masked_broadcast!(M, zl_r, _broadcast((x, l, mu) -> mu / (x - l), x_lr, xl_r, mu))
+    masked_broadcast!(M, zu_r, _broadcast((u, x, mu) -> mu / (u - x), xu_r, x_ur, mu))
+    return
+end
+foreach_column(::typeof(MadNLPCore._cgls_probe!), M, xt::GPUColumns, x, free, p, h) =
+    masked_broadcast!(M, xt, _broadcast((x, h, f, p) -> x + h * f * p, x, h, free, p))
+foreach_column(::typeof(MadNLPCore._cgls_difference!), M, q::GPUColumns, ct, c, h) = masked_broadcast!(M, q, _broadcast((t, c, h) -> (t - c) / h, ct, c, h))
+function foreach_column(::typeof(MadNLPCore._cgls_update!), M, d::GPUColumns, r, p, q, a)
+    masked_broadcast!(M, d, _broadcast((d, a, p) -> d + a * p, d, a, p))
+    masked_broadcast!(M, r, _broadcast((r, a, q) -> r - a * q, r, a, q))
+    return
+end
+foreach_column(::typeof(MadNLPCore._cgls_gradient!), M, s::GPUColumns, free, d, lambda) =
+    masked_broadcast!(M, s, _broadcast((s, f, l, d) -> s * f - l * d, s, free, lambda, d))
+foreach_column(::typeof(MadNLPCore._cgls_direction!), M, p::GPUColumns, s, beta) = masked_broadcast!(M, p, _broadcast((s, b, p) -> s + b * p, s, beta, p))

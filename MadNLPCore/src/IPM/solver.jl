@@ -333,20 +333,20 @@ color_status(status::Status) =
     status <= SOLVED_TO_ACCEPTABLE_LEVEL ? :blue : :red
 
 
-# One sweep of the solve loop: an iteration of the regular phase, in four stages, then the
-# feasibility rescue of a regular phase that failed in this sweep, or an iteration of the soft or
-# of the robust restoration phase. A stage that returns a status, and an iteration of a
-# restoration phase, end the iteration of the sweep (`ended`): the later steps skip it, so that a
-# phase entered in a sweep starts in the next one.
+# One sweep of the solve loop: an iteration of the regular phase, in four stages, or an
+# iteration of the soft or of the robust restoration phase, then the feasibility rescue of a
+# regular or a robust phase that failed in this sweep. A stage that returns a status, and an
+# iteration of a restoration phase, end the iteration of the sweep (`ended`): the later steps skip
+# it, so that a phase entered in a sweep starts in the next one.
 function sweep!(solver::AbstractMadNLPSolver)
     fill!(solver.ended, false)
     regular_stage!(evaluate_stage!, solver)
     regular_stage!(direction_stage!, solver)
     regular_stage!(step_stage!, solver)
     regular_stage!(update_stage!, solver)
-    rescue_step!(solver)
     restore_step!(solver)
     robust_step!(solver)
+    rescue_step!(solver)
     return
 end
 
@@ -370,17 +370,33 @@ function end_regular!(solver::AbstractMadNLPSolver, b, status::Status)
     solver.status[b] = status
     if status in (SEARCH_DIRECTION_BECOMES_TOO_SMALL, DIVERGING_ITERATES) && get_opt(solver).feasibility_fallback
         solver.rescue[b] = true
+        solver._work.rescue_entry[b] = false
+        solver._work.rescue_status[b] = status
     end
     return
 end
 
-# The feasibility rescue of a regular phase that failed in this sweep.
+# The feasibility rescues of the regular and the robust phases that failed in this sweep, together;
+# then the verdict on a failed robust phase.
 function rescue_step!(solver::AbstractMadNLPSolver)
+    F = empty!(solver._masks.rescue)
+    entry = solver._work.rescue_entry
     for b in allcolumns(solver)
-        solver.rescue[b] || continue
-        solver.rescue[b] = false
-        solver.icnt[b].restoration_cnt += 1
-        solver.status[b] = @phase_region get_cnt(solver) :restoration_time feasibility_rescue!(solver, b, solver.status[b]; from_entry = false)
+        if solver.rescue[b]
+            solver.rescue[b] = false
+            entry[b] || (solver.icnt[b].restoration_cnt += 1)
+            push!(F, b)
+        else
+            entry[b] = false
+        end
+    end
+    any(F) || return
+    @phase_region get_cnt(solver) :restoration_time feasibility_rescue!(solver, F)
+    RR = get_RR(solver)
+    for b in allcolumns(solver)
+        entry[b] || continue
+        entry[b] = false
+        solver.status[b] = restoration_verdict(RR, b, solver.status[b])
     end
     return
 end
@@ -876,6 +892,7 @@ function robust!(solver::AbstractMadNLPSolver)
     while any(U)
         robust_iteration!(solver, U)
     end
+    rescue_step!(solver)
     return get_status(solver)
 end
 
@@ -896,19 +913,25 @@ function start_robust!(solver::AbstractMadNLPSolver, M)
 end
 
 # The end of the robust restoration phase of instance `b` with `status`: after a failure, the
-# feasibility rescue from the point where the phase started. Returns the status with which the
-# instance goes on.
+# feasibility rescue from the point where the phase started, at the end of the sweep
+# (`rescue_step!`), and then the verdict on the phase (`restoration_verdict`). Returns whether the
+# rescue follows.
 function finish_robust!(solver::AbstractMadNLPSolver, b, status::Status)
-    get_opt(solver).feasibility_fallback || return status
-    status in (RESTORATION_FAILED, SEARCH_DIRECTION_BECOMES_TOO_SMALL, INFEASIBLE_PROBLEM_DETECTED) || return status
+    get_opt(solver).feasibility_fallback || return false
+    status in (RESTORATION_FAILED, SEARCH_DIRECTION_BECOMES_TOO_SMALL, INFEASIBLE_PROBLEM_DETECTED) || return false
     RR::RobustRestorer = get_RR(solver)
     status == INFEASIBLE_PROBLEM_DETECTED && (RR.infeasible_seen[b] = true)
-    return restoration_verdict(RR, b, feasibility_rescue!(solver, b, status; from_entry = true))
+    solver.rescue[b] = true
+    solver._work.rescue_entry[b] = true
+    solver._work.rescue_status[b] = status
+    return true
 end
 
-# Instance `b` ends its robust restoration phase with `status`, after its end (`finish_robust!`).
-# (Called in many places of an iteration, and run once per phase: not inlined.)
-@noinline end_robust!(solver::AbstractMadNLPSolver, b, status::Status) = end_phase!(solver, b, finish_robust!(solver, b, status))
+# Instance `b` ends its robust restoration phase with `status`, after its end (`finish_robust!`):
+# until its rescue, it keeps the status ROBUST. (Called in many places of an iteration, and run
+# once per phase: not inlined.)
+@noinline end_robust!(solver::AbstractMadNLPSolver, b, status::Status) =
+    end_phase!(solver, b, finish_robust!(solver, b, status) ? ROBUST : status)
 
 # One iteration of the robust restoration phase of the instances of the mask `U`. An instance
 # whose phase ends leaves it with its status (`end_robust!`).
