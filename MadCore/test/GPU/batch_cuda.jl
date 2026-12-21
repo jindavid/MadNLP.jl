@@ -2,10 +2,12 @@
 # and iterations, solutions to 1e-8) and on the CPU, the batch against batches of other
 # compositions (to 1e-8, and bit for bit with the deterministic mode of cuDSS), with the uniform
 # batch of cuDSS and with a solver per instance, under ShiftedPreset and CondensedPreset; a model
-# of the batch API against the vector of its models.
+# of the batch API against the vector of its models; the searches of the uniform batch of cuDSS
+# against the matrices of its members.
 
 import MadNLPTests: NLPModelsJuMP, @variable, @constraint, @objective
-using LinearAlgebra: norm
+using LinearAlgebra: norm, tril, eigvals, Symmetric
+using SparseArrays: sparse, nonzeros, nnz
 
 # A family of models of one structure with the data `p`
 function batch_family_model(p)
@@ -195,6 +197,69 @@ end
                 for f in (:solution, :multipliers, :multipliers_L, :multipliers_U, :constraints)
                     a, c = Array(getfield(r, f)), Array(getfield(s, f))
                     @test norm(a - c, Inf) <= 1.0e-8 * max(1, norm(c, Inf))
+                end
+            end
+        end
+    end
+end
+
+# The factorizations of the members of a uniform batch of cuDSS: a member without the expected
+# result is found by a search in its chunk, and has the inertia or the failure of its matrix; the
+# solves of each member are those of its matrix, wherever it factorized last (in the uniform batch
+# of all members, before the chunks are set up, or in its chunk). The KKT matrices [W Jᵀ; J -I],
+# W = diag(w) and J = [I 0], have the inertia (count(>(0), w), 0, count(<(0), w) + n_dual), and
+# no principal minor near zero (|w| ≥ 2), in any pivot order; the tridiagonal matrices with the
+# diagonal w and 1/2 beside it have no Cholesky factorization if some w < 0.
+@testset "Searches of the uniform batch of cuDSS" begin
+    np, nd, B = 6, 3, 20
+    function kkt(w)
+        K = zeros(np + nd, np + nd)
+        for j in 1:np
+            K[j, j] = w[j]
+        end
+        for i in 1:nd
+            K[np + i, i] = K[i, np + i] = 1.0
+            K[np + i, np + i] = -1.0
+        end
+        return K
+    end
+    tridiagonal(w) = [i == j ? w[i] : abs(i - j) == 1 ? 0.5 : 0.0 for i in 1:np, j in 1:np]
+    # member b, with a negative entry of w if b is in `bad`
+    weights(b, bad) = [b in bad && j == 1 + b % np ? -2.0 - b / B : 2.0 + b / B for j in 1:np]
+    for (algorithm, matrix) in ((MadCore.LDL, kkt), (MadCore.CHOLESKY, tridiagonal))
+        @testset "$algorithm" begin
+            mats = [matrix(weights(b, ())) for b in 1:B]
+            n, pattern = size(first(mats), 1), sparse(tril(first(mats)))
+            A = MadCore.BatchCSC(CUDA.CUSPARSE.CuSparseMatrixCSC{Float64, Cint}(pattern), CUDA.zeros(Float64, nnz(pattern), B))
+            opt = MadCore.default_options(MadCore.CUDSSSolver)
+            opt.cudss_algorithm = algorithm
+            algorithm == MadCore.LDL && MadCore.set_block_structure!(opt, np, nd)
+            S = MadCore.create_linear_solver(MadCore.CUDSSSolver, A; opt)
+            # the members factorized in each round, and those of them without the expected result:
+            # none (one call), some of a part (the search sets up the chunks; the other members stay
+            # in the uniform batch of all members), others of all members, then a few alone
+            rounds = ((1:B, ()), (1:12, (3, 4, 11)), (1:B, (2, 7, 8, 9, 15, 19, 20)), ([5, 9, 13, 17], (9, 13)))
+            for (members, bad) in rounds
+                for b in members
+                    mats[b] = matrix(weights(b, bad))
+                    copyto!(view(nonzeros(A), :, b), nonzeros(sparse(tril(mats[b]))))
+                end
+                M = MadCore.Mask([b in members for b in 1:B])
+                MadCore.factorize!(S, M)
+                for b in members
+                    if algorithm == MadCore.LDL
+                        λ = eigvals(Symmetric(mats[b]))
+                        @test MadCore.is_factorized(S, b)
+                        @test MadCore.inertia(S, b) == (count(>(0), λ), 0, count(<(0), λ))
+                    else
+                        @test MadCore.is_factorized(S, b) == !(b in bad)
+                    end
+                end
+                X = CUDA.rand(Float64, n, B)
+                R = Array(X)
+                MadCore.solve!(S, X, MadCore.Mask(fill(true, B)))
+                for b in 1:B
+                    MadCore.is_factorized(S, b) && @test mats[b] * Array(X)[:, b] ≈ R[:, b] rtol = 1.0e-10
                 end
             end
         end
