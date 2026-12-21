@@ -277,20 +277,11 @@ function _gmres_cycle!(x, it::KrylovIterator{T}, w, R, itmax) where {T}
         _drop_failed!(it, running, running, started, R)
         mul!(y, it.kkt, z, one(T), zero(T), running)
         foreach_column(copyto!, running, q, full(y))
-        # modified Gram–Schmidt: hᵢₖ = vᵢᵀq, q ← q - hᵢₖvᵢ for i = 1, ..., k, and hₖ₊₁.ₖ = ‖q‖
-        nr = (k * (k - 1)) ÷ 2
+        # modified Gram–Schmidt
         for b in running
             _reserve!(runs[b], k)
         end
-        for i in 1:k
-            colmap!(h, _kdot, running, V[i], q)
-            for b in running
-                runs[b].R[nr + i] = h[b]
-                h[b] = -h[b]
-            end
-            foreach_column(_kaxpy!, running, h, V[i], q)
-        end
-        colmap!(h, _knorm, running, q)
+        _orthogonalize!(h, runs, running, V, q, k)
         # the reflections and the tests of each run; vₖ₊₁ = q / hₖ₊₁.ₖ for the runs that go on
         for b in running
             _rotate!(runs[b], k, h[b], itmax) || drop!(running, b)
@@ -304,15 +295,7 @@ function _gmres_cycle!(x, it::KrylovIterator{T}, w, R, itmax) where {T}
     for b in started
         _coefficients!(runs[b])
     end
-    for i in 1:k
-        terms = empty!(it.running)
-        for b in started
-            runs[b].steps >= i || continue
-            h[b] = runs[b].z[i]
-            push!(terms, b)
-        end
-        foreach_column(_kaxpy!, terms, h, flexible ? full(it.Z[i]) : V[i], full(p))
-    end
+    _add_combination!(full(p), flexible ? it.Z : V, runs, started, k, h, it.running)
     if !flexible
         solve_kkt!(it.kkt, p, started)
         _drop_failed!(it, started, R)
@@ -323,6 +306,41 @@ function _gmres_cycle!(x, it::KrylovIterator{T}, w, R, itmax) where {T}
     end
     return
 end
+
+# Modified Gram–Schmidt of `q` against the basis vectors `V[1], ..., V[k]` of the runs of the mask
+# `running`, at step `k`: hᵢₖ = vᵢᵀq into the triangular factor of the run, and q ← q - hᵢₖvᵢ, for
+# i = 1, ..., k; then hₖ₊₁.ₖ = ‖q‖ into `h`.
+function _orthogonalize!(h, runs, running, V, q, k)
+    nr = (k * (k - 1)) ÷ 2
+    for i in 1:k
+        colmap!(h, _kdot, running, V[i], q)
+        for b in running
+            runs[b].R[nr + i] = h[b]
+            h[b] = -h[b]
+        end
+        foreach_column(_kaxpy!, running, h, V[i], q)
+    end
+    colmap!(h, _knorm, running, q)
+    return h
+end
+
+# p ← p + Σᵢ yᵢuᵢ for the runs of the mask `started`, the vectors uᵢ of `U[i]` (vectors or KKT
+# vectors) and the coefficients yᵢ of a run in `z[1:steps]` (after `_coefficients!`); `terms` a
+# mask for the runs of each term
+function _add_combination!(p, U, runs, started, k, h, terms)
+    for i in 1:k
+        empty!(terms)
+        for b in started
+            runs[b].steps >= i || continue
+            h[b] = runs[b].z[i]
+            push!(terms, b)
+        end
+        foreach_column(_kaxpy!, terms, h, _values(U[i]), p)
+    end
+    return p
+end
+_values(u::AbstractKKTVector) = full(u)
+_values(u) = u
 
 # In a batch of several instances, an instance whose solve threw (`record_error!`) leaves the
 # masks `masks` of the refinement: its solve failed.

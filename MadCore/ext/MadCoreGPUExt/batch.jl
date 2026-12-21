@@ -317,9 +317,141 @@ MadCore.foreach_column(::typeof(MadCore.reset_bound_dual!), M, z::GPUColumns, x:
 MadCore.foreach_column(::typeof(MadCore.reset_bound_dual!), M, z::GPUColumns, x1::GPUColumns, x2::GPUColumns, mu, kappa_sigma) =
     _assign_columns!(M, z, Base.Broadcast.broadcasted((z, x1, x2, mu) -> max(min(z, (kappa_sigma * mu) / (x1 - x2)), (mu / kappa_sigma) / (x1 - x2)), z, x1, x2, mu))
 
-# GMRES (LinearSolvers/gmres.jl)
+#=
+    GMRES (LinearSolvers/gmres.jl)
+
+The modified Gram–Schmidt process of a step runs on the device: each inner product hᵢₖ = vᵢᵀq of
+the runs is reduced by chunks of rows (`_column_partials_kernel!`, at most `MGS_CHUNKS` chunks per
+column, so that the update q ← q - hᵢₖvᵢ, in `_mgs_update_kernel!`, adds the partial results of
+its column in order), and the host reads the partial results of all inner products and of ‖q‖²
+of the step in one copy, and adds them in the same order.
+=#
 MadCore.column_reductions(::typeof(MadCore._kdot), x::GPUColumns, y::GPUColumns) = MadCore.column_reductions(dot, x, y)
 MadCore.column_reductions(::typeof(MadCore._knorm), x::GPUColumns) = MadCore.column_reductions(norm, x, 2)
+
+const MGS_GROUP = 256
+const MGS_CHUNKS = 8
+const MGS_BUFFERS = Dict{Any, Any}()
+
+# the partial results of `slots` reductions of `B` columns on the device (of the type of `proto`)
+# and on the host
+function _mgs_buffers(proto::P, ::Type{T}, nc, B, slots) where {P, T}
+    D, H = get!(() -> (similar(proto, 0, 0, 0), Array{T, 3}(undef, 0, 0, 0)), MGS_BUFFERS, P)::Tuple{P, Array{T, 3}}
+    if size(D, 1) != nc || size(D, 2) != B || size(D, 3) < slots
+        D = similar(proto, nc, B, max(slots, 2 * size(D, 3)))
+        H = Array{T, 3}(undef, size(D))
+        MGS_BUFFERS[P] = (D, H)
+    end
+    return D, H
+end
+
+# partials[c, b, slot] = Σ u[i, b] v[i, b] over the rows i of chunk c of column b (`len` rows)
+@kernel function _column_partials_kernel!(partials, slot, @Const(u), @Const(v), @Const(flags), nc, len)
+    g = @index(Group, Linear)
+    t = @index(Local, Linear)
+    c = (g - 1) % nc + 1
+    b = (g - 1) ÷ nc + 1
+    shared = @localmem eltype(partials) (MGS_GROUP,)
+    acc = zero(eltype(partials))
+    @inbounds if flags[b]
+        i = (c - 1) * len + t
+        last_row = min(c * len, size(u, 1))
+        while i <= last_row
+            acc += u[i, b] * v[i, b]
+            i += MGS_GROUP
+        end
+    end
+    @inbounds shared[t] = acc
+    @synchronize
+    s = MGS_GROUP ÷ 2
+    while s > 0
+        @inbounds t <= s && (shared[t] += shared[t + s])
+        @synchronize
+        s ÷= 2
+    end
+    @inbounds t == 1 && (partials[c, b, slot] = shared[1])
+end
+
+# q ← q - hv for the active columns, h the sum of the partial results of the column, in order
+@kernel function _mgs_update_kernel!(q, @Const(v), @Const(partials), slot, @Const(flags))
+    i, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        h = partials[1, b, slot]
+        for c in 2:size(partials, 1)
+            h += partials[c, b, slot]
+        end
+        q[i, b] = muladd(-h, v[i, b], q[i, b])
+    end
+end
+
+function MadCore._orthogonalize!(h, runs, running, V, q::GPUColumns{T}, k) where {T}
+    Q = q.data
+    n, B = size(Q)
+    nc = clamp(cld(n, 4 * MGS_GROUP), 1, MGS_CHUNKS)
+    len = cld(n, nc)
+    D, H = _mgs_buffers(similar(Q, T, 0, 0, 0), T, nc, B, k + 1)
+    flags = device_flags_or_all(running, Q, B)
+    backend = get_backend(Q)
+    for i in 1:k
+        Vi = V[i].data
+        _column_partials_kernel!(backend, MGS_GROUP)(D, i, Vi, Q, flags, nc, len; ndrange = MGS_GROUP * nc * B)
+        _mgs_update_kernel!(backend)(Q, Vi, D, i, flags; ndrange = (n, B))
+    end
+    _column_partials_kernel!(backend, MGS_GROUP)(D, k + 1, Q, Q, flags, nc, len; ndrange = MGS_GROUP * nc * B)
+    copyto!(H, 1, D, 1, nc * B * (k + 1))
+    nr = (k * (k - 1)) ÷ 2
+    for b in running
+        for i in 1:k
+            r = H[1, b, i]
+            for c in 2:nc
+                r += H[c, b, i]
+            end
+            runs[b].R[nr + i] = r
+        end
+        s = H[1, b, k + 1]
+        for c in 2:nc
+            s += H[c, b, k + 1]
+        end
+        h[b] = sqrt(s)
+    end
+    return h
+end
+
+# p ← p + Σᵢ yᵢuᵢ: the coefficients of all terms copied to the device at once, with the number of
+# terms of each run in the last row (a column of a run without the term i is left as it is)
+@kernel function _combination_kernel!(p, @Const(u), @Const(Y), i, @Const(flags))
+    r, b = @index(Global, NTuple)
+    @inbounds if flags[b] && i <= Y[end, b]
+        p[r, b] = muladd(Y[i, b], u[r, b], p[r, b])
+    end
+end
+function MadCore._add_combination!(p::GPUColumns{T}, U, runs, started, k, h, terms) where {T}
+    P = p.data
+    n, B = size(P)
+    Y, Yh = _combination_buffers(similar(P, T, 0, 0), T, k + 1, B)
+    for b in 1:B
+        steps = b in started ? runs[b].steps : 0
+        for i in 1:k
+            Yh[i, b] = i <= steps ? runs[b].z[i] : zero(T)
+        end
+        Yh[k + 1, b] = steps
+    end
+    copyto!(Y, Yh)
+    flags = device_flags_or_all(started, P, B)
+    for i in 1:k
+        _combination_kernel!(get_backend(P))(P, MadCore._values(U[i]).data, Y, i, flags; ndrange = (n, B))
+    end
+    return p
+end
+const COMBINATION_BUFFERS = Dict{Any, Any}()
+function _combination_buffers(proto::P, ::Type{T}, m, B) where {P, T}
+    Y, Yh = get!(() -> (similar(proto, 0, 0), Matrix{T}(undef, 0, 0)), COMBINATION_BUFFERS, P)::Tuple{P, Matrix{T}}
+    if size(Y) != (m, B)
+        Y, Yh = similar(proto, m, B), Matrix{T}(undef, m, B)
+        COMBINATION_BUFFERS[P] = (Y, Yh)
+    end
+    return Y, Yh
+end
 
 # The right-hand side of the complementarity rows (IPM/kernels.jl)
 function MadCore.foreach_column(::typeof(MadCore._set_compl_rhs!), M, pzl::GPUColumns, pzu::GPUColumns, xl_r, x_lr, zl_r, xu_r, x_ur, zu_r, mu)
