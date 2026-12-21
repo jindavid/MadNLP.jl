@@ -64,9 +64,11 @@ NLPM.hess_structure!(s::StackedModels, rows::AbstractVector, cols::AbstractVecto
     cpu_models = [batch_family_model(p) for p in ps]
     models = map(gpu_model, cpu_models)
     solution(r) = Array(r.solution)
-    for preset in (MadNLP.ShiftedPreset, MadNLP.CondensedPreset), uniform in (true, false)
-        @testset "$(nameof(preset)), uniform batch of cuDSS: $uniform" begin
-            options = (; preset, cudss_uniform_batch = uniform, print_level = MadNLP.ERROR)
+    # (ShiftedPreset also with the flexible form of the GMRES refinement)
+    variants = ((MadNLP.ShiftedPreset, (;)), (MadNLP.ShiftedPreset, (; krylov_flexible = true)), (MadNLP.CondensedPreset, (;)))
+    for (preset, extra) in variants, uniform in (true, false)
+        @testset "$(nameof(preset)) $extra, uniform batch of cuDSS: $uniform" begin
+            options = (; preset, cudss_uniform_batch = uniform, print_level = MadNLP.ERROR, extra...)
             singles = [madnlp(m; options...) for m in models]
             hosts = [madnlp(m; preset, print_level = MadNLP.ERROR) for m in cpu_models]
             results = madnlp(models; options...)
