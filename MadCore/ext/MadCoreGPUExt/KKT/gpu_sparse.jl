@@ -747,21 +747,66 @@ end
     end
 end
 
-# kktmul! on the columns of the mask `M`
-function _batch_kktmul!(M, w, x, reg, du_diag, l_lower, u_lower, l_diag, u_diag, alpha, beta)
-    _assign_columns!(M, MadCore.primal(w), _bc((w, r, x) -> w + alpha * r * x, MadCore.primal(w), reg, MadCore.primal(x)))
-    _assign_columns!(M, MadCore.dual(w), _bc((w, d, x) -> w + alpha * d * x, MadCore.dual(w), du_diag, MadCore.dual(x)))
-    _assign_columns!(M, w.xp_lr, _bc((w, z) -> w - alpha * z, w.xp_lr, MadCore.dual_lb(x)))
-    _assign_columns!(M, w.xp_ur, _bc((w, z) -> w + alpha * z, w.xp_ur, MadCore.dual_ub(x)))
-    _assign_columns!(
-        M, MadCore.dual_lb(w),
-        _bc((w, x, l, z, d) -> beta * w + alpha * (x * l - z * d), MadCore.dual_lb(w), x.xp_lr, l_lower, MadCore.dual_lb(x), l_diag),
-    )
-    _assign_columns!(
-        M, MadCore.dual_ub(w),
-        _bc((w, x, u, z, d) -> beta * w + alpha * (x * u + z * d), MadCore.dual_ub(w), x.xp_ur, u_lower, MadCore.dual_ub(x), u_diag),
+#=
+    The operations of a KKT system on its bound rows, each in one kernel over the rows of the
+    vectors of all instances, with the arithmetic of the operations of one instance in their order:
+    a primal row reads the entries of its lower and upper bounds through `_bound_rows` (the position
+    of the row in `ind_lb` and in `ind_ub`, or 0).
+=#
+struct _BoundRows{VI}
+    lb::VI
+    ub::VI
+end
+Adapt.adapt_structure(to, r::_BoundRows) = _BoundRows(adapt(to, r.lb), adapt(to, r.ub))
+function _bound_rows(kkt)
+    ind_lb, ind_ub = kkt.ind_lb, kkt.ind_ub
+    return get!(kkt.cols.cache, :bound_rows) do
+        n = size(kkt.pr_diag, 1)
+        lb, ub = zeros(Int32, n), zeros(Int32, n)
+        for (j, i) in enumerate(Array(ind_lb))
+            lb[i] = j
+        end
+        for (k, i) in enumerate(Array(ind_ub))
+            ub[i] = k
+        end
+        _BoundRows(copyto!(similar(ind_lb, Int32, n), lb), copyto!(similar(ind_ub, Int32, n), ub))
+    end::_BoundRows{typeof(similar(ind_lb, Int32, 0))}
+end
+
+# kktmul! on the columns of the mask `M`: the rows of `full(w)` are its primal rows (with the
+# terms of their bounds), its dual rows, and the rows of the multipliers of the bounds
+function _batch_kktmul!(M, kkt, w, x, alpha, beta)
+    W, X = MadCore.full(w).data, MadCore.full(x).data
+    n, m, nlb = size(MadCore.primal(w), 1), size(MadCore.dual(w), 1), size(MadCore.dual_lb(w), 1)
+    T = eltype(W)
+    _kktmul_kernel!(get_backend(W))(
+        W, X, kkt.reg.data, kkt.du_diag.data, kkt.l_lower.data, kkt.u_lower.data, kkt.l_diag.data, kkt.u_diag.data,
+        kkt.ind_lb, kkt.ind_ub, _bound_rows(kkt), n, m, nlb, T(alpha), T(beta), _flags(M, W); ndrange = (size(W, 1), size(W, 2)),
     )
     return w
+end
+@kernel function _kktmul_kernel!(
+        W, @Const(X), @Const(reg), @Const(du), @Const(l_lower), @Const(u_lower), @Const(l_diag), @Const(u_diag),
+        @Const(ind_lb), @Const(ind_ub), rows, n, m, nlb, alpha, beta, @Const(flags),
+    )
+    i, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        if i <= n
+            v = W[i, b] + alpha * reg[i, b] * X[i, b]
+            j, k = rows.lb[i], rows.ub[i]
+            j > 0 && (v = v - alpha * X[n + m + j, b])
+            k > 0 && (v = v + alpha * X[n + m + nlb + k, b])
+            W[i, b] = v
+        elseif i <= n + m
+            W[i, b] = W[i, b] + alpha * du[i - n, b] * X[i, b]
+        elseif i <= n + m + nlb
+            j = i - n - m
+            W[i, b] = beta * W[i, b] + alpha * (X[ind_lb[j], b] * l_lower[j, b] - X[i, b] * l_diag[j, b])
+        else
+            k = i - n - m - nlb
+            W[i, b] = beta * W[i, b] + alpha * (X[ind_ub[k], b] * u_lower[k, b] + X[i, b] * u_diag[k, b])
+        end
+    end
 end
 
 function MadCore.mul!(w::GPUBatchKKTVector{T}, kkt::GPUBatchSparseKKT{T}, x::GPUBatchKKTVector{T}, alpha, beta, M) where {T}
@@ -770,7 +815,7 @@ function MadCore.mul!(w::GPUBatchKKTVector{T}, kkt::GPUBatchSparseKKT{T}, x::GPU
     _batch_mul!(wx, _cached_rows(kkt, :hess, kkt.hess_com, :symmetric), hv, xx, M, alpha, beta)
     _batch_mul!(wx, _cached_rows(kkt, :jac_t, kkt.jac_com, :transpose), jv, xz, M, alpha, one(T))
     _batch_mul!(wz, _cached_rows(kkt, :jac, kkt.jac_com, :rows), jv, xx, M, alpha, beta)
-    return _batch_kktmul!(M, w, x, kkt.reg, kkt.du_diag, kkt.l_lower, kkt.u_lower, kkt.l_diag, kkt.u_diag, alpha, beta)
+    return _batch_kktmul!(M, kkt, w, x, alpha, beta)
 end
 
 function MadCore.mul!(w::GPUBatchKKTVector{T}, kkt::GPUBatchCondensedKKT{T}, x::GPUBatchKKTVector{T}, alpha, beta, M) where {T}
@@ -785,7 +830,7 @@ function MadCore.mul!(w::GPUBatchKKTVector{T}, kkt::GPUBatchCondensedKKT{T}, x::
     _assign_columns!(M, ws, _bc((w, z) -> beta * w - alpha * z, ws, MadCore._rows(xz, kkt.ind_ineq)))
     wz_ineq = MadCore._rows(wz, kkt.ind_ineq)
     _assign_columns!(M, wz_ineq, _bc((w, s) -> w - alpha * s, wz_ineq, xs))
-    return _batch_kktmul!(M, w, x, kkt.reg, kkt.du_diag, kkt.l_lower, kkt.u_lower, kkt.l_diag, kkt.u_diag, alpha, beta)
+    return _batch_kktmul!(M, kkt, w, x, alpha, beta)
 end
 
 function MadCore.jtprod!(y::GPUColumns{T}, kkt::GPUBatchSparseKKT{T}, x::GPUColumns{T}, M) where {T}
@@ -802,24 +847,65 @@ function MadCore.jtprod!(y::GPUColumns{T}, kkt::GPUBatchCondensedKKT{T}, x::GPUC
     return y
 end
 
+# pr_diag = reg - l_lower / l_diag - u_lower / u_diag on the bound rows
 function MadCore.foreach_column(::typeof(MadCore.set_aug_diagonal!), M, kkt::Union{GPUBatchSparseKKT, GPUBatchCondensedKKT})
-    _assign_columns!(M, kkt.pr_diag, _bc(identity, kkt.reg))
-    p_lb, p_ub = _rows(kkt.pr_diag, kkt.ind_lb), _rows(kkt.pr_diag, kkt.ind_ub)
-    _assign_columns!(M, p_lb, _bc((p, l, d) -> p - l / d, p_lb, kkt.l_lower, kkt.l_diag))
-    _assign_columns!(M, p_ub, _bc((p, u, d) -> p - u / d, p_ub, kkt.u_lower, kkt.u_diag))
+    P = kkt.pr_diag.data
+    _set_aug_diagonal_kernel!(get_backend(P))(
+        P, kkt.reg.data, kkt.l_lower.data, kkt.u_lower.data, kkt.l_diag.data, kkt.u_diag.data, _bound_rows(kkt), _flags(M, P); ndrange = size(P),
+    )
     return
+end
+@kernel function _set_aug_diagonal_kernel!(P, @Const(reg), @Const(l_lower), @Const(u_lower), @Const(l_diag), @Const(u_diag), rows, @Const(flags))
+    i, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        v = reg[i, b]
+        j, k = rows.lb[i], rows.ub[i]
+        j > 0 && (v = v - l_lower[j, b] / l_diag[j, b])
+        k > 0 && (v = v - u_lower[k, b] / u_diag[k, b])
+        P[i, b] = v
+    end
 end
 
-# reduce_rhs! and finish_aug_solve! on the columns of the mask `M`
+# reduce_rhs! and finish_aug_solve! on the columns of the mask `M`: the primal rows, and the rows
+# of the multipliers of the bounds
 function _batch_reduce_rhs!(M, kkt, w)
-    _assign_columns!(M, w.xp_lr, _bc((x, z, d) -> x - z / d, w.xp_lr, MadCore.dual_lb(w), kkt.l_diag))
-    _assign_columns!(M, w.xp_ur, _bc((x, z, d) -> x - z / d, w.xp_ur, MadCore.dual_ub(w), kkt.u_diag))
+    W = MadCore.full(w).data
+    n, m, nlb = size(MadCore.primal(w), 1), size(MadCore.dual(w), 1), size(MadCore.dual_lb(w), 1)
+    _reduce_rhs_kernel!(get_backend(W))(W, kkt.l_diag.data, kkt.u_diag.data, _bound_rows(kkt), n, m, nlb, _flags(M, W); ndrange = (n, size(W, 2)))
     return
 end
+@kernel function _reduce_rhs_kernel!(W, @Const(l_diag), @Const(u_diag), rows, n, m, nlb, @Const(flags))
+    i, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        v = W[i, b]
+        j, k = rows.lb[i], rows.ub[i]
+        j > 0 && (v = v - W[n + m + j, b] / l_diag[j, b])
+        k > 0 && (v = v - W[n + m + nlb + k, b] / u_diag[k, b])
+        W[i, b] = v
+    end
+end
 function _batch_finish_aug_solve!(M, kkt, w)
-    _assign_columns!(M, MadCore.dual_lb(w), _bc((z, l, x, d) -> (-z + l * x) / d, MadCore.dual_lb(w), kkt.l_lower, w.xp_lr, kkt.l_diag))
-    _assign_columns!(M, MadCore.dual_ub(w), _bc((z, u, x, d) -> (z - u * x) / d, MadCore.dual_ub(w), kkt.u_lower, w.xp_ur, kkt.u_diag))
+    W = MadCore.full(w).data
+    n, m, nlb, nub = size(MadCore.primal(w), 1), size(MadCore.dual(w), 1), size(MadCore.dual_lb(w), 1), size(MadCore.dual_ub(w), 1)
+    nlb + nub == 0 && return
+    _finish_aug_solve_kernel!(get_backend(W))(
+        W, kkt.l_lower.data, kkt.u_lower.data, kkt.l_diag.data, kkt.u_diag.data, kkt.ind_lb, kkt.ind_ub, n, m, nlb, _flags(M, W);
+        ndrange = (nlb + nub, size(W, 2)),
+    )
     return
+end
+@kernel function _finish_aug_solve_kernel!(W, @Const(l_lower), @Const(u_lower), @Const(l_diag), @Const(u_diag), @Const(ind_lb), @Const(ind_ub), n, m, nlb, @Const(flags))
+    r, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        if r <= nlb
+            i = n + m + r
+            W[i, b] = (-W[i, b] + l_lower[r, b] * W[ind_lb[r], b]) / l_diag[r, b]
+        else
+            k = r - nlb
+            i = n + m + nlb + k
+            W[i, b] = (W[i, b] - u_lower[k, b] * W[ind_ub[k], b]) / u_diag[k, b]
+        end
+    end
 end
 
 function MadCore.solve_kkt_together!(kkt::GPUBatchSparseKKT, w::GPUBatchKKTVector, M)

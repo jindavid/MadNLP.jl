@@ -165,10 +165,19 @@ function factorize!(M::ScaledShiftedSolver{T, <:BatchCSC}, mask) where {T}
     return M
 end
 # the columns `b` of `X` (k × B) for `b` in `mask`
-function solve!(M::ScaledShiftedSolver{T, <:BatchCSC}, X::AbstractMatrix, mask) where {T}
-    @masked mask X .*= M.d
-    solve!(M.inner, X, mask)
-    @masked mask X .*= M.d
+solve!(M::ScaledShiftedSolver{T, <:BatchCSC}, X::AbstractMatrix, mask) where {T} = solve_scaled!(M.inner, X, mask, M.d)
+
+"""
+    solve_scaled!(ls, X, M, d)
+
+`solve!(ls, X, M)` of the systems scaled by the diagonal matrices of the columns of `d` on both
+sides: column `b` of `X` becomes `d[:, b] .* (A_b \\ (d[:, b] .* X[:, b]))`. A batch linear
+solver may scale the columns as it copies them to and from its right-hand sides.
+"""
+function solve_scaled!(ls, X, M, d)
+    @masked M X .*= d
+    solve!(ls, X, M)
+    @masked M X .*= d
     return X
 end
 inertia(M::ScaledShiftedSolver{T, <:BatchCSC}, b) where {T} = inertia(M.inner, b)

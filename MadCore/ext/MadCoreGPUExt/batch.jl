@@ -145,8 +145,9 @@ _sum_first(chunks, j) = j == 0 ? 0 : chunks[j] + _sum_first(chunks, j - 1)
     return host
 end
 
-# The flags of the mask `M` on the device; all columns for a mask of all columns
-device_flags_or_all(M::MadCore.Mask, like, B) = device_flags(M, like)
+# The flags of the mask `M` on the device; for a mask of all columns, the flags of all columns,
+# which are copied to the device once
+device_flags_or_all(M::MadCore.Mask, like, B) = MadCore.all_active(M) ? device_flags_or_all(nothing, like, B) : device_flags(M, like)
 device_flags_or_all(M, like, B) = _all_flags(similar(like, Bool, 0), B)
 @noinline _all_flags(proto::F, B) where {F} = get!(() -> fill!(similar(proto, B), true), DEVICE_MASKS_ALL, (F, B))::F
 const DEVICE_MASKS_ALL = Dict{Any, Any}()

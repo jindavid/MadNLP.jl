@@ -442,13 +442,25 @@ end
 # The columns `b` of `X` (n × B) for `b` in `M`, of the members factorized
 function MadCore.solve!(S::CUDSSBatchState{T}, X::AbstractMatrix{T}, M) where {T}
     copyto!(S.rhs, X)
-    # as after a failed factorization of CUDSSState, a member that is not factorized keeps its right-hand side
+    _solve_rhs!(S, M)
+    MadCore.@masked M X .= S.rhs
+    return X
+end
+# with the scaling `d` of the columns applied as they are copied to and from the right-hand sides
+function MadCore.solve_scaled!(S::CUDSSBatchState{T}, X::AbstractMatrix{T}, M, d) where {T}
+    MadCore.@masked M S.rhs .= X .* d
+    _solve_rhs!(S, M)
+    MadCore.@masked M X .= S.rhs .* d
+    return X
+end
+# the solve of the right-hand sides `S.rhs`, in place. As after a failed factorization of
+# CUDSSState, a member that is not factorized keeps its right-hand side.
+function _solve_rhs!(S::CUDSSBatchState, M)
     set_mask!(S, (b for b in M if S.factorized[b]))
     CUDSS.cudss_update(S.b_gpu, S.rhs)
     CUDSS.cudss_update(S.x_gpu, S.rhs)
     CUDSS.cudss("solve", S.inner, S.x_gpu, S.b_gpu; asynchronous = S.opt.cudss_asynchronous)
-    MadCore.@masked M X .= S.rhs
-    return X
+    return
 end
 
 MadCore.is_factorized(S::CUDSSBatchState, b) = S.factorized[b]
