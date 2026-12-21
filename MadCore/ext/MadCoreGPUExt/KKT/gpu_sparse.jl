@@ -866,6 +866,39 @@ end
     end
 end
 
+# initialize! (_initialize_sparse!) of the instances of the mask `M`
+function MadCore.foreach_column(::typeof(MadCore.initialize!), M, kkt::Union{GPUBatchSparseKKT{T}, GPUBatchCondensedKKT{T}}) where {T}
+    _assign_columns!(M, kkt.reg, _bc(identity, one(T)))
+    _assign_columns!(M, kkt.pr_diag, _bc(identity, one(T)))
+    _assign_columns!(M, kkt.du_diag, _bc(identity, zero(T)))
+    _assign_columns!(M, kkt.hess, _bc(identity, zero(T)))
+    _assign_columns!(M, kkt.l_lower, _bc(identity, zero(T)))
+    _assign_columns!(M, kkt.u_lower, _bc(identity, zero(T)))
+    _assign_columns!(M, kkt.l_diag, _bc(identity, one(T)))
+    _assign_columns!(M, kkt.u_diag, _bc(identity, one(T)))
+    _assign_columns!(M, MadCore.batch_values(kkt, nonzeros(kkt.hess_com)), _bc(identity, zero(T)))
+    return
+end
+
+# mul_hess_blk! of the instances of the mask `M`
+function MadCore.foreach_column(::typeof(MadCore.mul_hess_blk!), M, wx::GPUColumns{T}, kkt::Union{GPUBatchSparseKKT{T}, GPUBatchCondensedKKT{T}}, t::GPUColumns{T}) where {T}
+    n = size(kkt.hess_com, 1)
+    W, X = wx.data, t.data
+    hv = MadCore.batch_values(kkt, nonzeros(kkt.hess_com))
+    _batch_mul!(MadCore._rows(W, 1:n), _cached_rows(kkt, :hess, kkt.hess_com, :symmetric), hv, MadCore._rows(X, 1:n), M, one(T), zero(T))
+    _assign_columns!(M, MadCore._rows(W, (n + 1):size(W, 1)), _bc(identity, zero(T)))
+    _assign_columns!(M, W, _bc((w, t, p) -> w + t * p, W, X, kkt.pr_diag))
+    return
+end
+
+# regularize_diagonal! of the instances of the mask `M`, with the values `primal[b]`, `dual[b]`
+function MadCore.foreach_column(::typeof(MadCore.regularize_diagonal!), M, kkt::Union{GPUBatchSparseKKT, GPUBatchCondensedKKT}, primal, dual)
+    _assign_columns!(M, kkt.reg, _bc(+, kkt.reg, primal))
+    _assign_columns!(M, kkt.pr_diag, _bc(+, kkt.pr_diag, primal))
+    _assign_columns!(M, kkt.du_diag, _bc(-, kkt.du_diag, dual))
+    return
+end
+
 # reduce_rhs! and finish_aug_solve! on the columns of the mask `M`: the primal rows, and the rows
 # of the multipliers of the bounds
 function _batch_reduce_rhs!(M, kkt, w)

@@ -156,13 +156,12 @@ end
 # where the estimate is not finite, is too large, or its solve failed (`is_solved`).
 function set_multipliers!(solver::AbstractMadNLPSolver{T}, is_solved, M) where {T}
     ny = colmap!(solver._work.norm, norm, M, dual(get_d(solver)), T(Inf))
+    zero_y = solver._work.flag
     for b in M
-        if !is_solved[b] || !isfinite(ny[b]) || ny[b] > get_opt(solver).constr_mult_init_max
-            fill!(column(get_y(solver), b), zero(T))
-        else
-            copyto!(column(get_y(solver), b), column(dual(get_d(solver)), b))
-        end
+        zero_y[b] = !is_solved[b] || !isfinite(ny[b]) || ny[b] > get_opt(solver).constr_mult_init_max
     end
+    foreach_column(fill!, mask!(b -> zero_y[b], solver._masks.sub, M), get_y(solver), zero(T))
+    foreach_column(copyto!, mask!(b -> !zero_y[b], solver._masks.sub, M), get_y(solver), dual(get_d(solver)))
     return
 end
 
@@ -1258,13 +1257,13 @@ function inertia_correction!(
 
     # Proactive dual regularization once the Jacobian is determined degenerate: apply delta_c from
     # the first factorization WITHOUT perturbing the Hessian (Ipopt IpPDPerturbationHandler).
-    for b in IC
-        if inertia_corrector.jac_degenerate[b]
-            del_c[b] = dc[b]
-            regularize_diagonal!(column(get_kkt(solver), b), zero(T), del_c[b] - del_c_prev[b])
-            del_c_prev[b] = del_c[b]
-        end
+    D = mask!(b -> inertia_corrector.jac_degenerate[b], solver._masks.ic_round, IC)
+    for b in D
+        del_c[b] = dc[b]
+        w.reg_primal[b], w.reg_dual[b] = zero(T), del_c[b] - del_c_prev[b]
+        del_c_prev[b] = del_c[b]
     end
+    foreach_column(regularize_diagonal!, D, get_kkt(solver), w.reg_primal, w.reg_dual)
 
     factorize_wrapper!(solver, IC)
     _inertia_solve!(solver, IC)
@@ -1321,10 +1320,11 @@ function inertia_correction!(
                     end
                 end
             end
-            regularize_diagonal!(kkt, del_w[b] - del_w_prev[b], del_c[b] - del_c_prev[b])
+            w.reg_primal[b], w.reg_dual[b] = del_w[b] - del_w_prev[b], del_c[b] - del_c_prev[b]
             del_w_prev[b] = del_w[b]
             del_c_prev[b] = del_c[b]
         end
+        foreach_column(regularize_diagonal!, P, get_kkt(solver), w.reg_primal, w.reg_dual)
 
         factorize_wrapper!(solver, P)
         _inertia_solve!(solver, P)
@@ -1384,7 +1384,7 @@ function inertia_correction!(
     factorize_wrapper!(solver, IC)
     _inertia_free_solve!(solver, IC)
 
-    colmap!(curved, curv_test, IC, t, n, g, get_kkt(solver), wx, opt.inertia_free_tol)
+    curv_test!(curved, w, IC, t, n, g, get_kkt(solver), wx, opt.inertia_free_tol)
     P = mask!(b -> !curved[b] || !solved[b], solver._masks.ic_round, IC)
     while any(P)
         @debug(get_logger(solver),"Primal-dual perturbed.")
@@ -1403,10 +1403,11 @@ function inertia_correction!(
                 end
             end
             del_c[b] = opt.jacobian_regularization_value * solver.mu[b]^(opt.jacobian_regularization_exponent)
-            regularize_diagonal!(column(get_kkt(solver), b), del_w[b] - del_w_prev[b], del_c[b] - del_c_prev[b])
+            w.reg_primal[b], w.reg_dual[b] = del_w[b] - del_w_prev[b], del_c[b] - del_c_prev[b]
             del_w_prev[b] = del_w[b]
             del_c_prev[b] = del_c[b]
         end
+        foreach_column(regularize_diagonal!, P, get_kkt(solver), w.reg_primal, w.reg_dual)
 
         factorize_wrapper!(solver, P)
         _inertia_free_solve!(solver, P)
@@ -1414,7 +1415,7 @@ function inertia_correction!(
         for b in P
             n_trial[b] += 1
         end
-        colmap!(curved, curv_test, P, t, n, g, get_kkt(solver), wx, opt.inertia_free_tol)
+        curv_test!(curved, w, P, t, n, g, get_kkt(solver), wx, opt.inertia_free_tol)
         filter!(b -> !curved[b] || !solved[b], P)
     end
 
@@ -1490,10 +1491,11 @@ function inertia_correction!(
                 end
             end
             del_c[b] = opt.jacobian_regularization_value * solver.mu[b]^(opt.jacobian_regularization_exponent)
-            regularize_diagonal!(column(get_kkt(solver), b), del_w[b] - del_w_prev[b], del_c[b] - del_c_prev[b])
+            w.reg_primal[b], w.reg_dual[b] = del_w[b] - del_w_prev[b], del_c[b] - del_c_prev[b]
             del_w_prev[b] = del_w[b]
             del_c_prev[b] = del_c[b]
         end
+        foreach_column(regularize_diagonal!, P, get_kkt(solver), w.reg_primal, w.reg_dual)
 
         factorize_wrapper!(solver, P)
         _solve_step!(solver, P)
@@ -1521,4 +1523,14 @@ end
 function curv_test(t,n,g,kkt,wx,inertia_free_tol)
     mul_hess_blk!(wx, kkt, t)
     dot(wx,t) + max(dot(wx,n)-dot(g,n),0) - inertia_free_tol*dot(t,t) >=0
+end
+# curv_test of each instance of the mask `M`, into `curved`: the products, then the inner
+# products of all instances together (in the scratch values `w` of the solver)
+function curv_test!(curved, w, M, t, n, g, kkt, wx, inertia_free_tol)
+    foreach_column(mul_hess_blk!, M, wx, kkt, t)
+    colmaps!(M, (w.norm, dot, wx, t), (w.norm_p, dot, wx, n), (w.norm_w, dot, g, n), (w.norm_d, dot, t, t))
+    for b in M
+        curved[b] = w.norm[b] + max(w.norm_p[b] - w.norm_w[b], 0) - inertia_free_tol * w.norm_d[b] >= 0
+    end
+    return curved
 end

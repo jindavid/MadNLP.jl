@@ -88,6 +88,7 @@ function filter_line_search!(solver::AbstractMadNLPSolver{T}, L) where {T}
 
         empty!(soc)
         for b in L
+            w.backtrack[b] = false
             cnt = solver.icnt[b]
             w.armijo[b] = is_armijo(varphi_trial[b], varphi[b], opt.eta_phi, solver.alpha[b], varphi_d[b])
 
@@ -129,16 +130,17 @@ function filter_line_search!(solver::AbstractMadNLPSolver{T}, L) where {T}
                 push!(soc, b)
                 continue
             end
-            _backtrack!(solver, L, b)
+            w.backtrack[b] = true
         end
 
         # the second-order correction of the instances whose full step is rejected
         if any(soc)
             accepted = second_order_correction(solver, soc, alpha_max, theta, varphi, theta_trial, varphi_d, w.switching)
             for b in soc
-                accepted[b] ? _accept_step!(solver, L, b) : _backtrack!(solver, L, b)
+                accepted[b] ? _accept_step!(solver, L, b) : (w.backtrack[b] = true)
             end
         end
+        _backtrack!(solver, L, mask!(b -> w.backtrack[b], solver._masks.backtrack, L))
     end
     return
 end
@@ -183,23 +185,30 @@ function _accept_step!(solver::AbstractMadNLPSolver{T}, L, b) where {T}
     return
 end
 
-# The trial step of instance `b` is rejected: half the step, or the end of its line search.
-function _backtrack!(solver::AbstractMadNLPSolver{T}, L, b) where {T}
+# The trial steps of the instances of the mask `K` are rejected: half the step, or the end of the
+# line search of an instance.
+function _backtrack!(solver::AbstractMadNLPSolver{T}, L, K) where {T}
     w = solver._work
-    cnt = solver.icnt[b]
-    w.unsuccessful[b] = true
-    solver.alpha[b] /= 2
-    cnt.l += 1
-    if solver.alpha[b] < w.alpha_min[b]
-        @debug(
-            get_logger(solver),
-            "Cannot find an acceptable step at iteration $(cnt.k). Switching to restoration phase.",
-        )
-        cnt.k += 1
-        _end_line_search!(solver, L, b, RESTORE)
-    else
+    for b in K
+        cnt = solver.icnt[b]
+        w.unsuccessful[b] = true
+        solver.alpha[b] /= 2
+        cnt.l += 1
+        if solver.alpha[b] < w.alpha_min[b]
+            @debug(
+                get_logger(solver),
+                "Cannot find an acceptable step at iteration $(cnt.k). Switching to restoration phase.",
+            )
+            cnt.k += 1
+            _end_line_search!(solver, L, b, RESTORE)
+            drop!(K, b)
+        end
+    end
+    norm_d = colmap!(w.norm_d, norm, K, primal(get_d(solver)))
+    for b in K
+        cnt = solver.icnt[b]
         @trace(get_logger(solver), "Step rejected; proceed with the next trial step.")
-        if solver.alpha[b] * norm(column(primal(get_d(solver)), b)) < eps(T) * 10
+        if solver.alpha[b] * norm_d[b] < eps(T) * 10
             if (cnt.restoration_fail_count += 1) >= 4
                 _end_line_search!(
                     solver, L, b, cnt.acceptable_cnt > 0 ? SOLVED_TO_ACCEPTABLE_LEVEL : SEARCH_DIRECTION_BECOMES_TOO_SMALL,
