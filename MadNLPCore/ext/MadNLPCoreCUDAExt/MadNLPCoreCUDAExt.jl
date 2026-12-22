@@ -42,4 +42,11 @@ function MadCore.default_options(
     return opt
 end
 
+# The kernels of RoutedCholeskyBatchSolver, and cuDSS on the matrices of few instances, take the
+# options of cuDSS under each preset.
+MadCore.default_options(
+    nlp::MadNLPCore.AbstractNLPModel{T, VT}, preset::Type{<:MadNLPCore.AbstractPreset}, kkt_system,
+    ::Type{MadCore.RoutedCholeskyBatchSolver},
+) where {T, VT <: CuVector{T}} = MadCore.default_options(nlp, preset, kkt_system, MadCore.CUDSSSolver)
+
 end # module

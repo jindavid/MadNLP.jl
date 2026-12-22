@@ -38,7 +38,10 @@ Hessian; `madnlp` throws an `ArgumentError` for an option that a batch does not 
 models may also be on a GPU (for instance models of ExaModels on `CUDABackend()`): the
 operations of the instances then run as one kernel for all of them, and cuDSS factorizes their
 KKT matrices together, in its uniform batch mode (`cudss_uniform_batch = false` gives each
-instance a solver of its own, as does `cudss_deterministic = true`). A model of the batch API of NLPModels, an
+instance a solver of its own, as does `cudss_deterministic = true`).
+With `linear_solver = RoutedCholeskyBatchSolver`, CUDA kernels factorize the KKT matrices of the
+instances instead, each in thread blocks of its own, and cuDSS those of the calls of few
+instances. A model of the batch API of NLPModels, an
 `NLPModels.AbstractBatchNLPModel` whose evaluations take a matrix with a column per instance,
 is solved by `madnlp(nlp)` in the same way, with one call of the model for all instances at
 each evaluation. The instances run their iterations together: each sweep of the solve takes every

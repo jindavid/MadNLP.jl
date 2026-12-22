@@ -175,6 +175,21 @@ struct CUDSSSolver <: AbstractSolverMarker end
 backend_package(::Type{CUDSSSolver}) = "CUDA and CUDSS"
 
 """
+    RoutedCholeskyBatchSolver
+
+Select, for a batch of several instances on an NVIDIA GPU, CUDA kernels that factorize the KKT
+matrices of the instances together, each in thread blocks of its own: Cholesky for the condensed
+system of `CondensedPreset`, a signed Cholesky factorization without pivoting for the augmented
+system of `ShiftedPreset`, with the options of `CUDSSSolver`. A factorization of few instances
+(option `routed_threshold`) goes to cuDSS, one matrix per instance, once cuDSS is set up for each
+of them (option `routed_patience`), as does every factorization of a batch of no more instances
+or of a single solve. Implemented in the extension loaded by CUDACore, cuBLAS, cuSOLVER, cuSPARSE
+and CUDSS.
+"""
+struct RoutedCholeskyBatchSolver <: AbstractSolverMarker end
+backend_package(::Type{RoutedCholeskyBatchSolver}) = "CUDA and CUDSS"
+
+"""
     LapackCUDASolver
 
 Select the dense factorizations of cuSOLVER on NVIDIA GPUs. Implemented in the

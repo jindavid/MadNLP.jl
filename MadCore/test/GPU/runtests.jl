@@ -46,6 +46,8 @@ end
         include("kernel_cholesky_cuda.jl")
         include("kernel_signed_cuda.jl")
         include("kernel_split_cuda.jl")
+        include("routed_cholesky_cuda.jl")
+        include("routed_signed_cuda.jl")
     end
     if HAS_AMDGPU && AMDGPU.functional()
         test_augmented_transfer(ROCArray, MadCore.LapackROCmSolver)

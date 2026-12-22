@@ -61,6 +61,14 @@ MadCore.@kwdef mutable struct CudssSolverOptions <: MadCore.AbstractOptions
     # fill)
     kernel_map_limit::Int = 0
     kernel_pairing::Bool = true
+    # RoutedCholeskyBatchSolver (kernel_cholesky/routed.jl), which cuDSS alone ignores: a
+    # factorization of at most routed_threshold members goes to cuDSS, one of more to the kernels
+    # (-1: the rule of the solver, 4 for Cholesky and 2 or 4 by the size of the factor for LDLᵀ;
+    # 0: every factorization to the kernels); cuDSS is set up for a member at its
+    # routed_patience-th factorization in a call of few members (0: at its first), and a call
+    # with a member not set up goes to the kernels
+    routed_threshold::Int = -1
+    routed_patience::Int = 20
 end
 
 function set_cudss_options!(solver::CUDSS.CudssSolver, opt::CudssSolverOptions)

@@ -1,9 +1,9 @@
 # Batches of several instances on a GPU: each instance against its single solve on the GPU (status
 # and iterations, solutions to 1e-8) and on the CPU, the batch against batches of other
 # compositions (to 1e-8, and bit for bit with the deterministic mode of cuDSS), with the uniform
-# batch of cuDSS and with a solver per instance, under ShiftedPreset and CondensedPreset; a model
-# of the batch API against the vector of its models; the searches of the uniform batch of cuDSS
-# against the matrices of its members.
+# batch of cuDSS, with a solver per instance and with RoutedCholeskyBatchSolver, under
+# ShiftedPreset and CondensedPreset; a model of the batch API against the vector of its models;
+# the searches of the uniform batch of cuDSS against the matrices of its members.
 
 import MadNLPTests: NLPModelsJuMP, @variable, @constraint, @objective
 using LinearAlgebra: norm, tril, eigvals, Symmetric
@@ -68,9 +68,15 @@ NLPM.hess_structure!(s::StackedModels, rows::AbstractVector, cols::AbstractVecto
     solution(r) = Array(r.solution)
     # (ShiftedPreset also with the flexible form of the GMRES refinement)
     variants = ((MadNLP.ShiftedPreset, (;)), (MadNLP.ShiftedPreset, (; krylov_flexible = true)), (MadNLP.CondensedPreset, (;)))
-    for (preset, extra) in variants, uniform in (true, false)
-        @testset "$(nameof(preset)) $extra, uniform batch of cuDSS: $uniform" begin
-            options = (; preset, cudss_uniform_batch = uniform, print_level = MadNLP.ERROR, extra...)
+    # the linear solvers of the batch: the uniform batch of cuDSS, a cuDSS solver per instance, and
+    # the kernels of RoutedCholeskyBatchSolver (cuDSS for the calls of few instances)
+    solvers = (
+        "uniform batch of cuDSS" => (; cudss_uniform_batch = true), "cuDSS per instance" => (; cudss_uniform_batch = false),
+        "RoutedCholeskyBatchSolver" => (; linear_solver = MadCore.RoutedCholeskyBatchSolver),
+    )
+    for (preset, extra) in variants, (solver, choice) in solvers
+        @testset "$(nameof(preset)) $extra, $solver" begin
+            options = (; preset, print_level = MadNLP.ERROR, choice..., extra...)
             singles = [madnlp(m; options...) for m in models]
             hosts = [madnlp(m; preset, print_level = MadNLP.ERROR) for m in cpu_models]
             results = madnlp(models; options...)
@@ -91,7 +97,7 @@ NLPM.hess_structure!(s::StackedModels, rows::AbstractVector, cols::AbstractVecto
             end
             # and bit for bit with the deterministic mode of cuDSS, which gives each instance a
             # solver of its own (cuDSS is not reproducible bit for bit otherwise)
-            if !uniform
+            if solver == "cuDSS per instance"
                 deterministic = (; options..., cudss_deterministic = true)
                 all_ = madnlp(models; deterministic...)
                 others = madnlp(models[[4, 1, 3]]; deterministic...)
