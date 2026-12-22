@@ -773,32 +773,52 @@ function _bound_rows(kkt)
     end::_BoundRows{typeof(similar(ind_lb, Int32, 0))}
 end
 
+# The position in `ind_ineq` of each constraint of the condensed systems, or 0, kept with the batch
+_ineq_rows(kkt) = get!(kkt.cols.cache, :ineq_rows) do
+    ineq = zeros(Int32, size(kkt.jt_csc, 2))
+    for (k, i) in enumerate(Array(kkt.ind_ineq))
+        ineq[i] = k
+    end
+    copyto!(similar(kkt.ind_ineq, Int32, length(ineq)), ineq)
+end::typeof(similar(kkt.ind_ineq, Int32, 0))
+
 # kktmul! on the columns of the mask `M`: the rows of `full(w)` are its primal rows (with the
-# terms of their bounds), its dual rows, and the rows of the multipliers of the bounds
-function _batch_kktmul!(M, kkt, w, x, alpha, beta)
+# terms of their bounds), its dual rows, and the rows of the multipliers of the bounds. For the
+# condensed systems, the products of the slack rows go first: of the slack rows (after the `nvar`
+# variables) with the dual rows of their constraints (`ind_ineq`), and of the dual rows of the
+# inequality constraints (`ineq`) with their slack rows.
+function _batch_kktmul!(M, kkt, w, x, alpha, beta, nvar = size(MadCore.primal(w), 1), ind_ineq = kkt.ind_ineq, ineq = ind_ineq)
     W, X = MadCore.full(w).data, MadCore.full(x).data
     n, m, nlb = size(MadCore.primal(w), 1), size(MadCore.dual(w), 1), size(MadCore.dual_lb(w), 1)
     T = eltype(W)
     _kktmul_kernel!(get_backend(W))(
         W, X, kkt.reg.data, kkt.du_diag.data, kkt.l_lower.data, kkt.u_lower.data, kkt.l_diag.data, kkt.u_diag.data,
-        kkt.ind_lb, kkt.ind_ub, _bound_rows(kkt), n, m, nlb, T(alpha), T(beta), _flags(M, W); ndrange = (size(W, 1), size(W, 2)),
+        kkt.ind_lb, kkt.ind_ub, _bound_rows(kkt), n, m, nlb, T(alpha), T(beta), _flags(M, W), nvar, ind_ineq, ineq;
+        ndrange = (size(W, 1), size(W, 2)),
     )
     return w
 end
 @kernel function _kktmul_kernel!(
         W, @Const(X), @Const(reg), @Const(du), @Const(l_lower), @Const(u_lower), @Const(l_diag), @Const(u_diag),
-        @Const(ind_lb), @Const(ind_ub), rows, n, m, nlb, alpha, beta, @Const(flags),
+        @Const(ind_lb), @Const(ind_ub), rows, n, m, nlb, alpha, beta, @Const(flags), nvar, @Const(ind_ineq), @Const(ineq),
     )
     i, b = @index(Global, NTuple)
     @inbounds if flags[b]
         if i <= n
-            v = W[i, b] + alpha * reg[i, b] * X[i, b]
+            v = W[i, b]
+            i > nvar && (v = beta * v - alpha * X[n + ind_ineq[i - nvar], b])
+            v = v + alpha * reg[i, b] * X[i, b]
             j, k = rows.lb[i], rows.ub[i]
             j > 0 && (v = v - alpha * X[n + m + j, b])
             k > 0 && (v = v + alpha * X[n + m + nlb + k, b])
             W[i, b] = v
         elseif i <= n + m
-            W[i, b] = W[i, b] + alpha * du[i - n, b] * X[i, b]
+            v = W[i, b]
+            if nvar < n
+                k = ineq[i - n]
+                k > 0 && (v = v - alpha * X[nvar + k, b])
+            end
+            W[i, b] = v + alpha * du[i - n, b] * X[i, b]
         elseif i <= n + m + nlb
             j = i - n - m
             W[i, b] = beta * W[i, b] + alpha * (X[ind_lb[j], b] * l_lower[j, b] - X[i, b] * l_diag[j, b])
@@ -827,10 +847,7 @@ function MadCore.mul!(w::GPUBatchKKTVector{T}, kkt::GPUBatchCondensedKKT{T}, x::
     _batch_mul!(wx, _cached_rows(kkt, :hess, kkt.hess_com, :symmetric), hv, xx, M, alpha, beta)
     _batch_mul!(wx, _cached_rows(kkt, :jt, kkt.jt_csc, :rows), jv, xz, M, alpha, one(T))
     _batch_mul!(wz, _cached_rows(kkt, :jt_t, kkt.jt_csc, :transpose), jv, xx, M, alpha, beta)
-    _assign_columns!(M, ws, _bc((w, z) -> beta * w - alpha * z, ws, MadCore._rows(xz, kkt.ind_ineq)))
-    wz_ineq = MadCore._rows(wz, kkt.ind_ineq)
-    _assign_columns!(M, wz_ineq, _bc((w, s) -> w - alpha * s, wz_ineq, xs))
-    return _batch_kktmul!(M, kkt, w, x, alpha, beta)
+    return _batch_kktmul!(M, kkt, w, x, alpha, beta, n, kkt.ind_ineq, _ineq_rows(kkt))
 end
 
 function MadCore.jtprod!(y::GPUColumns{T}, kkt::GPUBatchSparseKKT{T}, x::GPUColumns{T}, M) where {T}
@@ -998,30 +1015,68 @@ function MadCore.solve_kkt_together!(kkt::GPUBatchCondensedKKT{T}, w::GPUBatchKK
     buffer, buffer2, buffer3, D = kkt.buffer.data, kkt.buffer2.data, kkt.buffer3.data, kkt.diag_buffer.data
     jv = MadCore.batch_values(kkt, nonzeros(kkt.jt_csc))
     Jt, JtT = _cached_rows(kkt, :jt, kkt.jt_csc, :rows), _cached_rows(kkt, :jt_t, kkt.jt_csc, :transpose)
-    _batch_reduce_rhs!(M, kkt, w)
-    # as condense_rhs!
-    if ns == m
-        _assign_columns!(M, buffer, _bc((d, z, s, σ) -> d * (z + s / σ), D, wz, ws, Σs))
-        _batch_mul!(wx, Jt, jv, buffer, M, one(T), one(T))
-    else
-        _assign_columns!(M, buffer, _bc(identity, wz))
-        b_ineq = MadCore._rows(buffer, kkt.ind_ineq)
-        _assign_columns!(M, b_ineq, _bc((r, s, σ) -> r + s / σ, b_ineq, ws, Σs))
-        _assign_columns!(M, buffer3, _bc(*, D, buffer))
-        _batch_mul!(wx, Jt, jv, buffer3, M, one(T), one(T))
-    end
+    nlb = size(MadCore.dual_lb(w), 1)
+    flags, rows, ineq, backend = _flags(M, W), _bound_rows(kkt), _ineq_rows(kkt), get_backend(W)
+    # reduce_rhs! and condense_rhs!
+    _condense_kernel!(backend)(
+        W, buffer, buffer3, kkt.l_diag.data, kkt.u_diag.data, D, Σs, rows, ineq, n, ns, m, nlb, ns == m, flags; ndrange = (max(n, m), size(W, 2)),
+    )
+    _batch_mul!(wx, Jt, jv, ns == m ? buffer : buffer3, M, one(T), one(T))
     MadCore.solve!(kkt.linear_solver, wx, M)
-    # as expand_solution!
+    # expand_solution!
     _batch_mul!(buffer2, JtT, jv, wx, M, one(T), zero(T))
-    if ns == m
-        _assign_columns!(M, wz, _bc((r, d, y) -> -r + d * y, buffer, D, buffer2))
-        _assign_columns!(M, ws, _bc((s, z, σ) -> (s + z) / σ, ws, wz, Σs))
-    else
-        _assign_columns!(M, wz, _bc((d, y, r) -> d * (y - r), D, buffer2, buffer))
-        _assign_columns!(M, ws, _bc((s, z, σ) -> (s + z) / σ, ws, MadCore._rows(wz, kkt.ind_ineq), Σs))
-    end
+    _expand_kernel!(backend)(W, buffer, buffer2, D, Σs, ineq, n, ns, ns == m, flags; ndrange = (m, size(W, 2)))
     _batch_finish_aug_solve!(M, kkt, w)
     return w
+end
+
+# The entry of the primal row `i` of `W` reduced by its bounds, as reduce_rhs! (`r` the primal rows)
+@inline function _reduced_entry(W, l_diag, u_diag, rows, r, m, nlb, i, b)
+    @inbounds begin
+        v = W[i, b]
+        j, k = rows.lb[i], rows.ub[i]
+        j > 0 && (v = v - W[r + m + j, b] / l_diag[j, b])
+        k > 0 && (v = v - W[r + m + nlb + k, b] / u_diag[k, b])
+    end
+    return v
+end
+# reduce_rhs! and condense_rhs! of the condensed systems, in one kernel: a variable row reduces its
+# entry; the dual row of a constraint reduces the entry of its slack row, if it has one, and gives
+# the right-hand side of the condensed rows (`buffer`, and `buffer3` = D `buffer` if not all
+# constraints are inequalities), with the arithmetic of the operations of one instance
+@kernel function _condense_kernel!(W, buffer, buffer3, @Const(l_diag), @Const(u_diag), @Const(D), @Const(Σs), rows, @Const(ineq), n, ns, m, nlb, all_ineq, @Const(flags))
+    i, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        r = n + ns
+        i <= n && (W[i, b] = _reduced_entry(W, l_diag, u_diag, rows, r, m, nlb, i, b))
+        if i <= m
+            z = W[r + i, b]
+            k = ineq[i]
+            s = zero(z)
+            if k > 0
+                s = _reduced_entry(W, l_diag, u_diag, rows, r, m, nlb, n + k, b)
+                W[n + k, b] = s
+            end
+            if all_ineq
+                buffer[i, b] = D[i, b] * (z + s / Σs[i, b])
+            else
+                v = k > 0 ? z + s / Σs[k, b] : z
+                buffer[i, b] = v
+                buffer3[i, b] = D[i, b] * v
+            end
+        end
+    end
+end
+# expand_solution! of the condensed systems, in one kernel: the dual row of a constraint and the
+# slack row of an inequality constraint, from the products `buffer2` (and `buffer`)
+@kernel function _expand_kernel!(W, @Const(buffer), @Const(buffer2), @Const(D), @Const(Σs), @Const(ineq), n, ns, all_ineq, @Const(flags))
+    i, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        z = all_ineq ? -buffer[i, b] + D[i, b] * buffer2[i, b] : D[i, b] * (buffer2[i, b] - buffer[i, b])
+        W[n + ns + i, b] = z
+        k = ineq[i]
+        k > 0 && (W[n + k, b] = (W[n + k, b] + z) / Σs[k, b])
+    end
 end
 
 # build_kkt! of the condensed systems of the instances of the mask `M`: the diagonal D of the
