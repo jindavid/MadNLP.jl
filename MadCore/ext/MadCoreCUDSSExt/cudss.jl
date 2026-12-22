@@ -53,6 +53,14 @@ MadCore.@kwdef mutable struct CudssSolverOptions <: MadCore.AbstractOptions
     # (MadCore.set_block_structure!): the inertia that an LDLᵀ factorization should have
     n_primal::Int = -1
     n_dual::Int = -1
+    # the kernels of kernel_cholesky/, which cuDSS ignores: the limit, in bytes, of the maps of
+    # their symbolic analysis, which grow with the fill of the factor (0: an eighth of the memory
+    # of the device; a pattern that needs more is refused); and for LDLᵀ, each row of the dual
+    # block ordered right after a row of the primal block that it is matched with, so that its
+    # pivot is not its own diagonal entry (false: the order of the pattern alone, which has less
+    # fill)
+    kernel_map_limit::Int = 0
+    kernel_pairing::Bool = true
 end
 
 function set_cudss_options!(solver::CUDSS.CudssSolver, opt::CudssSolverOptions)

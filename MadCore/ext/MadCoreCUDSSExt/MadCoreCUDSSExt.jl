@@ -29,6 +29,7 @@ import .cuBLAS: handle, CUBLAS_DIAG_NON_UNIT,
     CUBLAS_FILL_MODE_LOWER, CUBLAS_FILL_MODE_UPPER, CUBLAS_SIDE_LEFT, CUBLAS_OP_N, CUBLAS_OP_T
 
 include("cudss.jl")
+include("kernel_cholesky/KernelCholesky.jl")
 include("kernels_schur.jl")
 include("cuda_schur.jl")
 

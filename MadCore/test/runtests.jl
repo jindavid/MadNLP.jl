@@ -145,4 +145,8 @@ using Test, MadCore, SparseArrays, LinearAlgebra
         M = MadCore.LapackCPUSolver(As)
         @test M isa MadCore.LapackCPUSolver && M.fact isa Matrix{Float64}
     end
+
+    # The host part of the kernel Cholesky of the CUDA extension. CHOLMOD is only available if
+    # Julia was built with the GPL libraries.
+    Base.USE_GPL_LIBS && include("kernel_cholesky_host_test.jl")
 end
