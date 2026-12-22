@@ -147,7 +147,7 @@ const WORK_VALUES = (
     :theta_soc, :varphi_soc, :sc, :sd, :inf_pr_orig, :inf_compl_mu_R, :resto_error_trial,
     :mu_prev, :mu_avg, :min_compl, :res_primal, :res_dual, :varphi0, :varphi1, :varphi_d0,
     :varphi_d1, :norm, :norm_p, :norm_w, :norm_d, :alpha_min, :theta_soc_old, :del_w_prev,
-    :del_c_prev, :dc, :reg_primal, :reg_dual, :step, :old_mu, :qf_sigma, :qf_phi, :qf_phi1,
+    :del_c_prev, :dc, :reg_primal, :reg_dual, :step, :old_mu, :qf_sigma, :qf_phi,
     :qf_alpha_pr, :qf_alpha_du, :qf_compl_lb, :qf_compl_ub,
 )
 # Flags of each instance, the locals of the loops of a step (`MadNLPSolver._work`)
@@ -163,7 +163,10 @@ work_values(::Type{T}, B) where {T} = (;
     status = BatchVector{Status}(B), # the status of the line search, or with which a phase ends
     rescue_status = BatchVector{Status}(B), # the status of the failure exit before a feasibility rescue
     golden = BatchVector([GoldenSearch{T}() for _ in 1:B]), # the golden-section search of the barrier update
+    quality_points = QualityPoints{T}(B, QUALITY_POINTS), # the points of a round of those searches
 )
+# The most points of the quality function of an instance in a round of the barrier update
+const QUALITY_POINTS = 3
 
 # The masks of the steps of a sweep (`MadNLPSolver._masks`): the instances that a step, or a
 # round of the loop of a step, runs on. An instance that leaves the iteration of the sweep, or

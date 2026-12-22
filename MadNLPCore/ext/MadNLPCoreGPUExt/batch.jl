@@ -46,18 +46,149 @@ foreach_column(::typeof(_add_scaled!), M, y::GPUColumns, a, x::GPUColumns) =
 foreach_column(::typeof(MadNLPCore._trial_point!), M, x_trial::MadCore.PrimalVector{T, <:GPUColumns{T}}, x, alpha, d) where {T} =
     masked_broadcast!(M, MadCore.full(x_trial), _broadcast(muladd, alpha, MadCore.primal(d), MadCore.full(x)))
 
-# The quality function of the barrier update (barrier.jl)
-foreach_column(::typeof(MadNLPCore._combine_steps!), M, d::GPUColumns, step_aff::GPUColumns, sigma, step_cen::GPUColumns) =
-    masked_broadcast!(M, d, _broadcast((a, s, c) -> a + s * c, step_aff, sigma, step_cen))
-column_reductions(::typeof(MadNLPCore._quality_compl_lb), x_lr::GPUColumns{T}, xl_r, dx_lr, zl_r, dzl, alpha_pr, alpha_du) where {T} = ColumnReductions(
-    x_lr, ((+, zero(T), (x, xl, dx, z, dz, ap, ad) -> ((x + ap * dx - xl) * (z + ad * dz))^2, x_lr, xl_r, dx_lr, zl_r, dzl, alpha_pr, alpha_du),), (r, b) -> r[1],
-)
-column_reductions(::typeof(MadNLPCore._quality_compl_ub), x_ur::GPUColumns{T}, xu_r, dx_ur, zu_r, dzu, alpha_pr, alpha_du) where {T} = ColumnReductions(
-    x_ur, ((+, zero(T), (x, xu, dx, z, dz, ap, ad) -> ((xu - x - ap * dx) * (z + ad * dz))^2, x_ur, xu_r, dx_ur, zu_r, dzu, alpha_pr, alpha_du),), (r, b) -> r[1],
-)
+# The centering right-hand side of the barrier update (barrier.jl)
 function foreach_column(::typeof(MadNLPCore._set_centering_rhs!), M, pzl::GPUColumns, pzu::GPUColumns, mu)
     masked_broadcast!(M, pzl, _broadcast(identity, mu))
     masked_broadcast!(M, pzu, _broadcast(-, mu))
+    return
+end
+
+#=
+    The searches of the quality functions of the barrier update (barrier.jl): a round evaluates
+    the quality function of an instance at up to three points (`quality_capacity`), each point a
+    column of views of the vectors of the instances with the columns of their points (column
+    (j - 1)B + b is point j of instance b). The steps Δ(σ) = Δ_aff + σ Δ_cen are taken entry by
+    entry in the reductions: one kernel reduces the step lengths of all points, and after them
+    another the complementarity terms, with one read.
+=#
+# The points per instance: three, or two, as long as the reductions of a round take at most
+# QUALITY_WORKGROUPS workgroups (chunks of 1024 rows, as the reductions of MadCore on a GPU), and
+# one otherwise. A point more costs a pass over the vectors, a round less a read from the device:
+# measured on an L40S (CondensedPreset, 64 instances of case118_ieee and case300_ieee, 256 of
+# case118_ieee), three points take 1 to 8% less time per iteration than one, and seven or fifteen
+# more than three.
+const QUALITY_WORKGROUPS = 4608
+function MadNLPCore.quality_capacity(solver::MadNLPCore.MadNLPSolver{T, VT}) where {T, VT <: AbstractGPUVector}
+    B = MadCore.nbatch(solver)
+    B == 1 && return 1
+    chunks(n) = max(1, cld(n, 1024))
+    n = size(MadCore.full(MadCore.get_x(solver)), 1)
+    workgroups = B * (2 * chunks(n) + chunks(MadCore.get_nlb(solver)) + chunks(MadCore.get_nub(solver)))
+    for K in (3, 2)
+        K * workgroups <= QUALITY_WORKGROUPS && return K
+    end
+    return 1
+end
+
+# the step lengths and the complementarity terms at the step Δ(σ), as get_alpha_max, get_alpha_z,
+# _quality_compl_lb and _quality_compl_ub at Δ(σ) (keys of their reductions)
+function _quality_alpha_pr end
+function _quality_alpha_du end
+function _quality_compl_lb_at end
+function _quality_compl_ub_at end
+column_reductions(::typeof(_quality_alpha_pr), x::GPUColumns{T}, xl, xu, aff, cen, sigma, tau) where {T} = ColumnReductions(
+    x,
+    (
+        (min, one(T), (x, xl, a, c, s, tau) -> (dx = a + s * c; dx < 0 ? (-x + xl) * tau / dx : T(Inf)), x, xl, aff, cen, sigma, tau),
+        (min, one(T), (x, xu, a, c, s, tau) -> (dx = a + s * c; dx > 0 ? (-x + xu) * tau / dx : T(Inf)), x, xu, aff, cen, sigma, tau),
+    ),
+    (r, b) -> min(r[1], r[2]),
+)
+column_reductions(::typeof(_quality_alpha_du), zl_r::GPUColumns{T}, zu_r, aff_zl, aff_zu, cen_zl, cen_zu, sigma, tau) where {T} = ColumnReductions(
+    zl_r,
+    (
+        (min, one(T), (z, a, c, s, tau) -> (dz = a + s * c; dz < 0 ? (-z) * tau / dz : T(Inf)), zl_r, aff_zl, cen_zl, sigma, tau),
+        (min, one(T), (z, a, c, s, tau) -> (dz = a + s * c; dz < 0 ? (-z) * tau / dz : T(Inf)), zu_r, aff_zu, cen_zu, sigma, tau),
+    ),
+    (r, b) -> min(r[1], r[2]),
+)
+column_reductions(::typeof(_quality_compl_lb_at), x_lr::GPUColumns{T}, xl_r, aff_lr, cen_lr, zl_r, aff_zl, cen_zl, sigma, alpha_pr, alpha_du) where {T} =
+    ColumnReductions(
+    x_lr,
+    (
+        (
+            +, zero(T), (x, xl, a, c, z, az, cz, s, ap, ad) -> ((x + ap * (a + s * c) - xl) * (z + ad * (az + s * cz)))^2,
+            x_lr, xl_r, aff_lr, cen_lr, zl_r, aff_zl, cen_zl, sigma, alpha_pr, alpha_du,
+        ),
+    ),
+    (r, b) -> r[1],
+)
+column_reductions(::typeof(_quality_compl_ub_at), x_ur::GPUColumns{T}, xu_r, aff_ur, cen_ur, zu_r, aff_zu, cen_zu, sigma, alpha_pr, alpha_du) where {T} =
+    ColumnReductions(
+    x_ur,
+    (
+        (
+            +, zero(T), (x, xu, a, c, z, az, cz, s, ap, ad) -> ((xu - x - ap * (a + s * c)) * (z + ad * (az + s * cz)))^2,
+            x_ur, xu_r, aff_ur, cen_ur, zu_r, aff_zu, cen_zu, sigma, alpha_pr, alpha_du,
+        ),
+    ),
+    (r, b) -> r[1],
+)
+
+# The arrays of the points of a round: the views of the vectors with the columns of the points, the
+# values of the points, and their mask; kept with the points (untyped: the evaluation takes them
+# behind a function barrier)
+function _quality_arrays(solver, points::MadNLPCore.QualityPoints{T}, step_aff, step_cen) where {T}
+    B, K = MadCore.nbatch(solver), points.capacity
+    like = MadCore.full(MadCore.get_x(solver)).data
+    proto = similar(like, Int32, 0)
+    return get!(points.cache, :arrays) do
+        cols = copyto!(similar(proto, B * K), Int32[b for _ in 1:K for b in 1:B])
+        P(A::BatchMatrix) = BatchMatrix(_point_view(A.data, cols), nothing)
+        values() = BatchVector(zeros(T, B * K))
+        (;
+            x = P(MadCore.primal(MadCore.get_x(solver))), xl = P(MadCore.primal(MadCore.get_xl(solver))),
+            xu = P(MadCore.primal(MadCore.get_xu(solver))), aff = P(MadCore.primal(step_aff)), cen = P(MadCore.primal(step_cen)),
+            zl_r = P(MadCore.get_zl_r(solver)), zu_r = P(MadCore.get_zu_r(solver)),
+            aff_zl = P(MadCore.dual_lb(step_aff)), aff_zu = P(MadCore.dual_ub(step_aff)),
+            cen_zl = P(MadCore.dual_lb(step_cen)), cen_zu = P(MadCore.dual_ub(step_cen)),
+            x_lr = P(MadCore.get_x_lr(solver)), xl_r = P(MadCore.get_xl_r(solver)), aff_lr = P(step_aff.xp_lr), cen_lr = P(step_cen.xp_lr),
+            x_ur = P(MadCore.get_x_ur(solver)), xu_r = P(MadCore.get_xu_r(solver)), aff_ur = P(step_aff.xp_ur), cen_ur = P(step_cen.xp_ur),
+            sigma = values(), tau = values(), alpha_pr = values(), alpha_du = values(), compl_lb = values(), compl_ub = values(),
+            mask = MadCore.Mask(B * K),
+        )
+    end
+end
+# the columns `cols` of the data of a batch: of a matrix, or of a view of its rows (of the matrix)
+_point_view(A::AbstractGPUMatrix, cols) = @inbounds view(A, :, cols)
+_point_view(A::SubArray, cols) = @inbounds view(parent(A), parentindices(A)[1], cols)
+
+# The quality functions of the instances of the mask `M` at the points of the round, together
+function MadNLPCore._evaluate_quality_points!(
+        solver::MadNLPCore.MadNLPSolver, points::MadNLPCore.QualityPoints{T}, step_aff::MadCore.AbstractKKTVector{T, <:GPUColumns{T}}, step_cen,
+        res_primal, res_dual, M,
+    ) where {T}
+    _evaluate_quality_points!(solver, points, _quality_arrays(solver, points, step_aff, step_cen), res_primal, res_dual, M)
+    return
+end
+function _evaluate_quality_points!(solver, points::MadNLPCore.QualityPoints{T}, a, res_primal, res_dual, M) where {T}
+    B = MadCore.nbatch(solver)
+    mask = empty!(a.mask)
+    for j in 1:points.capacity, b in M
+        j <= points.count[b] || continue
+        c = (j - 1) * B + b
+        push!(mask, c)
+        a.sigma[c] = points.sigma[b, j]
+        a.tau[c] = solver.tau[b]
+    end
+    MadCore.colmaps_chain!(
+        mask,
+        (
+            (a.alpha_pr, _quality_alpha_pr, a.x, a.xl, a.xu, a.aff, a.cen, a.sigma, a.tau),
+            (a.alpha_du, _quality_alpha_du, a.zl_r, a.zu_r, a.aff_zl, a.aff_zu, a.cen_zl, a.cen_zu, a.sigma, a.tau),
+        ),
+        (
+            (a.compl_lb, _quality_compl_lb_at, a.x_lr, a.xl_r, a.aff_lr, a.cen_lr, a.zl_r, a.aff_zl, a.cen_zl, a.sigma, a.alpha_pr, a.alpha_du),
+            (a.compl_ub, _quality_compl_ub_at, a.x_ur, a.xu_r, a.aff_ur, a.cen_ur, a.zu_r, a.aff_zu, a.cen_zu, a.sigma, a.alpha_pr, a.alpha_du),
+        ),
+    )
+    for j in 1:points.capacity, b in M
+        j <= points.count[b] || continue
+        c = (j - 1) * B + b
+        points.phi[b, j] = MadNLPCore._quality_value(
+            solver, a.sigma[c], a.alpha_pr[c], a.alpha_du[c], a.compl_lb[c], a.compl_ub[c], res_primal[b], res_dual[b],
+        )
+    end
     return
 end
 
