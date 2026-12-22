@@ -5,16 +5,11 @@ const FILTER_FIELDS = (:theta_min, :theta_max, :ftype, :filter, :RR, :watchdog)
 
 # The diagonal of the KKT system from the iterate and the regularization options of the solver
 function set_aug_diagonal!(kkt::AbstractKKTSystem{T}, solver::AbstractMadNLPSolver{T}, M = allcolumns(solver)) where {T}
-    foreach_column(fill!, M, kkt.reg, get_opt(solver).default_primal_regularization)
-    foreach_column(fill!, M, kkt.du_diag, -get_opt(solver).default_dual_regularization)
-    @masked M begin
-        kkt.l_diag .= get_xl_r(solver) .- get_x_lr(solver)   # (Xˡ - X)
-        kkt.u_diag .= get_x_ur(solver) .- get_xu_r(solver)   # (X - Xᵘ)
-    end
-    foreach_column(copyto!, M, kkt.l_lower, get_zl_r(solver))
-    foreach_column(copyto!, M, kkt.u_lower, get_zu_r(solver))
-
-    foreach_column(set_aug_diagonal!, M, kkt)
+    opt = get_opt(solver)
+    foreach_column(
+        set_aug_diagonal!, M, kkt, opt.default_primal_regularization, -opt.default_dual_regularization,
+        get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_zl_r(solver), get_zu_r(solver),
+    )
     return
 end
 

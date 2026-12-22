@@ -866,6 +866,48 @@ end
     end
 end
 
+# set_aug_diagonal! of the step setup of the instances of the mask `M` in one kernel: a primal row
+# sets its regularization and the entries of its bounds (from the iterate, the bounds and the
+# bound multipliers on the bound rows), then its diagonal; a dual row its regularization
+function MadCore.foreach_column(
+        ::typeof(MadCore.set_aug_diagonal!), M, kkt::Union{GPUBatchSparseKKT{T}, GPUBatchCondensedKKT{T}}, reg, du,
+        x_lr::GPUColumns{T}, xl_r, x_ur, xu_r, zl_r, zu_r,
+    ) where {T}
+    P = kkt.pr_diag.data
+    n, m = size(P, 1), size(kkt.du_diag, 1)
+    _aug_diagonal_kernel!(get_backend(P))(
+        P, kkt.reg.data, kkt.du_diag.data, kkt.l_diag.data, kkt.u_diag.data, kkt.l_lower.data, kkt.u_lower.data,
+        x_lr.data, xl_r.data, x_ur.data, xu_r.data, zl_r.data, zu_r.data, T(reg), T(du), _bound_rows(kkt), n, m, _flags(M, P);
+        ndrange = (max(n, m), size(P, 2)),
+    )
+    return
+end
+@kernel function _aug_diagonal_kernel!(
+        P, reg, du_diag, l_diag, u_diag, l_lower, u_lower, @Const(x_lr), @Const(xl_r), @Const(x_ur), @Const(xu_r), @Const(zl_r), @Const(zu_r),
+        r, d, rows, n, m, @Const(flags),
+    )
+    i, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        if i <= n
+            reg[i, b] = r
+            v = r
+            j, k = rows.lb[i], rows.ub[i]
+            if j > 0
+                ld, ll = xl_r[j, b] - x_lr[j, b], zl_r[j, b]
+                l_diag[j, b], l_lower[j, b] = ld, ll
+                v = v - ll / ld
+            end
+            if k > 0
+                ud, ul = x_ur[k, b] - xu_r[k, b], zu_r[k, b]
+                u_diag[k, b], u_lower[k, b] = ud, ul
+                v = v - ul / ud
+            end
+            P[i, b] = v
+        end
+        i <= m && (du_diag[i, b] = d)
+    end
+end
+
 # initialize! (_initialize_sparse!) of the instances of the mask `M`
 function MadCore.foreach_column(::typeof(MadCore.initialize!), M, kkt::Union{GPUBatchSparseKKT{T}, GPUBatchCondensedKKT{T}}) where {T}
     _assign_columns!(M, kkt.reg, _bc(identity, one(T)))

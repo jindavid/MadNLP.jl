@@ -8,6 +8,20 @@ function set_aug_diagonal!(kkt::AbstractKKTSystem)
     return
 end
 
+# The diagonal of the KKT system of one instance at the start of its step: the regularizations
+# `reg` and `du`, and on the bound rows the iterate `x_lr`, `x_ur`, the bounds `xl_r`, `xu_r` and
+# the bound multipliers `zl_r`, `zu_r`
+function set_aug_diagonal!(kkt::AbstractKKTSystem, reg, du, x_lr, xl_r, x_ur, xu_r, zl_r, zu_r)
+    fill!(kkt.reg, reg)
+    fill!(kkt.du_diag, du)
+    kkt.l_diag .= xl_r .- x_lr   # (Xˡ - X)
+    kkt.u_diag .= x_ur .- xu_r   # (X - Xᵘ)
+    copyto!(kkt.l_lower, zl_r)
+    copyto!(kkt.u_lower, zu_r)
+    set_aug_diagonal!(kkt)
+    return
+end
+
 function set_aug_diagonal!(kkt::AbstractUnreducedKKTSystem)
     copyto!(kkt.pr_diag, kkt.reg)
     kkt.l_lower_aug .= sqrt.(kkt.l_lower)
