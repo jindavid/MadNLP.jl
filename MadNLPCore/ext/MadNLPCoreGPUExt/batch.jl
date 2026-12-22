@@ -42,6 +42,10 @@ end
 foreach_column(::typeof(_add_scaled!), M, y::GPUColumns, a, x::GPUColumns) =
     masked_broadcast!(M, y, _broadcast((y, a, x) -> y + a * x, y, a, x))
 
+# The trial point of the line search (line_search.jl) in one kernel
+foreach_column(::typeof(MadNLPCore._trial_point!), M, x_trial::MadCore.PrimalVector{T, <:GPUColumns{T}}, x, alpha, d) where {T} =
+    masked_broadcast!(M, MadCore.full(x_trial), _broadcast(muladd, alpha, MadCore.primal(d), MadCore.full(x)))
+
 # The quality function of the barrier update (barrier.jl)
 foreach_column(::typeof(MadNLPCore._combine_steps!), M, d::GPUColumns, step_aff::GPUColumns, sigma, step_cen::GPUColumns) =
     masked_broadcast!(M, d, _broadcast((a, s, c) -> a + s * c, step_aff, sigma, step_cen))

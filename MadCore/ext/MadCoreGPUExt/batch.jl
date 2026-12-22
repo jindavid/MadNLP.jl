@@ -67,6 +67,34 @@ _extrude(x) = x
     end
 end
 
+# The assignments of `masked_broadcasts!` in one kernel over the rows of the longest destination:
+# a work item assigns entry (i, b) of each destination with an entry i
+@noinline function MadCore.masked_broadcasts!(M, assignments::Tuple{Tuple{G, Any}, Vararg{Tuple}}) where {G <: GPUBatch}
+    like = _data_of(first(first(assignments)))
+    prepared = map(assignments) do (dest, bc)
+        D = _data_of(dest)
+        data = _device_bc(bc, D)
+        style = Base.Broadcast.combine_styles(D, data)
+        (D, _extrude(Base.Broadcast.instantiate(Base.Broadcast.Broadcasted(style, data.f, data.args, axes(D)))))
+    end
+    rows = maximum(p -> size(p[1], 1), prepared)
+    (rows == 0 || isempty(M)) && return
+    _masked_assigns_kernel!(get_backend(like))(prepared, device_flags_or_all(M, like, size(like, 2)); ndrange = (rows, size(like, 2)))
+    return
+end
+@kernel function _masked_assigns_kernel!(prepared, @Const(flags))
+    i, b = @index(Global, NTuple)
+    @inbounds if flags[b]
+        _assign_entries!(prepared, i, b)
+    end
+end
+@inline _assign_entries!(::Tuple{}, i, b) = nothing
+@inline function _assign_entries!(prepared::Tuple, i, b)
+    dest, bc = first(prepared)
+    @inbounds i <= size(dest, 1) && (dest[i, b] = bc[CartesianIndex(i, b)])
+    return _assign_entries!(Base.tail(prepared), i, b)
+end
+
 # The values of the instances of a batch (a `BatchVector`) as a row on the device of `like`, for a
 # kernel over the columns: copied again when the values have changed since the last copy.
 device_row(v::MadCore.BatchVector{T}, like) where {T} = _device_row(v, similar(like, T, 0, 0))
@@ -383,6 +411,9 @@ MadCore.foreach_column(::typeof(MadCore._kaxpy!), M, a, x::GPUColumns, y::GPUCol
     _assign_columns!(M, y, Base.Broadcast.broadcasted(muladd, a, x, y))
 MadCore.foreach_column(::typeof(MadCore._kdivcopy!), M, y::GPUColumns, x::GPUColumns, s) =
     _assign_columns!(M, y, Base.Broadcast.broadcasted(/, x, s))
+# x ← x + w and w ← b in one kernel: each entry of `w` is read, then assigned
+MadCore.foreach_column(::typeof(MadCore._add_and_reset!), M, x::GPUColumns{T}, w::GPUColumns{T}, b::GPUColumns{T}) where {T} =
+    MadCore.masked_broadcasts!(M, ((x, Base.Broadcast.broadcasted(muladd, one(T), w, x)), (w, Base.Broadcast.broadcasted(identity, b))))
 
 function MadCore.foreach_column(::typeof(MadCore.adjust_boundary!), M, x_lr::GPUColumns{T}, xl_r, x_ur, xu_r, mu) where {T}
     c2 = eps(T)^T(3 / 4)

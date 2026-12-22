@@ -75,8 +75,7 @@ function filter_line_search!(solver::AbstractMadNLPSolver{T}, L) where {T}
     soc = solver._masks.soc
     while any(L)
 
-        foreach_column(copyto!, L, full(get_x_trial(solver)), full(get_x(solver)))
-        foreach_column(axpy!, L, solver.alpha, primal(get_d(solver)), primal(get_x_trial(solver)))
+        foreach_column(_trial_point!, L, get_x_trial(solver), get_x(solver), solver.alpha, get_d(solver))
         eval_f_wrapper!(solver, solver.obj_val_trial, get_x_trial(solver), L)
         eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver), L)
 
@@ -143,6 +142,13 @@ function filter_line_search!(solver::AbstractMadNLPSolver{T}, L) where {T}
         _backtrack!(solver, L, mask!(b -> w.backtrack[b], solver._masks.backtrack, L))
     end
     return
+end
+
+# the trial point of one instance at the step length `alpha` along the direction `d`
+function _trial_point!(x_trial, x, alpha, d)
+    copyto!(full(x_trial), full(x))
+    axpy!(alpha, primal(d), primal(x_trial))
+    return x_trial
 end
 
 # The line search of instance `b` ends with `status`.

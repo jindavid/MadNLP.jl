@@ -69,8 +69,7 @@ function solve_refine!(
 
     while any(refining)
         solve_kkt!(iterator.kkt, w, refining)
-        foreach_column(axpy!, refining, one(T), full(w), full(x))
-        foreach_column(copyto!, refining, full(w), full(b))
+        foreach_column(_add_and_reset!, refining, full(x), full(w), full(b))
 
         @timed_region iterator.cnt :kkt_mul_time mul!(w, iterator.kkt, x, -one(T), one(T), refining)
 
@@ -101,6 +100,13 @@ function solve_refine!(
         iterator.solved[i] = residual_ratio[i] < iterator.opt.richardson_acceptable_tol
     end
     return iterator.solved
+end
+
+# x ← x + w and w ← b, for the residual of the next refinement step
+function _add_and_reset!(x::AbstractVector{T}, w, b) where {T}
+    axpy!(one(T), w, x)
+    copyto!(w, b)
+    return
 end
 
 # The solve of a solver of one instance: whether it succeeded

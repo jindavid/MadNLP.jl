@@ -464,6 +464,18 @@ _column_broadcast(bc::Base.Broadcast.Broadcasted, b) =
 _column_broadcast(x, b) = column(x, b)
 
 """
+    masked_broadcasts!(M, ((dest₁, bc₁), (dest₂, bc₂), ...))
+
+The assignments `destₖ .= bcₖ` (`bcₖ` a `Broadcasted`) on the columns of the mask `M` of a
+batch of several instances, of which no assignment reads an array that another one writes. A
+batch on a GPU runs them in one kernel.
+"""
+function masked_broadcasts!(M, assignments::Tuple)
+    foreach(((dest, bc),) -> masked_broadcast!(M, dest, bc), assignments)
+    return
+end
+
+"""
     BatchCSC(A, nzval)
 
 The sparse matrices of the instances of a batch, of one sparsity pattern: that of the CSC matrix
