@@ -483,9 +483,8 @@ end
 # correction, and solved.
 function direction_stage!(solver::AbstractMadNLPSolver{T}, R) where {T}
     cnt = get_cnt(solver)
-    # the scaling of the termination tests, from the multipliers that evaluate_stage! used
-    sc = colmap!(solver._work.sc, get_sc, R, get_zl_r(solver), get_zu_r(solver), T(get_opt(solver).s_max))
-    @phase_region cnt :barrier_time _update_barrier_parameter!(solver, sc, R)
+    # the scaling of the termination tests, which evaluate_stage! computed at the same multipliers
+    @phase_region cnt :barrier_time _update_barrier_parameter!(solver, solver._work.sc, R)
 
     # factorize the KKT system and solve Newton step
     @trace(get_logger(solver), "Computing the Newton step.")
