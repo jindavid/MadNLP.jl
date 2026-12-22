@@ -286,14 +286,19 @@ follows from the results of the calls of their groups (see `deduced`).
 
 Such a search takes calls of few matrices, and a call of few matrices of a uniform batch of many
 costs a good part of a call of all of them (KKT matrices of n = 59332, 64 matrices, L40S: 4.6 ms
-for one matrix, 37 ms for all). At the first search, the members are therefore divided into
-chunks of consecutive members, each a uniform batch with a handle, an analysis and a stream of
-its own, whose calls are launched one after the other and then waited for, so that they run
-together: one call of each of 8 chunks of 8 matrices takes as long as one call of the 64
-matrices, a call of one chunk 4.8 ms, and so do their solves (7.8 ms, 7.9 ms for the 64 matrices
-together). From then on the chunks factorize and solve, and their searches advance together, one
-call of each chunk at a time. A member factorized last in the uniform batch of all members is
-solved there until its next factorization; the batch is let go once no member is left there.
+for one matrix, 37 ms for all). The members are therefore divided into chunks of consecutive
+members, each a uniform batch with a handle, an analysis and a stream of its own, whose calls are
+launched one after the other and then waited for, so that they run together: one call of each of
+8 chunks of 8 matrices takes as long as one call of the 64 matrices, a call of one chunk 4.8 ms,
+and so do their solves (7.8 ms, 7.9 ms for the 64 matrices together). A chunk costs an analysis
+(0.2 s for these matrices) and is set up when a search reaches its members: in the uniform batch
+of all members, a search halves the members at the boundaries of the chunks, and the members of
+one chunk without the expected result are searched in their chunk. From then on the members of a
+chunk set up factorize and solve there, and the others in the uniform batch of all members, all
+calls of a round launched together, and the searches advance together, one call of each batch at
+a time. A member factorized last in the uniform batch of all members is solved there until its
+next factorization, or moves to its chunk with its factors when the chunk is set up; that batch
+is let go once all chunks are set up and no member is left there.
 =#
 # A group of members in the search of a factorization: the result of a factorization call of its
 # members ("info" and, for LDLᵀ, the sums of the numbers of positive and negative pivots), once
@@ -329,7 +334,8 @@ mutable struct CUDSSBatchState{T, M <: CuMatrix{T}, P} <: MadCore.AbstractLinear
     values::M                       # the values of the matrices, a column per instance
     rhs::M                          # the right-hand sides and solutions of a solve
     whole::Union{Nothing, UniformBatch{T}}  # the uniform batch of all members, until it is let go
-    chunks::Vector{UniformBatch{T}}         # set up at the first search
+    chunks::Vector{Union{Nothing, UniformBatch{T}}} # each set up at the first search of its members
+    searching::Vector{UniformBatch{T}}      # the batches of the searches of a factorization
     analyzed::Bool
     # the last factorization of each member: whether it succeeded, its numbers of positive and
     # negative pivots, and whether it was in its chunk
@@ -353,7 +359,8 @@ function MadCore.create_linear_solver(
     values = nonzeros(A)
     rhs = similar(values, n, B)
     return CUDSSBatchState(
-        A.pattern, values, rhs, uniform_batch(A.pattern, values, rhs, 1:B, opt), UniformBatch{T}[], false,
+        A.pattern, values, rhs, uniform_batch(A.pattern, values, rhs, 1:B, opt),
+        Union{Nothing, UniformBatch{T}}[nothing for _ in 1:min(B, BATCH_CHUNKS)], UniformBatch{T}[], false,
         fill(false, B), zeros(Int, B), zeros(Int, B), fill(false, B), CuEvent(CUDACore.EVENT_DISABLE_TIMING), UniformBatch{T}[],
         opt, logger,
     )
@@ -405,6 +412,8 @@ end
 # for n = 264541), 16 chunks twice as long.
 const BATCH_CHUNKS = 8
 chunk_members(B, H, h) = (div((h - 1) * B, H) + 1):div(h * B, H)
+# the chunk of member `b`
+chunk_of(S::CUDSSBatchState, b) = something(findfirst(h -> b in chunk_members(MadCore.nbatch(S), length(S.chunks), h), eachindex(S.chunks)))
 
 # Where the options leave the choice to cuDSS, the configuration measured as the fastest for
 # uniform batches of condensed KKT matrices of AC optimal power flow (n from 1053 to 25086, 64 to
@@ -458,17 +467,39 @@ end
 # of `M`, as they may have none yet.
 function analyze!(S::CUDSSBatchState, batches, M)
     b1 = first(M)
-    others = setdiff(1:MadCore.nbatch(S), M)
-    saved = isempty(others) ? nothing : copy(S.values)
-    foreach(b -> copyto!(view(S.values, :, b), view(S.values, :, b1)), others)
+    others = [b for U in batches for b in U.members if !(b in M)]
+    saved = similar(S.values, size(S.values, 1), length(others))
+    for (i, b) in enumerate(others)
+        copyto!(view(saved, :, i), view(S.values, :, b))
+        copyto!(view(S.values, :, b), view(S.values, :, b1))
+    end
     before_calls!(S, batches)
     for phase in ("analysis", "factorization"), U in batches
         set_mask!(U, U.members)
         CUDSS.cudss(phase, U.inner, U.x_gpu, U.b_gpu; asynchronous = S.opt.cudss_asynchronous)
     end
     after_calls!(S, batches)
-    saved === nothing || foreach(b -> copyto!(view(S.values, :, b), view(saved, :, b)), others)
+    foreach(((i, b),) -> copyto!(view(S.values, :, b), view(saved, :, i)), enumerate(others))
     return
+end
+
+# The chunk `h`, set up at a search of the members `M`. Its members other than those of `M` whose
+# last factorization was in the uniform batch of all members are factorized again in the chunk,
+# from the same matrices, and move there if the call tells the results they had.
+function setup_chunk!(S::CUDSSBatchState, h, M)
+    U = chunk(S, chunk_members(MadCore.nbatch(S), length(S.chunks), h))
+    S.chunks[h] = U
+    analyze!(S, (U,), M)
+    moved = [b for b in U.members if S.factorized[b] && !S.in_chunk[b] && !(b in M)]
+    isempty(moved) && return U
+    before_calls!(S, (U,))
+    launch!(S, U, moved)
+    info, num_pos, num_neg = call_result(S, U)
+    after_calls!(S, (U,))
+    if info == 0 && (S.opt.cudss_algorithm == MadCore.CHOLESKY || (num_pos, num_neg) == (sum(S.num_pos[moved]), sum(S.num_neg[moved])))
+        foreach(b -> S.in_chunk[b] = true, moved)
+    end
+    return U
 end
 
 # Launch a factorization call of the members `g` of `U`
@@ -517,37 +548,30 @@ end
 function MadCore.factorize!(S::CUDSSBatchState, M)
     isempty(M) && return S
     members = collect(M)
-    if isempty(S.chunks)
-        S.analyzed || (analyze!(S, (S.whole,), members); S.analyzed = true)
-        launch!(S, S.whole, members)
-        result = call_result(S, S.whole)
-        if expected(S, length(members), result) || length(members) == 1
-            record!(S, S.whole, members, result)
-            return S
-        end
-        B = MadCore.nbatch(S)
-        H = min(B, BATCH_CHUNKS)
-        S.chunks = [chunk(S, chunk_members(B, H, h)) for h in 1:H]
-        analyze!(S, S.chunks, members)
-    end
-    for U in S.chunks
-        g = filter(in(U.members), members)
+    S.analyzed || (analyze!(S, (S.whole,), members); S.analyzed = true)
+    # the members of the chunks set up, in their chunks; the others in the uniform batch of all members
+    batches = empty!(S.searching)
+    for U in Iterators.flatten(((S.whole,), S.chunks))
+        U === nothing && continue
         empty!(U.groups)
-        isempty(g) || push!(U.groups, SearchGroup(g))
+        g = U === S.whole ? filter(b -> S.chunks[chunk_of(S, b)] === nothing, members) : filter(in(U.members), members)
+        isempty(g) && continue
+        push!(U.groups, SearchGroup(g))
+        push!(batches, U)
     end
-    search!(S, S.chunks)
-    # the uniform batch of all members is let go once no member factorized there last
-    any(b -> S.factorized[b] && !S.in_chunk[b], eachindex(S.in_chunk)) || (S.whole = nothing)
+    search!(S, batches, members)
+    # the uniform batch of all members is let go once all chunks are set up and no member factorized there last
+    all(!isnothing, S.chunks) && !any(b -> S.factorized[b] && !S.in_chunk[b], eachindex(S.in_chunk)) && (S.whole = nothing)
     return S
 end
 
 # The searches of the uniform batches `batches` advance together: each round launches the next
-# call of each, then reads their results.
-function search!(S::CUDSSBatchState, batches)
+# call of each, then reads their results. A chunk set up by the search of the members `M` joins.
+function search!(S::CUDSSBatchState, batches, M)
     while true
         launched = empty!(S.launched)
         for U in batches
-            U.call = next_call!(S, U)
+            U.call = next_call!(S, U, batches, M)
             U.call === nothing || push!(launched, U)
         end
         isempty(launched) && return
@@ -555,7 +579,7 @@ function search!(S::CUDSSBatchState, batches)
         foreach(U -> launch!(S, U, U.call.members), launched)
         for U in launched
             U.call.result = call_result(S, U)
-            searched!(S, U, U.call)
+            searched!(S, U, U.call, batches, M)
         end
         after_calls!(S, launched)
     end
@@ -564,26 +588,41 @@ end
 
 # The next group of the search of `U` that takes a call, or `nothing` once each of its members
 # has its result
-function next_call!(S::CUDSSBatchState, U::UniformBatch)
+function next_call!(S::CUDSSBatchState, U::UniformBatch, batches, M)
     while !isempty(U.groups)
         g = pop!(U.groups)
         g.result === nothing && (g.result = deduced(S, g))
         g.result === nothing && return g
-        searched!(S, U, g)
+        searched!(S, U, g, batches, M)
     end
     return nothing
 end
 
-# The result of the group `g` is known: the result of each member, or the halves of `g`
-function searched!(S::CUDSSBatchState, U::UniformBatch, g::SearchGroup)
+# The result of the group `g` is known: the result of each member, or the halves of `g`. In the
+# uniform batch of all members, the halves of the members of several chunks are those of their
+# chunks, and the members of one chunk are searched in their chunk, which joins the batches.
+function searched!(S::CUDSSBatchState, U::UniformBatch, g::SearchGroup, batches, M)
     k = length(g.members)
     if expected(S, k, g.result) || k == 1
         record!(S, U, g.members, g.result)
-    else
-        first_half = SearchGroup(g.members[1:(k ÷ 2)])
-        push!(U.groups, SearchGroup(g.members[(k ÷ 2 + 1):end], nothing, g.result, first_half))
-        push!(U.groups, first_half)
+        return
     end
+    split = k ÷ 2
+    if U === S.whole
+        first_chunk, last_chunk = chunk_of(S, first(g.members)), chunk_of(S, last(g.members))
+        if first_chunk == last_chunk
+            V = S.chunks[first_chunk]
+            V === nothing && (V = setup_chunk!(S, first_chunk, M))
+            push!(V.groups, SearchGroup(g.members))
+            V in batches || push!(batches, V)
+            return
+        end
+        middle = (first_chunk + last_chunk) ÷ 2
+        split = count(b -> chunk_of(S, b) <= middle, g.members)
+    end
+    first_half = SearchGroup(g.members[1:split])
+    push!(U.groups, SearchGroup(g.members[(split + 1):end], nothing, g.result, first_half))
+    push!(U.groups, first_half)
     return
 end
 
@@ -624,7 +663,7 @@ end
 function _solve_rhs!(S::CUDSSBatchState, M)
     launched = empty!(S.launched)
     S.whole === nothing || solve_in!(S, S.whole, M)
-    foreach(U -> solve_in!(S, U, M), S.chunks)
+    foreach(U -> U === nothing || solve_in!(S, U, M), S.chunks)
     before_calls!(S, launched)
     foreach(U -> CUDSS.cudss("solve", U.inner, U.x_gpu, U.b_gpu; asynchronous = S.opt.cudss_asynchronous), launched)
     after_calls!(S, launched)

@@ -206,7 +206,9 @@ end
 # The factorizations of the members of a uniform batch of cuDSS: a member without the expected
 # result is found by a search in its chunk, and has the inertia or the failure of its matrix; the
 # solves of each member are those of its matrix, wherever it factorized last (in the uniform batch
-# of all members, before the chunks are set up, or in its chunk). The KKT matrices [W Jᵀ; J -I],
+# of all members, or in its chunk). A search sets up the chunks of the members without the expected
+# result only, and the uniform batch of all members is let go once all chunks are set up, its
+# members moved to their chunks. The KKT matrices [W Jᵀ; J -I],
 # W = diag(w) and J = [I 0], have the inertia (count(>(0), w), 0, count(<(0), w) + n_dual), and
 # no principal minor near zero (|w| ≥ 2), in any pivot order; the tridiagonal matrices with the
 # diagonal w and 1/2 beside it have no Cholesky factorization if some w < 0.
@@ -235,17 +237,24 @@ end
             opt.cudss_algorithm = algorithm
             algorithm == MadCore.LDL && MadCore.set_block_structure!(opt, np, nd)
             S = MadCore.create_linear_solver(MadCore.CUDSSSolver, A; opt)
-            # the members factorized in each round, and those of them without the expected result:
-            # none (one call), some of a part (the search sets up the chunks; the other members stay
-            # in the uniform batch of all members), others of all members, then a few alone
-            rounds = ((1:B, ()), (1:12, (3, 4, 11)), (1:B, (2, 7, 8, 9, 15, 19, 20)), ([5, 9, 13, 17], (9, 13)))
-            for (members, bad) in rounds
+            # the members factorized in each round, those of them without the expected result, and
+            # the chunks set up after the round (of 8: 1:2, 3:5, 6:7, 8:10, 11:12, 13:15, 16:17,
+            # 18:20): none (one call), some of a part (the other members stay in the uniform batch
+            # of all members), others of all members, a few alone, then members of the last two
+            # chunks (member 20, factorized in the uniform batch of all members, moves to its chunk)
+            rounds = (
+                (1:B, (), []), (1:12, (3, 4, 11), [2, 5]), (1:B, (2, 7, 8, 9, 15), [1, 2, 3, 4, 5, 6]),
+                ([5, 9, 13, 17], (9, 13), [1, 2, 3, 4, 5, 6]), ([16, 17, 18, 19], (16, 18, 19), 1:8),
+            )
+            for (members, bad, chunks) in rounds
                 for b in members
                     mats[b] = matrix(weights(b, bad))
                     copyto!(view(nonzeros(A), :, b), nonzeros(sparse(tril(mats[b]))))
                 end
                 M = MadCore.Mask([b in members for b in 1:B])
                 MadCore.factorize!(S, M)
+                @test findall(!isnothing, S.chunks) == chunks
+                @test (S.whole === nothing) == (length(chunks) == length(S.chunks))
                 for b in members
                     if algorithm == MadCore.LDL
                         λ = eigvals(Symmetric(mats[b]))
