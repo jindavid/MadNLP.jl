@@ -446,8 +446,10 @@ const MGS_BUFFERS = Dict{Any, Any}()
 # and on the host
 function _mgs_buffers(proto::P, ::Type{T}, nc, B, slots) where {P, T}
     D, H = get!(() -> (similar(proto, 0, 0, 0), Array{T, 3}(undef, 0, 0, 0)), MGS_BUFFERS, P)::Tuple{P, Array{T, 3}}
-    if size(D, 1) != nc || size(D, 2) != B || size(D, 3) < slots
-        D = similar(proto, nc, B, max(slots, 2 * size(D, 3)))
+    same = size(D, 1) == nc && size(D, 2) == B
+    if !same || size(D, 3) < slots
+        # room for more steps of the same batch; a batch of another shape starts over
+        D = similar(proto, nc, B, same ? max(slots, 2 * size(D, 3)) : slots)
         H = Array{T, 3}(undef, size(D))
         MGS_BUFFERS[P] = (D, H)
     end
