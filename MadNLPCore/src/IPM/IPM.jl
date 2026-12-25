@@ -206,7 +206,10 @@ end
 @inline Base.getproperty(v::InstanceView, name::Symbol) =
     _instance_field(getfield(v, :solver), name, getfield(v, :b))
 @inline _instance_field(solver::MadNLPSolver, name::Symbol, b) =
-    name === :cnt ? solver.icnt[b] : column(getfield(solver, name), b)
+    name === :cnt ? solver.icnt[b] : name === :nlp ? _instance_nlp(solver.cb, solver.nlp, b) : column(getfield(solver, name), b)
+# The model of instance `b`: in a batch, that of its callback, since `column(nlp, b)` may build it
+_instance_nlp(cb::BatchCallback, nlp, b) = column(cb, b).nlp
+_instance_nlp(cb, nlp, b) = column(nlp, b)
 Base.propertynames(v::InstanceView) = fieldnames(typeof(getfield(v, :solver)))
 @inline function Base.setproperty!(v::InstanceView, name::Symbol, x)
     values = getfield(getfield(v, :solver), name)
@@ -268,28 +271,32 @@ end
 """
     MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; options...)
 
-Instantiate a `MadNLPSolver` of a batch of models of one structure (see [`madnlp`](@ref)).
-[`solve!`](@ref) returns a vector of [`MadNLPExecutionStats`](@ref), the result of each model, and
-[`instance`](@ref)`(solver, b)` is the solver of model `b`.
+Instantiate a `MadNLPSolver` of a batch of models of one structure (see [`madnlp`](@ref)), or of a
+model of the batch API of NLPModels (`NLPModels.AbstractBatchNLPModel`). [`solve!`](@ref) returns a
+vector of [`MadNLPExecutionStats`](@ref), the result of each model, and [`instance`](@ref)`(solver, b)`
+is the solver of model `b`.
 
 The instances run their iterations together: each sweep of the solve takes every instance one
 iteration further, in its own phase, until it ends. (An instance whose step needs more solves than
 those of the others takes several sweeps for an iteration.) An exception of the model or of the
-linear solver of an instance ends that instance only, whatever `rethrow_error`. The batch needs a
-sparse KKT system with the exact Hessian.
+linear solver of an instance ends that instance only, whatever `rethrow_error`. An exception of a
+model of the batch API ends all the instances that it evaluates: such a model returns values that are
+not finite where an instance cannot be evaluated. The batch needs a sparse KKT system with the exact
+Hessian.
 """
 MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; kwargs...) = MadNLPSolver(BatchedModels(models); kwargs...)
 # (with the options of a solve of instance 1)
-function MadNLPSolver(nlp::BatchedModels; kwargs...)
+function MadNLPSolver(nlp::NLPModels.AbstractBatchNLPModel; kwargs...)
     nlp1 = column(nlp, 1)
     options = load_options(nlp1; kwargs...)
-    nbatch(nlp) == 1 || check_batch_options(options)
+    nbatch(nlp) == 1 && nlp isa BatchedModels || check_batch_options(options)
     # Through invokelatest, build_solver is compiled for the type of the options. Inferred here, their
     # type is less precise, and its inference goes through all KKT systems and linear solvers.
     return Base.invokelatest(build_solver, nlp, nlp1, options)
 end
 
-# A batch of several instances needs a sparse KKT system with the exact Hessian.
+# A batch of several instances and a model of the batch API need a sparse KKT system with the exact
+# Hessian.
 function check_batch_options(options)
     opt = options.interior_point
     message = if !(opt.kkt_system <: MadCore.SparseBatchKKTSystem)

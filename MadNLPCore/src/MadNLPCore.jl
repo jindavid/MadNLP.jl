@@ -20,9 +20,9 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
     inertia_retry!, get_kkt, input_type, is_inertia, should_regularize_dual, get_iterator,
     _check_linear_solver!, is_unfinished, print_times
 # batches
-import MadCore: @masked, BatchCallback, BatchedModels, BatchVector, Mask,
+import MadCore: @masked, BatchCallback, BatchedModels, BatchModelBarrier, BatchVector, Mask,
     allcolumns, batch, colmap!, colmaps!, column, drop!, eval_f_wrapper!, fail!, foreach_column,
-    foreach_instance!, mask!, nbatch, prepare_models!, similar_batch
+    foreach_instance!, mask!, nbatch, owned_column, prepare_models!, similar_batch
 import NLPModels: AbstractNLPModel, get_ncon, get_nvar, get_x0, obj
 import Printf: @sprintf
 

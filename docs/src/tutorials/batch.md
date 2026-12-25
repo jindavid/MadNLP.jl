@@ -59,6 +59,68 @@ GMRES refines the solves of `ShiftedPreset`. A batch of several instances on a G
 form, which takes fewer solves and more memory; `krylov_flexible = false` selects the form of a
 single solve (see [`KrylovIterator`](@ref)).
 
+## Evaluating the models in one call
+
+`madnlp(models)` evaluates the models one after the other. A model of the batch API of NLPModels, an
+`AbstractBatchNLPModel`, evaluates all instances in one call instead, on matrices with a column per
+instance. For the batch above:
+```@example batch
+struct BatchHS15Model <: AbstractBatchNLPModel{Float64, Matrix{Float64}}
+    meta::BatchNLPModelMeta{Float64, Matrix{Float64}}
+    p1::Vector{Float64}
+end
+function BatchHS15Model(p1)
+    columns(v) = repeat(v, 1, length(p1))
+    meta = BatchNLPModelMeta{Float64, Matrix{Float64}}(
+        length(p1), 2; ncon = 2, nnzj = 4, nnzh = 3, jtprod_available = false,
+        uvar = columns([0.5, Inf]), lcon = columns([1.0, 0.0]),
+    )
+    return BatchHS15Model(meta, p1)
+end
+
+function NLPModels.obj!(nlp::BatchHS15Model, X::AbstractMatrix, F::AbstractVector)
+    x1, x2 = eachrow(X)
+    F .= nlp.p1 .* (x2 .- x1 .^ 2) .^ 2 .+ (1 .- x1) .^ 2
+    return F
+end
+function NLPModels.grad!(nlp::BatchHS15Model, X::AbstractMatrix, G::AbstractMatrix)
+    x1, x2 = eachrow(X)
+    G[1, :] .= -4 .* nlp.p1 .* (x2 .- x1 .^ 2) .* x1 .- 2 .* (1 .- x1)
+    G[2, :] .= 2 .* nlp.p1 .* (x2 .- x1 .^ 2)
+    return G
+end
+function NLPModels.cons!(nlp::BatchHS15Model, X::AbstractMatrix, C::AbstractMatrix)
+    x1, x2 = eachrow(X)
+    C[1, :] .= x1 .* x2
+    C[2, :] .= x1 .+ x2 .^ 2
+    return C
+end
+NLPModels.jac_structure!(nlp::BatchHS15Model, rows::AbstractVector, cols::AbstractVector) =
+    (copyto!(rows, [1, 1, 2, 2]), copyto!(cols, [1, 2, 1, 2]))
+function NLPModels.jac_coord!(nlp::BatchHS15Model, X::AbstractMatrix, J::AbstractMatrix)
+    x1, x2 = eachrow(X)
+    J[1, :] .= x2
+    J[2, :] .= x1
+    J[3, :] .= 1
+    J[4, :] .= 2 .* x2
+    return J
+end
+NLPModels.hess_structure!(nlp::BatchHS15Model, rows::AbstractVector, cols::AbstractVector) =
+    (copyto!(rows, [1, 2, 2]), copyto!(cols, [1, 1, 2]))
+# the weights `w` of the objectives and the multipliers `Y`
+function NLPModels.hess_coord!(nlp::BatchHS15Model, X::AbstractMatrix, Y::AbstractMatrix, w::AbstractVector, H::AbstractMatrix)
+    x1, x2 = eachrow(X)
+    y1, y2 = eachrow(Y)
+    H[1, :] .= w .* (nlp.p1 .* (12 .* x1 .^ 2 .- 4 .* x2) .+ 2)
+    H[2, :] .= y1 .- 4 .* w .* nlp.p1 .* x1
+    H[3, :] .= 2 .* w .* nlp.p1 .+ 2 .* y2
+    return H
+end
+
+results = madnlp(BatchHS15Model(p1); print_level = MadNLP.ERROR)
+[(r.status, r.iter, r.objective) for r in results]
+```
+
 ## How a batch runs
 
 The instances run their iterations together. Each sweep of the solve takes every instance one
@@ -77,7 +139,9 @@ inertia, the trial steps and second-order corrections of the line search, and th
 the restoration phases.
 
 An instance that fails, by an invalid number at its first point or by an exception of its model or
-of its linear solver, ends with its status, and the others run on.
+of its linear solver, ends with its status, and the others run on. A model of the batch API evaluates
+all instances in one call, so an exception there ends all of them: return `NaN` or `Inf` for an
+instance that cannot be evaluated at a point, and the line search takes a shorter step.
 
 At the print level `INFO`, the log has a line per sweep: the numbers of instances in the regular phase,
 in a restoration phase and finished, and the largest primal and dual infeasibility of those in the
@@ -94,6 +158,9 @@ solver = MadNLPSolver(models; print_level = MadNLP.ERROR)
 results = MadNLP.solve!(solver)
 MadNLP.get_obj_val(MadNLP.instance(solver, 2))
 ```
+`solve!(solver, results)` writes into the results of an earlier solve. Those of a model of the batch API
+get new vectors, and on a GPU the vectors of all instances share their memory: `copy` a vector to keep
+it without the others.
 
 The solver calls the option `intermediate_callback` for each instance in turn, at each of its
 iterations, with this instance; [`instance_index`](@ref) gives its number. If the callback returns

@@ -1,8 +1,9 @@
 # Batches of several instances on a GPU: each instance against its single solve on the GPU (status
 # and iterations, solutions to 1e-8) and on the CPU, the batch against batches of other
 # compositions (to 1e-8, and bit for bit with the deterministic mode of cuDSS), with the uniform
-# batch of cuDSS and with a solver per instance, under ShiftedPreset and CondensedPreset; the
-# searches of the uniform batch of cuDSS against the matrices of its members.
+# batch of cuDSS and with a solver per instance, under ShiftedPreset and CondensedPreset; a model
+# of the batch API against the vector of its models; the searches of the uniform batch of cuDSS
+# against the matrices of its members.
 
 import MadNLPTests: NLPModelsJuMP, @variable, @constraint, @objective
 using LinearAlgebra: norm, tril, eigvals, Symmetric
@@ -60,6 +61,13 @@ gpu_model(model) = MadCore.SparseWrapperModel(CuArray, model)
                     @test isequal(solution(r), solution(all_[b]))
                     @test isequal(r.objective, all_[b].objective)
                 end
+            end
+            # a model of the batch API, evaluated in one call: the solves of its instances
+            stacked = madnlp(MadNLPTests.StackedModels(models); options...)
+            for (r, s) in zip(stacked, results)
+                @test r.status == s.status
+                @test r.iter == s.iter
+                @test norm(solution(r) - solution(s), Inf) <= 1.0e-8 * max(1, norm(solution(s), Inf))
             end
         end
     end
@@ -181,6 +189,7 @@ MadCore.NLPModels.hess_structure!(m::ThrowingModel, I::AbstractVector{S}, J::Abs
     @testset "$name, $family" for (name, options) in variants, (family, models) in pairs(families)
         whole = run(MadNLP.BatchedModels(models); max_iter = 300, options...)
         @test all(alone(models, whole; max_iter = 300, options...))
+        @test all(isequal.(run(MadNLPTests.StackedModels(models); max_iter = 300, options...), whole))
         foreach(r -> union!(phases, first.(first(r))), whole)
     end
     @test phases == Set((:UserCallbackRegular, :UserCallbackRestore, :UserCallbackRobust))
@@ -265,6 +274,26 @@ end
         @test all(r -> r.status == MadNLP.SOLVE_SUCCEEDED, solve(B))
     end
     @test used_memory() <= first_use + 2^23
+end
+
+# A model of the batch API sets the multipliers of the fixed variables of all its instances at once.
+@testset "Fixed variables of a model of the batch API on a GPU, $n instances" for n in (3, 1)
+    models = map(gpu_model, MadNLPTests.fixed_max_models()[1:n])
+    for preset in (MadNLP.ShiftedPreset, MadNLP.CondensedPreset)
+        @testset "$(nameof(preset))" begin
+            options = (; preset, print_level = MadNLP.ERROR)
+            singles = [madnlp(m; options...) for m in models]
+            stacked = madnlp(MadNLPTests.StackedModels(models); options...)
+            for (r, s) in zip(stacked, singles)
+                @test r.status == s.status == MadNLP.SOLVE_SUCCEEDED
+                @test r.iter == s.iter
+                for f in (:solution, :multipliers, :multipliers_L, :multipliers_U, :constraints)
+                    a, c = Array(getfield(r, f)), Array(getfield(s, f))
+                    @test norm(a - c, Inf) <= 1.0e-8 * max(1, norm(c, Inf))
+                end
+            end
+        end
+    end
 end
 
 # The options that the uniform batch does not have give each instance a solver of its own.

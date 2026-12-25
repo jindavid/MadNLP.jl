@@ -128,6 +128,11 @@ column(A::BatchOfOne, b) = A.data
 column(A::BatchMatrix, b) = A.cols[b]
 column(v::BatchVector, b) = v.values[b]
 
+# Column `b` of `A` for a use that outlives `A`: a copy where a column does not keep the memory of `A`
+# (on the CPU), otherwise the column itself
+owned_column(A::BatchOfOne, b) = A.data
+owned_column(A::BatchMatrix, b) = A.data[:, b]
+
 """
     batch(x)
     batch(x, B)
