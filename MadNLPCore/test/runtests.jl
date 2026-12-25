@@ -71,10 +71,17 @@ struct MyLDL end
         # The rescue, run on that solve as after a failed restoration phase: the regular phase
         # resumes from a point with a lower violation than where restoration started.
         solve_wb() = (s = MadNLPSolver(wb; linear_solver = LDLSolver, print_level = MadNLPCore.ERROR, feasibility_fallback = false); MadNLPCore.solve!(s); s)
+        function rescue!(solver, status; from_entry)
+            solver.status[1] = from_entry ? MadNLPCore.ROBUST : status
+            solver.rescue[1] = status
+            solver.ended[1] = true
+            MadNLPCore.rescue_step!(solver)
+            return MadNLPCore.get_status(solver)
+        end
         solver = solve_wb()
         theta_ref = MadNLPCore.get_RR(solver).theta_ref[1]
-        @test MadNLPCore.feasibility_rescue!(solver, MadNLPCore.RESTORATION_FAILED; from_entry = true) == MadNLPCore.REGULAR
-        @test MadNLPCore.get_theta(MadNLPCore.get_c(solver)) < 0.9 * theta_ref
+        @test rescue!(solver, MadNLPCore.RESTORATION_FAILED; from_entry = true) == MadNLPCore.REGULAR
+        @test MadNLPCore.get_theta(MadNLPCore.instance(solver)) < 0.9 * theta_ref
         # A rejected rescue leaves the solver at the restoration phase's last iterate, and a
         # limit reached during the rescue is reported.
         for (field, value, expected) in (
@@ -85,33 +92,33 @@ struct MyLDL end
             x_last = copy(MadNLPCore.full(MadNLPCore.get_x(solver)))
             c_last = copy(MadNLPCore.get_c(solver))
             setfield!(MadNLPCore.get_opt(solver), field, value)
-            @test MadNLPCore.feasibility_rescue!(solver, MadNLPCore.RESTORATION_FAILED; from_entry = true) == expected
+            @test rescue!(solver, MadNLPCore.RESTORATION_FAILED; from_entry = true) == expected
             @test MadNLPCore.full(MadNLPCore.get_x(solver)) == x_last
             @test MadNLPCore.get_c(solver) == c_last
         end
         # The rescue of a failed regular phase starts from the current point, and here resumes
         # the regular phase at a lower violation.
         solver = solve_wb()
-        theta_before = MadNLPCore.get_theta(MadNLPCore.get_c(solver))
-        @test MadNLPCore.feasibility_rescue!(solver, MadNLPCore.SEARCH_DIRECTION_BECOMES_TOO_SMALL; from_entry = false) == MadNLPCore.REGULAR
-        @test MadNLPCore.get_theta(MadNLPCore.get_c(solver)) < 0.9 * theta_before
+        theta_before = MadNLPCore.get_theta(MadNLPCore.instance(solver))
+        @test rescue!(solver, MadNLPCore.SEARCH_DIRECTION_BECOMES_TOO_SMALL; from_entry = false) == MadNLPCore.REGULAR
+        @test MadNLPCore.get_theta(MadNLPCore.instance(solver)) < 0.9 * theta_before
         # The Gauss-Newton workspaces follow a method chosen after the first restoration.
         solver = solve_wb()
         MadNLPCore.get_opt(solver).feasibility_fallback_method = :gauss_newton
-        @test MadNLPCore.feasibility_rescue!(solver, MadNLPCore.SEARCH_DIRECTION_BECOMES_TOO_SMALL; from_entry = false) == MadNLPCore.REGULAR
+        @test rescue!(solver, MadNLPCore.SEARCH_DIRECTION_BECOMES_TOO_SMALL; from_entry = false) == MadNLPCore.REGULAR
         # A later restoration failure keeps an earlier detected local infeasibility.
         RR = MadNLPCore.get_RR(solve_wb())
-        RR.infeasible_seen = false
-        @test MadNLPCore.restoration_verdict(RR, MadNLPCore.RESTORATION_FAILED) == MadNLPCore.RESTORATION_FAILED
-        RR.infeasible_seen = true
-        @test MadNLPCore.restoration_verdict(RR, MadNLPCore.RESTORATION_FAILED) == MadNLPCore.INFEASIBLE_PROBLEM_DETECTED
-        @test MadNLPCore.restoration_verdict(RR, MadNLPCore.SEARCH_DIRECTION_BECOMES_TOO_SMALL) == MadNLPCore.INFEASIBLE_PROBLEM_DETECTED
-        @test MadNLPCore.restoration_verdict(RR, MadNLPCore.REGULAR) == MadNLPCore.REGULAR
+        RR.infeasible_seen[1] = false
+        @test MadNLPCore.restoration_verdict(RR, 1, MadNLPCore.RESTORATION_FAILED) == MadNLPCore.RESTORATION_FAILED
+        RR.infeasible_seen[1] = true
+        @test MadNLPCore.restoration_verdict(RR, 1, MadNLPCore.RESTORATION_FAILED) == MadNLPCore.INFEASIBLE_PROBLEM_DETECTED
+        @test MadNLPCore.restoration_verdict(RR, 1, MadNLPCore.SEARCH_DIRECTION_BECOMES_TOO_SMALL) == MadNLPCore.INFEASIBLE_PROBLEM_DETECTED
+        @test MadNLPCore.restoration_verdict(RR, 1, MadNLPCore.REGULAR) == MadNLPCore.REGULAR
         # Diverging iterates are retried a bounded number of times.
         solver = MadNLPSolver(nlp; linear_solver = LDLSolver, print_level = MadNLPCore.ERROR, diverging_iterates_tol = 1.0)
         stats = MadNLPCore.solve!(solver)
         @test stats.status == MadNLPCore.DIVERGING_ITERATES
-        @test 1 <= MadNLPCore.get_RR(solver).n_rescues <= MadNLPCore.MAX_RESCUES
+        @test 1 <= MadNLPCore.get_RR(solver).n_rescues[1] <= MadNLPCore.MAX_RESCUES
         # An unknown method is refused.
         @test_throws ErrorException madnlp(nlp; linear_solver = LDLSolver, print_level = MadNLPCore.ERROR, feasibility_fallback_method = :typo)
         # A solve that never enters restoration is unchanged.

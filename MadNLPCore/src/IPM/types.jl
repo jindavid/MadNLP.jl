@@ -1,3 +1,16 @@
+# The state of the descent of a feasibility rescue (feasibility.jl)
+@kwdef mutable struct FallbackState{T}
+    tol::T # the tolerance on ‖c‖∞
+    phi::T # ½‖c‖²
+    hist::Vector{T} # its last 10 values
+    tau::T = one(T) # the Barzilai-Borwein step length
+    lambda::T = T(1.0e-8) # the damping of the Gauss-Newton method
+    slope::T = zero(T) # ⟨∇φ, x⟩, or ⟨∇φ, d⟩ along a Gauss-Newton step d, of the tests of a trial point
+    iter::Int = 0
+    theta_ref::T # the infeasibility at the start of the descent
+    obj_last::T # the objective at the failure
+end
+
 # Workspace of the robust restoration phase
 
 mutable struct RobustRestorer{T, VT}
@@ -35,8 +48,9 @@ mutable struct RobustRestorer{T, VT}
     n_feasible_returns::BatchVector{Int}
 
     # feasibility fallback
-    n_rescues::Int
-    infeasible_seen::Bool
+    n_rescues::BatchVector{Int}
+    infeasible_seen::BatchVector{Bool}
+    fallback::BatchVector{FallbackState{T}}
     x_last::VT
     c_last::VT
     g_fb::VT

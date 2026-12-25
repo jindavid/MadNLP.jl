@@ -154,8 +154,8 @@ function reinitialize!(solver::AbstractMadNLPSolver{T}) where T
         empty!(solver.filter[b])
         if RR !== nothing
             RR.n_feasible_returns[b] = 0
-            RR.n_rescues = 0
-            RR.infeasible_seen = false
+            RR.n_rescues[b] = 0
+            RR.infeasible_seen[b] = false
         end
         solver.icnt[b].tiny_step = false
         # an earlier solve may have stopped inside a restoration phase or a rescue
@@ -763,7 +763,7 @@ end
 @noinline function end_robust!(solver::AbstractMadNLPSolver, b, status::Status)
     if get_opt(solver).feasibility_fallback && status in (RESTORATION_FAILED, SEARCH_DIRECTION_BECOMES_TOO_SMALL, INFEASIBLE_PROBLEM_DETECTED)
         RR::RobustRestorer = get_RR(solver)
-        status == INFEASIBLE_PROBLEM_DETECTED && (RR.infeasible_seen = true)
+        status == INFEASIBLE_PROBLEM_DETECTED && (RR.infeasible_seen[b] = true)
         solver.rescue[b] = status
         status = ROBUST
     end

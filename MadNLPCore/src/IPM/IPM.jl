@@ -144,6 +144,7 @@ const WORK_VALUES = (
     :mu_prev, :mu_avg, :res_primal, :res_dual, :sigma, :phi, :phi_1, # the barrier update
     :del_w_prev, :del_c_prev, # the inertia correction
     :theta, :varphi, :varphi_d, :theta_trial, :varphi_trial, :alpha_max, :alpha_min, # the line search
+    :norm_c, :step, # the feasibility rescue: ‖c‖ and the step lengths of its descent
     :v1, :v2, :v3, :v4, :v5,
 )
 const WORK_FLAGS = (
@@ -171,6 +172,7 @@ const MASKS = (
     :ic, :ic_round, # the inertia correction
     :line_search, :soc, :soc_round, :watchdog, # the line search, its second-order correction; the watchdog
     :restoration, :start, :back, # a restoration phase, the instances that start it, that return
+    :rescue, :descent, :descent_round, :descent_sub, # the feasibility rescue and its descent
     :sub,
 )
 batch_masks(B) = NamedTuple{MASKS}(ntuple(_ -> Mask(B), Val(length(MASKS))))
