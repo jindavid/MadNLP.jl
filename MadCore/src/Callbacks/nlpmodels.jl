@@ -1204,6 +1204,9 @@ function update_z!(cb, x, y, zl, zu, jacl) end
 function update_z!(cb::AbstractCallback{T, VT, FH}, x, y, zl, zu, jacl) where {T, VT, FH<:MakeParameter}
     fixed_handler = cb.fixed_handler::MakeParameter
     ind_fixed = fixed_handler.fixed
+    # (zero, if an evaluation throws)
+    _rows(zl, ind_fixed) .= zero(T)
+    _rows(zu, ind_fixed) .= zero(T)
     g_full = fixed_handler.g_full
     jtv = similar(g_full) ; fill!(jtv, zero(T))
     NLPModels.grad!(cb.nlp, x, g_full)       # ∇f
