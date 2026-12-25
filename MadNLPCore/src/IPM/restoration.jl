@@ -134,7 +134,7 @@ function initialize_robust_restorer!(solver::AbstractMadNLPSolver{T}) where {T}
 
     rho = get_opt(solver).rho
     mu = RR.mu_R
-    populate_RR_nn!(RR.nn, get_c(solver), mu, rho)
+    populate_RR_nn!(RR.nn, get_c(solver), mu, rho, allcolumns(solver))
     RR.pp .= get_c(solver) .+ RR.nn
     RR.zp .= RR.mu_R ./ RR.pp
     RR.zn .= RR.mu_R ./ RR.nn

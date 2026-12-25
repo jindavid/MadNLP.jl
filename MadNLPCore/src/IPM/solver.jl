@@ -731,12 +731,12 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
 
     # solve the restoration phase primal-dual system with inertia correction
     @trace(get_logger(solver), "Solving restoration phase primal-dual system.")
-    set_aug_RR!(get_kkt(solver), solver, RR)
-    set_aug_rhs_RR!(solver, get_kkt(solver), RR, get_opt(solver).rho)
+    set_aug_RR!(get_kkt(solver), solver, RR, allcolumns(solver))
+    set_aug_rhs_RR!(solver, get_kkt(solver), RR, get_opt(solver).rho, allcolumns(solver))
     inertia_correction!(get_inertia_corrector(solver), solver) || return end_robust!(solver, RESTORATION_FAILED)
     finish_aug_solve_RR!(
         RR.dpp, RR.dnn, RR.dzp, RR.dzn, get_y(solver), dual(get_d(solver)),
-        RR.pp, RR.nn, RR.zp, RR.zn, RR.mu_R, get_opt(solver).rho
+        RR.pp, RR.nn, RR.zp, RR.zn, RR.mu_R, get_opt(solver).rho, allcolumns(solver),
     )
 
     # filter start
@@ -753,7 +753,7 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     copyto!(RR.nn, RR.nn_trial)
 
     RR.obj_val_R = RR.obj_val_R_trial
-    set_f_RR!(solver, RR)
+    set_f_RR!(solver, RR, allcolumns(solver))
 
     axpy!(get_alpha(solver), dual(get_d(solver)), get_y(solver))
     axpy!(get_alpha_z(solver), RR.dzp, RR.zp)
@@ -1024,8 +1024,8 @@ function inertia_correction!(
     wx= inertia_corrector.wx
     g = inertia_corrector.g
 
-    set_g_ifr!(solver,g)
-    set_aug_rhs_ifr!(solver, get_kkt(solver), p0)
+    set_g_ifr!(solver, g, allcolumns(solver))
+    set_aug_rhs_ifr!(solver, get_kkt(solver), p0, allcolumns(solver))
 
     factorize_wrapper!(solver)
 

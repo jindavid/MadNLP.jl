@@ -16,10 +16,12 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
     DenseKKTSystem, ModelBarrier, NoUserCallback, RichardsonIterator, UserCallbackRestore,
     UserCallbackRobust, blas_num_threads, create_timer, default_dense_solver,
     has_constraints, is_dense_callback, is_valid, mul_hess_blk!, parse_option,
-    set_blas_num_threads, timer_flush!, _now, _reset_regions!, attach_counters!,
+    set_blas_num_threads, timer_flush!, _now, _reset_regions!, _rows, attach_counters!,
     inertia_retry!, get_kkt, input_type, is_inertia, should_regularize_dual, get_iterator
 # batches
-import MadCore: BatchVector, column, nbatch
+import MadCore: @masked, BatchVector, Mask,
+    allcolumns, colmap!, colmaps!, column, drop!, eval_f_wrapper!, foreach_column,
+    foreach_instance!, mask!, nbatch, similar_batch
 import NLPModels: AbstractNLPModel, get_x0, obj
 import Printf: @sprintf
 

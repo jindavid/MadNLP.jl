@@ -4,27 +4,32 @@
 const FILTER_FIELDS = (:theta_min, :theta_max, :ftype, :filter, :RR, :watchdog)
 
 # The diagonal of the KKT system from the iterate and the regularization options of the solver
-function set_aug_diagonal!(kkt::AbstractKKTSystem{T}, solver::AbstractMadNLPSolver{T}) where T
-    fill!(kkt.reg, get_opt(solver).default_primal_regularization)
-    fill!(kkt.du_diag, -get_opt(solver).default_dual_regularization)
-    kkt.l_diag .= get_xl_r(solver) .- get_x_lr(solver)   # (Xˡ - X)
-    kkt.u_diag .= get_x_ur(solver) .- get_xu_r(solver)   # (X - Xᵘ)
-    copyto!(kkt.l_lower, get_zl_r(solver))
-    copyto!(kkt.u_lower, get_zu_r(solver))
-
-    set_aug_diagonal!(kkt)
+function set_aug_diagonal!(kkt::AbstractKKTSystem{T}, solver::AbstractMadNLPSolver{T}, M = allcolumns(solver)) where {T}
+    opt = get_opt(solver)
+    _set_aug_diagonal!(
+        solver, kkt, M, opt.default_primal_regularization, -opt.default_dual_regularization,
+        get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_zl_r(solver), get_zu_r(solver),
+    )
     return
 end
 
-function set_aug_diagonal!(kkt::ScaledSparseKKTSystem{T}, solver::AbstractMadNLPSolver{T}) where T
-    fill!(kkt.reg, get_opt(solver).default_primal_regularization)
-    fill!(kkt.du_diag, -get_opt(solver).default_dual_regularization)
+# `set_aug_diagonal!(kkt, args..., M)`. Two KKT systems take square roots of the distances to the bounds
+# and of the multipliers, which throw at a starting point outside its bounds: that ends its instance.
+_set_aug_diagonal!(solver, kkt, M, args...) = set_aug_diagonal!(kkt, args..., M)
+_set_aug_diagonal!(solver, kkt::Union{SparseUnreducedKKTSystem, ScaledSparseKKTSystem}, M, args...) =
+    foreach_instance!(b -> set_aug_diagonal!(kkt, args..., b), solver, M)
+
+function set_aug_diagonal!(kkt::ScaledSparseKKTSystem{T}, solver::AbstractMadNLPSolver{T}, M = allcolumns(solver)) where {T}
+    foreach_column(fill!, M, kkt.reg, get_opt(solver).default_primal_regularization)
+    foreach_column(fill!, M, kkt.du_diag, -get_opt(solver).default_dual_regularization)
     # Ensure l_diag and u_diag have only non negative entries
-    kkt.l_diag .= get_x_lr(solver) .- get_xl_r(solver)   # (X - Xˡ)
-    kkt.u_diag .= get_xu_r(solver) .- get_x_ur(solver)   # (Xᵘ - X)
-    copyto!(kkt.l_lower, get_zl_r(solver))
-    copyto!(kkt.u_lower, get_zu_r(solver))
-    set_aug_diagonal!(kkt)
+    @masked M begin
+        kkt.l_diag .= get_x_lr(solver) .- get_xl_r(solver)   # (X - Xˡ)
+        kkt.u_diag .= get_xu_r(solver) .- get_x_ur(solver)   # (Xᵘ - X)
+    end
+    foreach_column(copyto!, M, kkt.l_lower, get_zl_r(solver))
+    foreach_column(copyto!, M, kkt.u_lower, get_zu_r(solver))
+    return _set_aug_diagonal!(solver, kkt, M)
 end
 
 # Termination measures and the initial right-hand side of MadNLPSolver
@@ -44,33 +49,38 @@ A slack that lags g(x) inside the bounds therefore counts only as far as its mul
 matter. In particular, a slack held at its bound with a nonzero multiplier, while g(x) is inside,
 still has to close the gap for the solve to stop.
 """
-function get_inf_pr_orig(solver::AbstractMadNLPSolver{T}) where {T}
+get_inf_pr_orig(solver::AbstractMadNLPSolver) = norm(inf_pr_orig_entries!(solver), Inf)
+# The entries of the measure
+function inf_pr_orig_entries!(solver::AbstractMadNLPSolver, M = allcolumns(solver))
     # _w4 is scratch outside a linear solve; _w1 holds a backup during restore!
     buf = dual(get__w4(solver))
     ind_ineq = get_ind_ineq(solver)
-    copyto!(buf, get_c(solver))
-    c = view(get_c(solver), ind_ineq)
-    y = view(get_y(solver), ind_ineq)
+    c = _rows(get_c(solver), ind_ineq)
+    y = _rows(get_y(solver), ind_ineq)
     s = slack(get_x(solver))
-    view(buf, ind_ineq) .= max.(
-        bound_violation.(c .+ s, slack(get_xl(solver)), slack(get_xu(solver))),
-        abs.(y) .* abs.(c),
-    )
-    return norm(buf, Inf)
+    @masked M begin
+        buf .= get_c(solver)
+        _rows(buf, ind_ineq) .= max.(
+            bound_violation.(c .+ s, slack(get_xl(solver)), slack(get_xu(solver))),
+            abs.(y) .* abs.(c),
+        )
+    end
+    return buf
 end
+
 # The convergence test uses this measure in place of the slack residual; the filter and the
 # barrier sub-problem keep the slack residual.
 get_inf_total(solver::AbstractMadNLPSolver) = max(get_inf_pr_orig(solver), get_inf_du(solver), get_inf_compl(solver))
 
-function set_initial_rhs!(solver::AbstractMadNLPSolver{T}, kkt::AbstractKKTSystem) where T
+function set_initial_rhs!(solver::AbstractMadNLPSolver{T}, kkt::AbstractKKTSystem, M = allcolumns(solver)) where {T}
     f = primal(get_f(solver))
     zl = primal(get_zl(solver))
     zu = primal(get_zu(solver))
     px = primal(get_p(solver))
-    px .= .-f .+ zl .- zu
-    fill!(dual(get_p(solver)), zero(T))
-    fill!(dual_lb(get_p(solver)), zero(T))
-    fill!(dual_ub(get_p(solver)), zero(T))
+    @masked M px .= .-f .+ zl .- zu
+    foreach_column(fill!, M, dual(get_p(solver)), zero(T))
+    foreach_column(fill!, M, dual_lb(get_p(solver)), zero(T))
+    foreach_column(fill!, M, dual_ub(get_p(solver)), zero(T))
     return
 end
 
@@ -114,53 +124,44 @@ function print_iter(solver::MadNLPSolver; is_resto=false)
 end
 
 # Robust restoration
-function set_aug_RR!(kkt::AbstractKKTSystem, solver::AbstractMadNLPSolver, RR::RobustRestorer)
-    x = full(get_x(solver))
-    xl = full(get_xl(solver))
-    xu = full(get_xu(solver))
-    zl = full(get_zl(solver))
-    zu = full(get_zu(solver))
-    kkt.reg .= get_opt(solver).default_primal_regularization .+ RR.zeta .* RR.D_R .^ 2
-    kkt.du_diag .= .- get_opt(solver).default_dual_regularization .- RR.pp ./ RR.zp .- RR.nn ./ RR.zn
-    copyto!(kkt.l_lower, get_zl_r(solver))
-    copyto!(kkt.u_lower, get_zu_r(solver))
-    kkt.l_diag .= get_xl_r(solver) .- get_x_lr(solver)
-    kkt.u_diag .= get_x_ur(solver) .- get_xu_r(solver)
+function set_aug_RR!(kkt::AbstractKKTSystem, solver::AbstractMadNLPSolver, RR::RobustRestorer, M)
+    @masked M begin
+        kkt.reg .= get_opt(solver).default_primal_regularization .+ RR.zeta .* RR.D_R .^ 2
+        kkt.du_diag .= .- get_opt(solver).default_dual_regularization .- RR.pp ./ RR.zp .- RR.nn ./ RR.zn
+        kkt.l_diag .= get_xl_r(solver) .- get_x_lr(solver)
+        kkt.u_diag .= get_x_ur(solver) .- get_xu_r(solver)
+    end
+    foreach_column(copyto!, M, kkt.l_lower, get_zl_r(solver))
+    foreach_column(copyto!, M, kkt.u_lower, get_zu_r(solver))
 
-    set_aug_diagonal!(kkt)
+    _set_aug_diagonal!(solver, kkt, M)
     return
 end
 
-function set_aug_RR!(kkt::ScaledSparseKKTSystem, solver::AbstractMadNLPSolver, RR::RobustRestorer)
-    x = full(get_x(solver))
-    xl = full(get_xl(solver))
-    xu = full(get_xu(solver))
-    zl = full(get_zl(solver))
-    zu = full(get_zu(solver))
-    kkt.reg .= get_opt(solver).default_primal_regularization .+ RR.zeta .* RR.D_R .^ 2
-    kkt.du_diag .= .- get_opt(solver).default_dual_regularization .- RR.pp ./ RR.zp .- RR.nn ./ RR.zn
-    copyto!(kkt.l_lower, get_zl_r(solver))
-    copyto!(kkt.u_lower, get_zu_r(solver))
-    kkt.l_diag .= get_x_lr(solver) .- get_xl_r(solver)
-    kkt.u_diag .= get_xu_r(solver) .- get_x_ur(solver)
+function set_aug_RR!(kkt::ScaledSparseKKTSystem, solver::AbstractMadNLPSolver, RR::RobustRestorer, M)
+    @masked M begin
+        kkt.reg .= get_opt(solver).default_primal_regularization .+ RR.zeta .* RR.D_R .^ 2
+        kkt.du_diag .= .- get_opt(solver).default_dual_regularization .- RR.pp ./ RR.zp .- RR.nn ./ RR.zn
+        kkt.l_diag .= get_x_lr(solver) .- get_xl_r(solver)
+        kkt.u_diag .= get_xu_r(solver) .- get_x_ur(solver)
+    end
+    foreach_column(copyto!, M, kkt.l_lower, get_zl_r(solver))
+    foreach_column(copyto!, M, kkt.u_lower, get_zu_r(solver))
 
-    set_aug_diagonal!(kkt)
+    _set_aug_diagonal!(solver, kkt, M)
     return
 end
 
-function set_f_RR!(solver::AbstractMadNLPSolver, RR::RobustRestorer)
+function set_f_RR!(solver::AbstractMadNLPSolver, RR::RobustRestorer, M)
     x = full(get_x(solver))
-    RR.f_R .= RR.zeta .* RR.D_R .^ 2 .* (x .- RR.x_ref)
+    @masked M RR.f_R .= RR.zeta .* RR.D_R .^ 2 .* (x .- RR.x_ref)
     return
 end
 
 # Set RHS RR
 function set_aug_rhs_RR!(
-    solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, RR::RobustRestorer, rho,
-)
-    x = full(get_x(solver))
-    xl = full(get_xl(solver))
-    xu = full(get_xu(solver))
+        solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, RR::RobustRestorer, rho, M,
+    )
     zl = full(get_zl(solver))
     zu = full(get_zu(solver))
 
@@ -171,41 +172,46 @@ function set_aug_rhs_RR!(
 
     mu = RR.mu_R
 
-    px .= .- RR.f_R .+ zl .- zu .- get_jacl(solver)
-    py .= .- get_c(solver) .+ RR.pp .- RR.nn .+
-        (mu .- (rho .- get_y(solver)) .* RR.pp) ./ RR.zp .-
-        (mu .- (rho .+ get_y(solver)) .* RR.nn) ./ RR.zn
+    @masked M begin
+        px .= .- RR.f_R .+ zl .- zu .- get_jacl(solver)
+        py .= .- get_c(solver) .+ RR.pp .- RR.nn .+
+            (mu .- (rho .- get_y(solver)) .* RR.pp) ./ RR.zp .-
+            (mu .- (rho .+ get_y(solver)) .* RR.nn) ./ RR.zn
 
-    pzl .= (get_xl_r(solver) .- get_x_lr(solver)) .* get_zl_r(solver) .+ mu
-    pzu .= (get_xu_r(solver) .- get_x_ur(solver)) .* get_zu_r(solver) .- mu
+        pzl .= (get_xl_r(solver) .- get_x_lr(solver)) .* get_zl_r(solver) .+ mu
+        pzu .= (get_xu_r(solver) .- get_x_ur(solver)) .* get_zu_r(solver) .- mu
+    end
 
     return
 end
 
 # Set ifr
-function set_aug_rhs_ifr!(solver::AbstractMadNLPSolver{T}, kkt::AbstractKKTSystem, p0::AbstractKKTVector) where T
-    fill!(primal(p0), zero(T))
-    fill!(dual_lb(p0), zero(T))
-    fill!(dual_ub(p0), zero(T))
+function set_aug_rhs_ifr!(solver::AbstractMadNLPSolver{T}, kkt::AbstractKKTSystem, p0::AbstractKKTVector, M) where {T}
+    foreach_column(fill!, M, primal(p0), zero(T))
+    foreach_column(fill!, M, dual_lb(p0), zero(T))
+    foreach_column(fill!, M, dual_ub(p0), zero(T))
     wy = dual(p0)
-    wy .= .- get_c(solver)
+    @masked M wy .= .- get_c(solver)
     return
 end
 
-function set_g_ifr!(solver::AbstractMadNLPSolver, g::AbstractArray)
+function set_g_ifr!(solver::AbstractMadNLPSolver, g::AbstractArray, M)
     f = full(get_f(solver))
     x = full(get_x(solver))
     xl = full(get_xl(solver))
     xu = full(get_xu(solver))
-    g .= f .- get_mu(solver) ./ (x .- xl) .+ get_mu(solver) ./ (xu .- x) .+ get_jacl(solver)
+    @masked M g .= f .- solver.mu ./ (x .- xl) .+ solver.mu ./ (xu .- x) .+ get_jacl(solver)
+    return
 end
 
 # Finish RR
-function finish_aug_solve_RR!(dpp, dnn, dzp, dzn, l, dl, pp, nn, zp, zn, mu_R, rho)
-    dzp .= rho .- l .- dl .- zp
-    dzn .= rho .+ l .+ dl .- zn
-    dpp .= .- pp .+ mu_R ./zp .- (pp./zp) .* dzp
-    dnn .= .- nn .+ mu_R ./zn .- (nn./zn) .* dzn
+function finish_aug_solve_RR!(dpp, dnn, dzp, dzn, l, dl, pp, nn, zp, zn, mu_R, rho, M)
+    @masked M begin
+        dzp .= rho .- l .- dl .- zp
+        dzn .= rho .+ l .+ dl .- zn
+        dpp .= .- pp .+ mu_R ./ zp .- (pp ./ zp) .* dzp
+        dnn .= .- nn .+ mu_R ./ zn .- (nn ./ zn) .* dzn
+    end
     return
 end
 
@@ -575,8 +581,7 @@ function get_ftype(filter,theta,theta_trial,varphi,varphi_trial,switching_condit
     return " "
 end
 
-function populate_RR_nn!(nn, c, mu, rho)
-    for ii in eachindex(nn)
-        nn[ii] = (mu - rho*c[ii])/(2*rho)+ sqrt(((mu-rho*c[ii])/(2*rho))^2 + mu*c[ii]/(2*rho))
-    end
+function populate_RR_nn!(nn, c, mu, rho, M)
+    @masked M nn .= (mu .- rho .* c) ./ (2 .* rho) .+ sqrt.(((mu .- rho .* c) ./ (2 .* rho)) .^ 2 .+ mu .* c ./ (2 .* rho))
+    return
 end

@@ -352,3 +352,5 @@ compress_hessian!(kkt::AbstractKKTSystem, M) = foreach_column(compress_hessian!,
 regularize_diagonal!(kkt::AbstractKKTSystem, primal, dual, M) = foreach_column(regularize_diagonal!, M, kkt, primal, dual)
 mul_hess_blk!(wx, kkt::AbstractKKTSystem, t, M) = foreach_column(mul_hess_blk!, M, wx, kkt, t)
 set_aug_diagonal!(kkt::AbstractKKTSystem, M) = foreach_column(set_aug_diagonal!, M, kkt)
+set_aug_diagonal!(kkt::AbstractKKTSystem, reg, du, x_lr, xl_r, x_ur, xu_r, zl_r, zu_r, M) =
+    foreach_column(set_aug_diagonal!, M, kkt, reg, du, x_lr, xl_r, x_ur, xu_r, zl_r, zu_r)
