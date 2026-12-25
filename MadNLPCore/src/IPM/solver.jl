@@ -137,6 +137,7 @@ function reinitialize!(solver::AbstractMadNLPSolver{T}) where T
     foreach_column(M, variable(get_x(solver)), get_cb(solver)) do x, cb
         x .= get_x0(cb)
     end
+    MadCore.forget_errors!(get_kkt(solver).linear_solver)
 
     eval_f_wrapper!(solver, solver.obj_val, get_x(solver), M)
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver), M)
@@ -210,32 +211,13 @@ function solve!(
             sweep!(solver)
         end
     catch e
-        if e isa InvalidNumberException
-            if e.callback == :obj
-                set_status!(solver, INVALID_NUMBER_OBJECTIVE)
-            elseif e.callback == :grad
-                set_status!(solver, INVALID_NUMBER_GRADIENT)
-            elseif e.callback == :cons
-                set_status!(solver, INVALID_NUMBER_CONSTRAINTS)
-            elseif e.callback == :jac
-                set_status!(solver, INVALID_NUMBER_JACOBIAN)
-            elseif e.callback == :hess
-                set_status!(solver, INVALID_NUMBER_HESSIAN_LAGRANGIAN)
-            else
-                set_status!(solver, INVALID_NUMBER_DETECTED)
-            end
-        elseif e isa NotEnoughDegreesOfFreedomException
-            set_status!(solver, NOT_ENOUGH_DEGREES_OF_FREEDOM)
-        elseif e isa LinearSolverException
-            set_status!(solver, ERROR_IN_STEP_COMPUTATION)
-            get_opt(solver).rethrow_error && rethrow(e)
-        elseif e isa InterruptException
-            set_status!(solver, USER_REQUESTED_STOP)
-            get_opt(solver).rethrow_error && rethrow(e)
-        else
-            set_status!(solver, INTERNAL_ERROR)
-            get_opt(solver).rethrow_error && rethrow(e)
+        # An exception that gets here ends every instance still running. (In a batch of several
+        # instances, one of a model or of a linear solver ends its instance only: fail!.)
+        status = exception_status(e)
+        for b in allcolumns(solver)
+            (is_running(solver, b) || solver.status[b] == INITIAL) && (solver.status[b] = status)
         end
+        get_opt(solver).rethrow_error && !(e isa InvalidNumberException || e isa NotEnoughDegreesOfFreedomException) && rethrow(e)
     finally
         timer_flush!(get_cnt(solver).timer, get_cnt(solver))
         get_cnt(solver).total_time = _now() - get_cnt(solver).start_time
@@ -247,12 +229,42 @@ function solve!(
             (GC.enable(true); @warn(get_logger(solver),"Julia garbage collector is turned back on"))
         finalize(get_logger(solver))
 
-        update!(stats,solver)
+        update!(stats, solver)
     end
 
 
     return stats
 end
+
+function exception_status(e)
+    if e isa InvalidNumberException
+        return e.callback == :obj ? INVALID_NUMBER_OBJECTIVE :
+            e.callback == :grad ? INVALID_NUMBER_GRADIENT :
+            e.callback == :cons ? INVALID_NUMBER_CONSTRAINTS :
+            e.callback == :jac ? INVALID_NUMBER_JACOBIAN :
+            e.callback == :hess ? INVALID_NUMBER_HESSIAN_LAGRANGIAN : INVALID_NUMBER_DETECTED
+    elseif e isa NotEnoughDegreesOfFreedomException
+        return NOT_ENOUGH_DEGREES_OF_FREEDOM
+    elseif e isa LinearSolverException
+        return ERROR_IN_STEP_COMPUTATION
+    elseif e isa InterruptException
+        return USER_REQUESTED_STOP
+    end
+    return INTERNAL_ERROR
+end
+
+# The iterate and the values of the instance stay as the failure left them.
+function fail!(solver::MadNLPSolver, b, e::Exception)
+    solver.status[b] = exception_status(e)
+    solver.rescue[b] = REGULAR
+    leave!(solver, b)
+    # an objective that is not a number at the first point is not kept
+    e isa InvalidNumberException && e.callback == :obj && (solver.obj_val[b] = 0)
+    e isa InvalidNumberException ||
+        @warn(get_logger(solver), "Instance $b of the batch ends with an exception: $(sprint(showerror, e))")
+    return
+end
+fail!(v::InstanceView, b, e::Exception) = fail!(getfield(v, :solver), getfield(v, :b), e)
 
 # Instance `b` leaves the iteration of the sweep: the masks of the later steps drop it.
 function leave!(solver::AbstractMadNLPSolver, b)

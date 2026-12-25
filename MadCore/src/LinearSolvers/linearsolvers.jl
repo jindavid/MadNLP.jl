@@ -216,6 +216,7 @@ end
 inertia(ls::AbstractLinearSolver, b) = inertia(column(ls, b))
 improve!(ls::AbstractLinearSolver, b) = improve!(column(ls, b))
 member_error(::AbstractLinearSolver, b) = nothing
+forget_errors!(::AbstractLinearSolver) = nothing
 
 """
     BatchLinearSolver{T} <: AbstractLinearSolver{T}
@@ -236,6 +237,8 @@ BatchLinearSolver(members::Vector{LinearSolverBarrier{T}}) where {T} =
 nbatch(ls::BatchLinearSolver) = length(ls.members)
 column(ls::BatchLinearSolver, b) = ls.members[b]
 member_error(ls::BatchLinearSolver, b) = ls.errors[b]
+# at the start of another solve, whose first step may be a solve with the last factorization
+forget_errors!(ls::BatchLinearSolver) = fill!(ls.errors, nothing)
 
 # Call `f()` and keep its exception, but not an interrupt, as that of the instances `M`.
 function keep_error!(f, ls::BatchLinearSolver, M)
