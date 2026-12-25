@@ -1,4 +1,4 @@
-# The CUDA precompile workload covers a GPU solve with the default options: in a fresh
+# The CUDA precompile workload covers a GPU solve, or a batch, with the default options: in a fresh
 # Julia process, that compiles nothing of cuMadNLP and the packages it loads at run time, also when
 # a package loaded before them adds a `getindex` method for its own index type (as
 # ExaModels does), which invalidates code compiled for abstract arrays.
@@ -20,16 +20,17 @@ end
 
 @testset "No compilation at run time (CUDA)" begin
     for (k, prelude) in enumerate(("", "struct Index end; Base.getindex(::AbstractArray, ::Index) = nothing"))
-        compiled, probe = compiled_at_run_time(
-            """
-            using CUDA, CUDSS
-            $prelude
-            using cuMadNLP, MadNLPCore
-            madnlp(MadNLPCore.PrecompileChainModel(100, CuVector{Float64}(undef, 0)); print_level = MadNLPCore.ERROR)
-            """, r"\b(cuMadNLP|Mad(NLPCore|Core)(\w*Ext)?)\."; warm = k == 1
-        )
-        # The test problem's constructor, called from the script's top level, is not part
-        # of what the workload is for.
+        code = """
+        using CUDA, CUDSS
+        $prelude
+        using cuMadNLP, MadNLPCore
+        chain() = MadNLPCore.PrecompileChainModel(100, CuVector{Float64}(undef, 0))
+        madnlp(chain(); print_level = MadNLPCore.ERROR)
+        madnlp([chain(), chain(), chain()]; print_level = MadNLPCore.ERROR)
+        """
+        compiled, probe = compiled_at_run_time(code, r"\b(cuMadNLP|Mad(NLPCore|Core)(\w*Ext)?)\."; warm = k == 1)
+        # The test problems' constructor, called from the script's top level, and the vector of them
+        # are not part of what the workload is for.
         filter!(l -> !occursin("MadNLPCore.PrecompileChainModel{", l), compiled)
         @test probe
         isempty(compiled) || foreach(l -> println(first(l, 300)), compiled)

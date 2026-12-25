@@ -72,7 +72,7 @@ function NLPModels.hess_coord!(m::PrecompileChainModel, x::AbstractVector, y::Ab
 end
 
 """
-    _precompile_solves(like; sizes = (100, 20000), presets = (ShiftedPreset, AugmentedPreset, CondensedPreset), batches, options...)
+    _precompile_solves(like; sizes = (100, 20000), presets = (ShiftedPreset, AugmentedPreset, CondensedPreset), batches = presets[1:1], options...)
 
 Solve `PrecompileChainModel`s stored in arrays like `like` (a `Vector`, `CuVector`, ...)
 with and without a fixed variable at each of `sizes`, since large problems use different
@@ -80,14 +80,13 @@ reduction and scan kernels on a GPU, and run the restoration phases on a solved
 instance, which these problems never enter on their own. The first of `presets` (the
 caller's default) runs at every size, the others, whose barrier rules and iterative
 refinement differ, at the first size. Batches of two instances run at the first size under
-the presets `batches`, since their solver has a type of its own: by default the first of `presets` on
-the CPU, and none on a GPU, where batches do not run yet. `options` are passed to the solver (e.g.
+the presets `batches`, since their solver has a type of its own. `options` are passed to the solver (e.g.
 `linear_solver`). Models are built here so that, when this runs inside
 `@compile_workload`, the code compiled while building them is kept too.
 """
 function _precompile_solves(
         like::AbstractVector; sizes = (100, 20000), presets = (ShiftedPreset, AugmentedPreset, CondensedPreset),
-        batches = like isa Vector ? presets[1:1] : (), options...,
+        batches = presets[1:1], options...,
     )
     runs = [(preset, n, 1) for (k, preset) in enumerate(presets) for n in (k == 1 ? sizes : sizes[1:1])]
     append!(runs, [(preset, first(sizes), 2) for preset in batches])
