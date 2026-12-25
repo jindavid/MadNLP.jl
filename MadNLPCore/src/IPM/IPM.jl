@@ -241,7 +241,11 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
 
     cnt.init_time = _now() - cnt.start_time
 
-    return MadNLPSolver(
+    # Through invokelatest, the constructor is looked up for the types of the fields. Not all of them
+    # are inferred here, and a lookup for the inferred types takes up to 0.4 s, in inference and
+    # again at each load of the compiled code.
+    return Base.invokelatest(
+        MadNLPSolver,
         nlp, cb, kkt,
         ipm_opt, cnt, options.logger,
         n, m, nlb, nub,
