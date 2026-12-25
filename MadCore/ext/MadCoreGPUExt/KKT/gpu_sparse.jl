@@ -895,3 +895,16 @@ function MadCore.mul_hess_blk!(wx::GPUBatch{T}, kkt::GPUSparseKKT{T}, t::GPUBatc
     end
     return
 end
+
+function MadCore._add_jtprod!(w, kkt::GPUBatchCondensedKKT{T}, r, M) where {T}
+    jv = nonzeros(kkt.jt_csc)
+    wx = MadCore._rows(MadCore.full(w), 1:size(kkt.hess_com, 1))
+    _batch_mul!(wx, kkt.rows.jac, jv, r.data, M, one(T), one(T))
+    return
+end
+function MadCore._jprod!(y, kkt::GPUBatchCondensedKKT{T}, w, M) where {T}
+    jv = nonzeros(kkt.jt_csc)
+    wx = MadCore._rows(MadCore.full(w), 1:size(kkt.hess_com, 1))
+    _batch_mul!(y.data, kkt.rows.jac_t, jv, wx, M, one(T), zero(T))
+    return
+end

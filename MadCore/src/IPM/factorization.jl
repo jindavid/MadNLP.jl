@@ -194,49 +194,77 @@ function solve_kkt!(
 end
 
 
-function solve_kkt!(kkt::SparseCondensedKKTSystem{T}, w::AbstractKKTVector) where {T}
+function solve_kkt!(kkt::SparseCondensedKKTSystem, w::AbstractKKTVector)
+    condense_rhs!(kkt, w)
+    solve_linear_system!(kkt.linear_solver, _madnlp_unsafe_wrap(full(w), size(kkt.hess_com, 1)))
+    expand_solution!(kkt, w)
+    return w
+end
+
+# The products with the Jacobian: wx ← wx + Jᵀr and y ← J wx, wx the primal block of `w`
+_add_jtprod!(w, kkt::SparseCondensedKKTSystem{T}, r) where {T} =
+    mul!(view(full(w), 1:size(kkt.hess_com, 1)), kkt.jt_csc, r, one(T), one(T))
+_jprod!(y, kkt::SparseCondensedKKTSystem, w) = mul!(y, kkt.jt_csc', view(full(w), 1:size(kkt.hess_com, 1)))
+_add_jtprod!(w, kkt, r, M) = foreach_column(_add_jtprod!, M, w, kkt, r)
+_jprod!(y, kkt, w, M) = foreach_column(_jprod!, M, y, kkt, w)
+
+# The right-hand side of the condensed system, in the primal block of `w`: the reduced right-hand
+# side, with the condensed rows added.
+function condense_rhs!(kkt::SparseCondensedKKTSystem, w::AbstractKKTVector, M = allcolumns(kkt))
 
     (n, m) = size(kkt.jt_csc)
     ns = length(kkt.ind_ineq)
 
     # Decompose buffers
-    wx = _madnlp_unsafe_wrap(full(w), n)
-    ws = view(full(w), (n + 1):(n + ns))
-    wz = view(full(w), (n + ns + 1):(n + ns + m))
-    Σs = view(kkt.pr_diag, (n + 1):(n + ns))
+    ws = _rows(full(w), (n + 1):(n + ns))
+    wz = _rows(full(w), (n + ns + 1):(n + ns + m))
+    Σs = _rows(kkt.pr_diag, (n + 1):(n + ns))
 
-    reduce_rhs!(kkt, w)
+    reduce_rhs!(kkt, w, M)
 
     if ns == m
-        kkt.buffer .= kkt.diag_buffer .* (wz .+ ws ./ Σs)
-
-        mul!(wx, kkt.jt_csc, kkt.buffer, one(T), one(T))
-        solve_linear_system!(kkt.linear_solver, wx)
-
-        mul!(kkt.buffer2, kkt.jt_csc', wx) # TODO: investigate why directly using wz here is causing an error
-
-        wz .= .- kkt.buffer .+ kkt.diag_buffer .* kkt.buffer2
-        ws .= (ws .+ wz) ./ Σs
-
-        finish_aug_solve!(kkt, w)
-        return w
+        @masked M kkt.buffer .= kkt.diag_buffer .* (wz .+ ws ./ Σs)
+        _add_jtprod!(w, kkt, kkt.buffer, M)
+        return
     end
 
     # folded right-hand side r = wz + ws / Σs of an inequality row, wz of an equality row; the
     # condensed rows add Jᵀ D r to the primal block
-    kkt.buffer .= wz
-    view(kkt.buffer, kkt.ind_ineq) .+= ws ./ Σs
-    kkt.buffer3 .= kkt.diag_buffer .* kkt.buffer
-    mul!(wx, kkt.jt_csc, kkt.buffer3, one(T), one(T))
-    solve_linear_system!(kkt.linear_solver, wx)
+    @masked M begin
+        kkt.buffer .= wz
+        _rows(kkt.buffer, kkt.ind_ineq) .+= ws ./ Σs
+        kkt.buffer3 .= kkt.diag_buffer .* kkt.buffer
+    end
+    _add_jtprod!(w, kkt, kkt.buffer3, M)
+    return
+end
+
+# The solution of the KKT system in `w`, from the solution of the condensed system in its primal block
+function expand_solution!(kkt::SparseCondensedKKTSystem, w::AbstractKKTVector, M = allcolumns(kkt))
+
+    (n, m) = size(kkt.jt_csc)
+    ns = length(kkt.ind_ineq)
+
+    ws = _rows(full(w), (n + 1):(n + ns))
+    wz = _rows(full(w), (n + ns + 1):(n + ns + m))
+    Σs = _rows(kkt.pr_diag, (n + 1):(n + ns))
 
     # the multipliers of the condensed rows, then the slacks
-    mul!(kkt.buffer2, kkt.jt_csc', wx)
-    wz .= kkt.diag_buffer .* (kkt.buffer2 .- kkt.buffer)
-    ws .= (ws .+ view(wz, kkt.ind_ineq)) ./ Σs
+    _jprod!(kkt.buffer2, kkt, w, M) # TODO: investigate why directly using wz here is causing an error
+    if ns == m
+        @masked M begin
+            wz .= .- kkt.buffer .+ kkt.diag_buffer .* kkt.buffer2
+            ws .= (ws .+ wz) ./ Σs
+        end
+    else
+        @masked M begin
+            wz .= kkt.diag_buffer .* (kkt.buffer2 .- kkt.buffer)
+            ws .= (ws .+ _rows(wz, kkt.ind_ineq)) ./ Σs
+        end
+    end
 
-    finish_aug_solve!(kkt, w)
-    return w
+    finish_aug_solve!(kkt, w, M)
+    return
 end
 
 function solve_kkt!(
