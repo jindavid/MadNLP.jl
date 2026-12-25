@@ -262,12 +262,19 @@ is_async(ls::BatchLinearSolver) = is_async(first(ls.members))
 abstract type AbstractIterator{T} end
 
 """
-    solve_refine!(x::VT, ::AbstractIterator, b::VT, w::VT) where {VT <: AbstractKKTVector}
+    solve_refine!(x::VT, ::AbstractIterator, b::VT, w::VT; max_iter_factor = 1) where {VT <: AbstractKKTVector}
+    solve_refine!(x::VT, ::AbstractIterator, b::VT, w::VT, M; max_iter_factor = 1) where {VT <: AbstractKKTVector}
 
 Solve the linear system ``Ax = b`` using iterative
 refinement. The object `AbstractIterator` stores an instance
 of a [`AbstractLinearSolver`](@ref) for the backsolve
-operations.
+operations. Return whether the solve succeeded. The iterator multiplies the largest number of its
+refinement steps by `max_iter_factor`, and sets the number of steps in the field `ir` of the
+`MadNLPCounters` with which it is built.
+
+The method with a mask `M` solves the systems of these instances of a batch and returns a vector with
+whether the solve of each instance succeeded; `max_iter_factor` is a number, or a `BatchVector` with a
+number per instance. An iterator that has only the first method refines the solves of one problem.
 
 ### Notes
 This function assumes the matrix stored in the linear solver
@@ -297,9 +304,21 @@ LinearSolverException=Union{SymbolicException,FactorizationException,SolveExcept
 include("backsolve.jl")
 include("gmres.jl")
 
-# For a batch of one, the result of the refinement is whether its solve succeeded.
-solve_refine!(x::VT, iterator::KrylovIterator, b::VT, w::VT; max_iter_factor = 1) where {VT} =
+# The iterators that refine the solves of a batch. For a batch of one, the result is whether its solve succeeded.
+const BatchIterator = Union{RichardsonIterator, KrylovIterator}
+solve_refine!(x::VT, iterator::BatchIterator, b::VT, w::VT; max_iter_factor = 1) where {VT} =
     only(solve_refine!(x, iterator, b, w, allcolumns(x); max_iter_factor))
+
+# The flags of `B` instances for the refined solves of a solver: whether the last solve succeeded, and
+# whether it is tried again
+refinement_flags(iterator::BatchIterator, B) = (iterator.solved, iterator.retry)
+refinement_flags(::AbstractIterator, B) = (BatchVector(fill(false, B)), Mask(B))
+
+# An iterator with the method for one system only refines the solves of one instance.
+function solve_refine!(x::VT, iterator::AbstractIterator, b::VT, w::VT, M; max_iter_factor = 1) where {VT}
+    nbatch(x) == 1 || throw(ArgumentError("$(nameof(typeof(iterator))) refines the solve of one instance. For a batch, it needs a method `solve_refine!(x, iterator, b, w, M)`"))
+    return BatchVector([solve_refine!(column(x, 1), iterator, column(b, 1), column(w, 1); max_iter_factor = column(max_iter_factor, 1))])
+end
 
 #=
     DEFAULT SOLVERS

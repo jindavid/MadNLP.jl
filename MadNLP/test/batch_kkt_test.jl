@@ -80,7 +80,7 @@ same_bits(u, v) = reinterpret(UInt64, MadNLP.full(u)) == reinterpret(UInt64, Mad
     @test all(b -> same_bits(MC.column(w, b), ws[b]), 1:B)
 
     # the refined solves
-    for Iterator in (MadNLP.KrylovIterator,)
+    for Iterator in (MadNLP.RichardsonIterator, MadNLP.KrylovIterator)
         icnt = counters(B)
         solved = MC.solve_refine!(w, Iterator(batched; cnt = icnt[1], icnt), p, copy(p), M)
         for b in M
@@ -94,6 +94,7 @@ end
 
 # The refinements of a batch whose instances behave differently: each runs as the refinement of its KKT system alone.
 @testset "Refinements of different lengths, $(nameof(Iterator)), $options" for (Iterator, options) in (
+        (MadNLP.RichardsonIterator, (;)),
         (MadNLP.KrylovIterator, (; krylov_memory = 2)), # runs of more than two steps allocate more vectors
         (MadNLP.KrylovIterator, (; krylov_memory = 2, krylov_flexible = true)),
     )

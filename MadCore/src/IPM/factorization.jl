@@ -1,15 +1,46 @@
-function solve_refine_wrapper!(d, solver, p, w; max_iter_factor::Integer = 1)
+"""
+    solve_refine_wrapper!(d, solver, p, w, M; max_iter_factor = 1)
+
+Solve the KKT systems of the instances of the mask `M` with iterative refinement, from the
+right-hand side `p` into `d`, with `w` a work vector. Return whether the solve of each instance
+succeeded. A failed solve is tried again if the linear solver can improve the factorization. The
+limit of refinement steps is multiplied by `max_iter_factor`, a number or a number per instance.
+"""
+function solve_refine_wrapper!(d, solver, p, w, M; max_iter_factor = 1)
+    iterator = get_iterator(solver)
+    solved, retry = refinement_flags(iterator, nbatch(solver))
+    isempty(M) && return solved
     cnt = get_cnt(solver)
-    # solve_refine! resets cnt.ir, so backsolves are added after each attempt
+    ls = get_kkt(solver).linear_solver
+    # solve_refine! resets the refinement counter `ir` of an instance, so its backsolves are
+    # added after each attempt
     @timed_region cnt :linear_solver_time @timed_region cnt :solve_time begin
-        result = solve_refine!(d, get_iterator(solver), p, w; max_iter_factor)
-        cnt.backsolve_cnt += cnt.ir
-        if !result && improve!(get_kkt(solver).linear_solver)
-            result = solve_refine!(d, get_iterator(solver), p, w; max_iter_factor)
-            cnt.backsolve_cnt += cnt.ir
+        solved = solve_refine!(d, iterator, p, w, M; max_iter_factor)
+        _count_backsolves!(solver, M)
+        empty!(retry)
+        for b in M
+            !solved[b] && member_error(ls, b) === nothing && improve!(ls, b) && push!(retry, b)
+        end
+        if any(retry)
+            retried = solve_refine!(d, iterator, p, w, retry; max_iter_factor)
+            for b in retry
+                solved[b] = retried[b]
+            end
+            _count_backsolves!(solver, retry)
         end
     end
-    return result
+    _check_linear_solver!(solver, M)
+    return solved
+end
+solve_refine_wrapper!(d, solver, p, w; max_iter_factor = 1) =
+    only(solve_refine_wrapper!(d, solver, p, w, allcolumns(solver); max_iter_factor))
+
+function _count_backsolves!(solver, M)
+    for b in M
+        cnt = get_cnt(solver, b)
+        cnt.backsolve_cnt += cnt.ir
+    end
+    return
 end
 
 # An instance of a batch whose linear solver threw an exception ends with it.

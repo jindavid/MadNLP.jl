@@ -9,77 +9,96 @@ end
 Base.convert(::Type{RichardsonOptions{T}}, opt::RichardsonOptions) where {T} =
     RichardsonOptions{T}(opt.richardson_max_iter, opt.richardson_tol, opt.richardson_acceptable_tol)
 
-struct RichardsonIterator{T, KKT <: AbstractKKTSystem{T}} <: AbstractIterator{T}
+struct RichardsonIterator{T, KKT <: AbstractKKTSystem{T}, MK <: Mask} <: AbstractIterator{T}
     kkt::KKT
     opt::RichardsonOptions{T}
     cnt::MadNLPCounters
+    icnt::BatchVector{MadNLPCounters} # the counters of each instance
     logger::MadNLPLogger
+    # the residual ratios, the norms of the right-hand sides, the residuals and the solutions, and
+    # whether the solves succeeded
+    residual_ratio::BatchVector{T}
+    norm_b::BatchVector{T}
+    norm_w::BatchVector{T}
+    norm_x::BatchVector{T}
+    solved::BatchVector{Bool}
+    refining::MK # the instances whose refinement goes on
+    retry::MK # the instances whose solve is tried again (solve_refine_wrapper!)
 end
 
 function RichardsonIterator(
-    kkt::AbstractKKTSystem{T};
-    opt = default_options(RichardsonIterator, sqrt(eps(T))),
-    logger = MadNLPLogger(),
-    cnt = MadNLPCounters()
-) where {T}
-    return RichardsonIterator{T, typeof(kkt)}(
-        kkt, opt, cnt, logger
+        kkt::AbstractKKTSystem{T};
+        opt = default_options(RichardsonIterator, sqrt(eps(T))),
+        logger = MadNLPLogger(),
+        cnt = MadNLPCounters(),
+        icnt = BatchVector([cnt]),
+    ) where {T}
+    B = nbatch(kkt)
+    refining, retry = Mask(B), Mask(B)
+    return RichardsonIterator{T, typeof(kkt), typeof(refining)}(
+        kkt, opt, cnt, icnt, logger, BatchVector{T}(B), BatchVector{T}(B), BatchVector{T}(B), BatchVector{T}(B),
+        BatchVector{Bool}(B), refining, retry,
     )
 end
 
 default_options(::Type{RichardsonIterator}, tol) = RichardsonOptions(richardson_tol=tol^(5/4), richardson_acceptable_tol=tol^(5/8))
 
+# The refinements of the instances of the mask `M`, in rounds over those that go on. Returns whether
+# the solve of each instance succeeded.
 function solve_refine!(
-    x::VT,
-    iterator::R,
-    b::VT,
-    w::VT;
-    max_iter_factor::Integer = 1,   # times richardson_max_iter (a retried factorization of the condensed system)
+        x::VT,
+        iterator::R,
+        b::VT,
+        w::VT,
+        M;
+        max_iter_factor = 1,   # times richardson_max_iter (a retried factorization of the condensed system)
     ) where {T, VT, R <: RichardsonIterator{T}}
     @debug(iterator.logger, "Iterative solver initiated")
 
-    norm_b = norm(full(b), Inf)
-    residual_ratio = zero(T)
-
-    fill!(full(x), zero(T))
+    residual_ratio, norm_b, norm_w, norm_x = iterator.residual_ratio, iterator.norm_b, iterator.norm_w, iterator.norm_x
+    colmap!(norm_b, norm, M, full(b), Inf)
+    foreach_column(fill!, M, full(x), zero(T))
     # a zero right-hand side takes no backsolve
-    iterator.cnt.ir = 0
+    refining = empty!(iterator.refining)
+    for i in M
+        residual_ratio[i] = zero(T)
+        iterator.icnt[i].ir = 0
+        iszero(norm_b[i]) || push!(refining, i)
+    end
+    foreach_column(copyto!, refining, full(w), full(b))
 
-    if norm_b != zero(T)
-        copyto!(full(w), full(b))
+    while any(refining)
+        solve_kkt!(iterator.kkt, w, refining)
+        foreach_column(axpy!, refining, one(T), full(w), full(x))
+        foreach_column(copyto!, refining, full(w), full(b))
 
-        while true
-            solve_kkt!(iterator.kkt, w)
-            axpy!(one(T), full(w), full(x))
-            copyto!(full(w), full(b))
+        @timed_region iterator.cnt :kkt_mul_time mul!(w, iterator.kkt, x, -one(T), one(T), refining)
 
-            @timed_region iterator.cnt :kkt_mul_time mul!(w, iterator.kkt, x, -one(T), one(T))
-            iterator.cnt.kkt_mul_cnt += 1
-
-            norm_w = norm(full(w), Inf)
-            norm_x = norm(full(x), Inf)
-            residual_ratio = norm_w / (min(norm_x, 1e6 * norm_b) + norm_b)
-
-            if mod(iterator.cnt.ir, 10)==0
+        colmaps!(refining, (norm_w, norm, full(w), Inf), (norm_x, norm, full(x), Inf))
+        for i in refining
+            cnt = iterator.icnt[i]
+            cnt.kkt_mul_cnt += 1
+            residual_ratio[i] = norm_w[i] / (min(norm_x[i], 1.0e6 * norm_b[i]) + norm_b[i])
+            if mod(cnt.ir, 10) == 0
                 @debug(iterator.logger,"iterator.cnt.ir ||res||")
             end
-            @debug(iterator.logger, @sprintf("%4i %6.2e", iterator.cnt.ir, residual_ratio))
-            iterator.cnt.ir += 1
-
-            if (iterator.cnt.ir >= max_iter_factor * iterator.opt.richardson_max_iter) || (residual_ratio < iterator.opt.richardson_tol)
-                break
+            @debug(iterator.logger, @sprintf("%4i %6.2e", cnt.ir, residual_ratio[i]))
+            cnt.ir += 1
+            if (cnt.ir >= column(max_iter_factor, i) * iterator.opt.richardson_max_iter) || residual_ratio[i] < iterator.opt.richardson_tol
+                drop!(refining, i)
             end
         end
     end
 
-    @debug(
-        iterator.logger,
-        @sprintf(
-            "Iterative solver terminated with %4i refinement steps and residual = %6.2e",
-            iterator.cnt.ir, residual_ratio
-        ),
-    )
-
-    return residual_ratio < iterator.opt.richardson_acceptable_tol
+    for i in M
+        @debug(
+            iterator.logger,
+            @sprintf(
+                "Iterative solver terminated with %4i refinement steps and residual = %6.2e",
+                iterator.icnt[i].ir, residual_ratio[i]
+            ),
+        )
+        iterator.solved[i] = residual_ratio[i] < iterator.opt.richardson_acceptable_tol
+    end
+    return iterator.solved
 end
-
