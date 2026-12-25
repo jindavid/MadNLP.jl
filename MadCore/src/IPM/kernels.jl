@@ -40,7 +40,7 @@ end
 
 
 # Set RHS
-function set_aug_rhs!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, c::AbstractVector, mu)
+function set_aug_rhs!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, c::AbstractVecOrMat, mu, M = allcolumns(solver))
     px = primal(get_p(solver))
     x = primal(get_x(solver))
     f = primal(get_f(solver))
@@ -52,10 +52,12 @@ function set_aug_rhs!(solver::AbstractMadNLPSolver, kkt::AbstractKKTSystem, c::A
     pzl = dual_lb(get_p(solver))
     pzu = dual_ub(get_p(solver))
 
-    px .= .-f .+ zl .- zu .- get_jacl(solver)
-    py .= .-c
-    pzl .= (get_xl_r(solver) .- get_x_lr(solver)) .* get_zl_r(solver) .+ mu
-    pzu .= (get_xu_r(solver) .- get_x_ur(solver)) .* get_zu_r(solver) .- mu
+    @masked M begin
+        px .= .-f .+ zl .- zu .- get_jacl(solver)
+        py .= .-c
+        pzl .= (get_xl_r(solver) .- get_x_lr(solver)) .* get_zl_r(solver) .+ mu
+        pzu .= (get_xu_r(solver) .- get_x_ur(solver)) .* get_zu_r(solver) .- mu
+    end
     return
 end
 
@@ -246,22 +248,19 @@ function initialize_variables!(x, xl, xu, bound_push, bound_fac)
 end
 
 function adjust_boundary!(
-    x_lr::AbstractVector{T},
-    xl_r::AbstractVector{T},
-    x_ur::AbstractVector{T},
-    xu_r::AbstractVector{T},
-    mu,
-) where T
-    c1 = eps(T)*mu
+        x_lr::AbstractVecOrMat{T},
+        xl_r::AbstractVecOrMat{T},
+        x_ur::AbstractVecOrMat{T},
+        xu_r::AbstractVecOrMat{T},
+        mu,
+        M = allcolumns(x_lr),
+    ) where {T}
     c2 = eps(T)^T(3 / 4)
-    map!(
-        (x_lr, xl_r) -> (x_lr-xl_r < c1) ? (xl_r - c2*max(1,abs(x_lr))) : xl_r,
-        xl_r, x_lr, xl_r
-    )
-    map!(
-        (xu_r, x_ur) -> (xu_r-x_ur < c1) ? (xu_r + c2*max(1,abs(x_ur))) : xu_r,
-        xu_r, xu_r, x_ur
-    )
+    @masked M begin
+        xl_r .= ifelse.(x_lr .- xl_r .< eps(T) .* mu, xl_r .- c2 .* max.(1, abs.(x_lr)), xl_r)
+        xu_r .= ifelse.(xu_r .- x_ur .< eps(T) .* mu, xu_r .+ c2 .* max.(1, abs.(x_ur)), xu_r)
+    end
+    return
 end
 
 # Utility functions
@@ -298,36 +297,33 @@ end
 @inline get_tau(mu, tau_min) = max(tau_min, 1-mu)
 
 function reset_bound_dual!(
-    z::AbstractVector{T},
-    x::AbstractVector{T},
-    mu,
-    kappa_sigma,
-) where T
-    map!(
-        (z, x) -> max(min(z, (kappa_sigma*mu)/x), (mu/kappa_sigma)/x),
-        z, z, x
-    )
+        z::AbstractVecOrMat{T},
+        x::AbstractVecOrMat{T},
+        mu,
+        kappa_sigma,
+        M::Union{Mask, Base.OneTo} = allcolumns(z),
+    ) where {T}
+    @masked M z .= max.(min.(z, (kappa_sigma .* mu) ./ x), (mu ./ kappa_sigma) ./ x)
     return
 end
 
 function reset_bound_dual!(
-    z::AbstractVector{T},
-    x1::AbstractVector{T},
-    x2::AbstractVector{T},
-    mu,
-    kappa_sigma,
-) where T
-    map!(
-        (z,x1,x2) -> max(min(z, (kappa_sigma*mu)/(x1-x2)), (mu/kappa_sigma)/(x1-x2)),
-        z,z,x1,x2
-    )
+        z::AbstractVecOrMat{T},
+        x1::AbstractVecOrMat{T},
+        x2::AbstractVecOrMat{T},
+        mu,
+        kappa_sigma::Real,
+        M = allcolumns(z),
+    ) where {T}
+    @masked M z .= max.(min.(z, (kappa_sigma .* mu) ./ (x1 .- x2)), (mu ./ kappa_sigma) ./ (x1 .- x2))
     return
 end
 
 
-function dual_inf_perturbation!(px, ind_llb, ind_uub, mu, kappa_d)
-    @views begin
-        px[ind_llb] .-= mu*kappa_d
-        px[ind_uub] .+= mu*kappa_d
+function dual_inf_perturbation!(px, ind_llb, ind_uub, mu, kappa_d, M = allcolumns(px))
+    @masked M begin
+        _rows(px, ind_llb) .-= mu .* kappa_d
+        _rows(px, ind_uub) .+= mu .* kappa_d
     end
+    return
 end

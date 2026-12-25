@@ -42,3 +42,6 @@ function get_iterator end
 # Computed quantities
 # TODO(@anton) I now think these would be useful to have, but which quantities are wrapped this way is a good question
 get_inf_compl(solver::AbstractMadNLPSolver{T}, sc::T; mu=get_mu(solver)) where {T} = get_inf_compl(get_x_lr(solver),get_xl_r(solver),get_zl_r(solver),get_xu_r(solver),get_x_ur(solver),get_zu_r(solver), mu, sc)
+
+# The number of instances: the columns of the iterate
+nbatch(solver::AbstractMadNLPSolver) = nbatch(get_x(solver))

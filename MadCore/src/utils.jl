@@ -313,8 +313,9 @@ Results are returned inside a named-tuple.
 """
 function timing_callbacks(ips; ntrials=10)
     t_f, t_c, t_g, t_j, t_h = (0.0, 0.0, 0.0, 0.0, 0.0)
+    obj = zeros(eltype(full(get_x(ips))), nbatch(ips))
     for _ in 1:ntrials
-        t_f += @elapsed eval_f_wrapper(ips, get_x(ips))
+        t_f += @elapsed eval_f_wrapper!(ips, obj, get_x(ips))
         t_c += @elapsed eval_cons_wrapper!(ips, get_c(ips), get_x(ips))
         t_g += @elapsed eval_grad_f_wrapper!(ips, get_f(ips),get_x(ips))
         t_j += @elapsed eval_jac_wrapper!(ips, get_kkt(ips), get_x(ips))
@@ -339,9 +340,9 @@ Results are returned inside a named-tuple.
 function timing_linear_solver(ips; ntrials=10)
     t_build, t_factorize, t_backsolve = (0.0, 0.0, 0.0)
     for _ in 1:ntrials
-        t_build     += @elapsed build_kkt!(get_kkt(ips))
-        t_factorize += @elapsed factorize_kkt!(get_kkt(ips))
-        t_backsolve += @elapsed solve_kkt!(get_kkt(ips), get_d(ips))
+        t_build += @elapsed build_kkt!(get_kkt(ips), allcolumns(ips))
+        t_factorize += @elapsed factorize!(get_kkt(ips).linear_solver, allcolumns(ips))
+        t_backsolve += @elapsed solve_kkt!(get_kkt(ips), get_d(ips), allcolumns(ips))
     end
     return (
         time_build_kkt = t_build / ntrials,
