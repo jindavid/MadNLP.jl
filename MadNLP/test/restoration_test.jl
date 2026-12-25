@@ -40,3 +40,24 @@ end
     MadNLP.return_to_regular!(solver)
     @test all(iszero, MadNLP.get_y(solver))
 end
+
+@testset "A sweep is one iteration of the regular, the soft or the robust phase" begin
+    # lootsma enters the soft restoration phase, which falls back to the robust one (see above)
+    qf = MadNLP.QualityFunctionUpdate{Float64}(sigma_max = 2.0, sigma_min = 0.1, mu_min = 1.0e-11)
+    opts = (;
+        preset = MadNLP.ShiftedPreset, linear_solver = MadNLP.LapackCPUSolver,
+        lapack_algorithm = MadNLP.LU, barrier = qf, print_level = MadNLP.ERROR,
+    )
+    solver = MadNLPSolver(lootsma_resto_model(); opts...)
+    MadNLP.initialize!(solver)
+    phases = Set{MadNLP.Status}()
+    one_step = true
+    while MadNLP.get_status(solver) >= MadNLP.REGULAR
+        k = solver.cnt.k
+        push!(phases, MadNLP.get_status(solver))
+        MadNLP.sweep!(solver)
+        one_step &= solver.cnt.k <= k + 1
+    end
+    @test one_step
+    @test phases == Set((MadNLP.REGULAR, MadNLP.RESTORE, MadNLP.ROBUST))
+end
