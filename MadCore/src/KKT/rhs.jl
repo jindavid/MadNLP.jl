@@ -2,7 +2,8 @@
 """
     AbstractKKTVector{T, VT}
 
-Supertype for KKT's right-hand-side vectors ``(x, s, y, z, ν, w)``.
+Supertype for KKT's right-hand-side vectors ``(x, s, y, z, ν, w)``. The vector of a batch has blocks
+with a column per instance, `VT` a `BatchMatrix`, and `column(X, b)` is the vector of instance `b`.
 """
 abstract type AbstractKKTVector{T, VT} end
 
@@ -77,32 +78,50 @@ function axpy!(a::Number, X::AbstractKKTVector, Y::AbstractKKTVector)
     axpy!(a, full(X), full(Y))
 end
 
+nbatch(X::AbstractKKTVector) = nbatch(full(X))
+column(X::AbstractKKTVector, b) = X.cols === nothing ? X : X.cols[b]
+# The values of a KKT vector, those of a batch as an array of the type of their blocks
+_as_block(values) = values
+_as_block(values::BatchMatrix{T, <:AbstractMatrix}) where {T} = _madnlp_unsafe_wrap(values, size(values, 1))
+# The KKT vectors of the instances of a batch, from its blocks
+_instances(::Type{V}, blocks) where {V} = [V(map(A -> column(A, b), blocks)...) for b in allcolumns(first(blocks))]
+
 #=
     UnreducedKKTVector
 =#
 
 """
-    UnreducedKKTVector{T, VT<:AbstractVector{T}} <: AbstractKKTVector{T, VT}
+    UnreducedKKTVector{T, VT<:AbstractVecOrMat{T}} <: AbstractKKTVector{T, VT}
 
 Full KKT vector ``(x, s, y, z, ν, w)``, associated to a [`AbstractUnreducedKKTSystem`](@ref).
 
 """
-struct UnreducedKKTVector{T, VT<:AbstractVector{T}, VI} <: AbstractKKTVector{T, VT}
+struct UnreducedKKTVector{T, VT <: AbstractVecOrMat{T}, VS, C} <: AbstractKKTVector{T, VT}
     values::VT
     x::VT  # unsafe view
     xp::VT # unsafe view
-    xp_lr::SubVector{T, VT, VI}
-    xp_ur::SubVector{T, VT, VI}
+    xp_lr::VS # SubVector
+    xp_ur::VS
     xl::VT # unsafe view
     xzl::VT # unsafe view
     xzu::VT # unsafe view
+    cols::C # the vectors of the instances of a batch; `nothing` for one vector
 end
+
+UnreducedKKTVector(blocks::Vararg{AbstractVector, 8}) = UnreducedKKTVector(blocks..., nothing)
+UnreducedKKTVector(blocks::Vararg{BatchMatrix, 8}) = UnreducedKKTVector(blocks..., _instances(UnreducedKKTVector, blocks))
 
 function UnreducedKKTVector(
     ::Type{VT}, n::Int, m::Int, nlb::Int, nub::Int, ind_lb, ind_ub
 ) where {T, VT <: AbstractVector{T}}
     values = VT(undef,n+m+nlb+nub)
     fill!(values, zero(T))
+    return UnreducedKKTVector(values, n, m, nlb, nub, ind_lb, ind_ub)
+end
+
+# The KKT vector whose values are `values`: a vector, or for a batch a `BatchMatrix`
+function UnreducedKKTVector(values::AbstractVecOrMat, n::Int, m::Int, nlb::Int, nub::Int, ind_lb, ind_ub)
+    values = _as_block(values)
     # Wrap directly array x to avoid dealing with views
     x = _madnlp_unsafe_wrap(values, n + m) # Primal-Dual
     xp = _madnlp_unsafe_wrap(values, n) # Primal
@@ -110,36 +129,35 @@ function UnreducedKKTVector(
     xzl = _madnlp_unsafe_wrap(values, nlb, n + m + 1) # Lower bound
     xzu = _madnlp_unsafe_wrap(values, nub, n + m + nlb + 1) # Upper bound
 
-    xp_lr = view(xp, ind_lb)
-    xp_ur = view(xp, ind_ub)
+    columns = xp isa BatchMatrix ? (:,) : ()
+    xp_lr = view(xp, ind_lb, columns...)
+    xp_ur = view(xp, ind_ub, columns...)
 
     return UnreducedKKTVector(values, x, xp, xp_lr, xp_ur, xl, xzl, xzu)
 end
 
-function UnreducedKKTVector(kkt::AbstractKKTSystem{T, VT}) where {T, VT}
+function UnreducedKKTVector(kkt::AbstractKKTSystem{T, VT}, values = VT) where {T, VT}
     return UnreducedKKTVector(
-        VT,
-        length(kkt.pr_diag),
-        length(kkt.du_diag),
-        length(kkt.l_diag),
-        length(kkt.u_diag),
+        values,
+        size(kkt.pr_diag, 1),
+        size(kkt.du_diag, 1),
+        size(kkt.l_diag, 1),
+        size(kkt.u_diag, 1),
         kkt.ind_lb,
         kkt.ind_ub,
     )
 end
 
-function Base.copy(rhs::UnreducedKKTVector{T, VT}) where {T, VT}
-    new_rhs = UnreducedKKTVector(
-        VT,
-        length(rhs.xp),
-        length(rhs.xl),
-        length(rhs.xzl),
-        length(rhs.xzu),
-        rhs.xp_lr.indices[1],
-        rhs.xp_ur.indices[1],
+function Base.copy(rhs::UnreducedKKTVector)
+    return UnreducedKKTVector(
+        copy(full(rhs)),
+        size(rhs.xp, 1),
+        size(rhs.xl, 1),
+        size(rhs.xzl, 1),
+        size(rhs.xzu, 1),
+        parentindices(column(rhs.xp_lr, 1))[1],
+        parentindices(column(rhs.xp_ur, 1))[1],
     )
-    copyto!(full(new_rhs), full(rhs))
-    return new_rhs
 end
 
 full(rhs::UnreducedKKTVector) = rhs.values
@@ -151,26 +169,37 @@ dual_ub(rhs::UnreducedKKTVector) = rhs.xzu
 
 
 """
-    PrimalVector{T, VT<:AbstractVector{T}} <: AbstractKKTVector{T, VT}
+    PrimalVector{T, VT<:AbstractVecOrMat{T}} <: AbstractKKTVector{T, VT}
 
 Primal vector ``(x, s)``.
 
 """
-struct PrimalVector{T, VT<:AbstractVector{T}, VI} <: AbstractKKTVector{T, VT}
+struct PrimalVector{T, VT <: AbstractVecOrMat{T}, VS, C} <: AbstractKKTVector{T, VT}
     values::VT
-    values_lr::SubVector{T, VT, VI}
-    values_ur::SubVector{T, VT, VI}
+    values_lr::VS # SubVector
+    values_ur::VS
     x::VT  # unsafe view
     s::VT # unsafe view
+    cols::C # the vectors of the instances of a batch; `nothing` for one vector
 end
+
+PrimalVector(blocks::Vararg{AbstractVector, 5}) = PrimalVector(blocks..., nothing)
+PrimalVector(blocks::Vararg{BatchMatrix, 5}) = PrimalVector(blocks..., _instances(PrimalVector, blocks))
 
 function PrimalVector(::Type{VT}, nx::Int, ns::Int, ind_lb, ind_ub) where {T, VT <: AbstractVector{T}}
     values = VT(undef, nx+ns)
     fill!(values, zero(T))
+    return PrimalVector(values, nx, ns, ind_lb, ind_ub)
+end
+
+# The primal vector whose values are `values`: a vector, or for a batch a `BatchMatrix`
+function PrimalVector(values::AbstractVecOrMat, nx::Int, ns::Int, ind_lb, ind_ub)
+    values = _as_block(values)
     x = _madnlp_unsafe_wrap(values, nx)
     s = _madnlp_unsafe_wrap(values, ns, nx + 1)
-    values_lr = view(values, ind_lb)
-    values_ur = view(values, ind_ub)
+    columns = values isa BatchMatrix ? (:,) : ()
+    values_lr = view(values, ind_lb, columns...)
+    values_ur = view(values, ind_ub, columns...)
 
     return PrimalVector(
         values, values_lr, values_ur, x, s,
