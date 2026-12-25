@@ -147,6 +147,28 @@ end
     end
 end
 
+# An iterator of another package, with the method of `solve_refine!` for one system only: a solve without refinement
+struct PlainSolve{T, KKT <: MadNLP.AbstractKKTSystem{T}} <: MadNLP.AbstractIterator{T}
+    kkt::KKT
+    cnt::MadNLP.MadNLPCounters
+end
+PlainSolve(kkt::MadNLP.AbstractKKTSystem{T}; opt, cnt, logger) where {T} = PlainSolve{T, typeof(kkt)}(kkt, cnt)
+MadNLP.default_options(::Type{PlainSolve}, tol) = MadNLP.default_options(MadNLP.RichardsonIterator, tol)
+function MadNLP.solve_refine!(x::VT, iterator::PlainSolve, b::VT, w::VT; max_iter_factor = 1) where {VT <: MadNLP.AbstractKKTVector}
+    copyto!(MadNLP.full(x), MadNLP.full(b))
+    MadNLP.solve_kkt!(iterator.kkt, x)
+    iterator.cnt.ir = 1
+    return true
+end
+
+@testset "Iterators of other packages" begin
+    model() = MadNLPTests.HS15Model(; dense = false)
+    solver = MadNLPSolver(model(); iterator = PlainSolve, print_level = MadNLP.ERROR)
+    stats = MadNLP.solve!(solver)
+    @test stats.status == MadNLP.SOLVE_SUCCEEDED
+    @test stats.counters.backsolve_cnt >= stats.iter
+end
+
 @testset "Scaled and shifted factorization" begin
     test_madnlp(
         "Ruiz scaling, dual shift, CHOLMOD LDL, GMRES",
