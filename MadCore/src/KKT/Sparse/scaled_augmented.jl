@@ -29,7 +29,7 @@ with
 Optimization Methods and Software 37, no. 4 (2022): 1344-1369.
 
 """
-struct ScaledSparseKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractReducedKKTSystem{T, VT, MT, QN}
+struct ScaledSparseKKTSystem{T, VT, MT, QN, LS, VI, VI32, C} <: AbstractReducedKKTSystem{T, VT, MT, QN}
     hess::VT
     jac_callback::VT
     jac::VT
@@ -63,17 +63,19 @@ struct ScaledSparseKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractReducedKKTS
     ind_ineq::VI
     ind_lb::VI
     ind_ub::VI
+    cols::C # the KKT systems of the instances of a batch; `nothing` for one instance
 end
 
 # Build KKT system directly from SparseCallback
-function create_kkt_system(::Type{ScaledSparseKKTSystem}, cb::SparseCallback{T, VT}, linear_solver::Type; kwargs...) where {T, VT}
-    d = _sparse_augmented_data(cb, linear_solver; kwargs...)
+function create_kkt_system(::Type{ScaledSparseKKTSystem}, cb::SparseCallback{T, VT}, linear_solver::Type; batch_size = nothing, kwargs...) where {T, VT}
+    d = _sparse_augmented_data(cb, linear_solver; batch_size, kwargs...)
     aug = d.aug_raw
-    scaled_aug_raw = SparseMatrixCOO(aug.m, aug.n, aug.I, aug.J, copy(aug.V))
-    return ScaledSparseKKTSystem(
+    scaled_aug_raw = SparseMatrixCOO(aug.m, aug.n, aug.I, aug.J, copyto!(kkt_array(VT, batch_size, nnz(aug)), aug.V))
+    return kkt_system(
+        ScaledSparseKKTSystem, batch_size,
         d.hess, d.jac_callback, d.jac, d.quasi_newton, d.reg, d.pr_diag, d.du_diag,
         d.l_diag, d.u_diag, d.l_lower, d.u_lower,
-        VT(undef, d.n_tot), VT(undef, d.n_tot), VT(undef, d.n_tot),  # scaling_factor, buffer1, buffer2
+        ntuple(_ -> kkt_array(VT, batch_size, d.n_tot), 3)..., # scaling_factor, buffer1, buffer2
         d.aug_raw, d.aug_com, d.aug_csc_map, scaled_aug_raw,
         d.hess_raw, d.hess_com, d.hess_csc_map,
         d.jac_raw, d.jac_com, d.jac_csc_map,
@@ -82,7 +84,7 @@ function create_kkt_system(::Type{ScaledSparseKKTSystem}, cb::SparseCallback{T, 
     )
 end
 
-num_variables(kkt::ScaledSparseKKTSystem) = length(kkt.pr_diag)
+num_variables(kkt::ScaledSparseKKTSystem) = size(kkt.pr_diag, 1)
 get_jacobian(kkt::ScaledSparseKKTSystem) = kkt.jac_callback
 
 function initialize!(kkt::ScaledSparseKKTSystem{T}) where T

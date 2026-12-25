@@ -5,7 +5,7 @@
 Implement the [`AbstractUnreducedKKTSystem`](@ref) in sparse COO format.
 
 """
-struct SparseUnreducedKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractUnreducedKKTSystem{T, VT, MT, QN}
+struct SparseUnreducedKKTSystem{T, VT, MT, QN, LS, VI, VI32, C} <: AbstractUnreducedKKTSystem{T, VT, MT, QN}
     hess::VT
     jac_callback::VT
     jac::VT
@@ -42,6 +42,7 @@ struct SparseUnreducedKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractUnreduce
     ind_ineq::VI
     ind_lb::VI
     ind_ub::VI
+    cols::C # the KKT systems of the instances of a batch; `nothing` for one instance
 end
 
 function create_kkt_system(
@@ -55,6 +56,7 @@ function create_kkt_system(
     primal_shift=0.0,
     dual_shift=0.0,
         kkt_ordering::AbstractOrdering = DefaultOrdering(),
+        batch_size = nothing,
 ) where {T, VT}
     ind_ineq = cb.ind_ineq
     ind_lb = cb.ind_lb
@@ -91,7 +93,8 @@ function create_kkt_system(
 
     I = create_array(cb, Int32, aug_mat_length)
     J = create_array(cb, Int32, aug_mat_length)
-    V = VT(undef, aug_mat_length)
+    array(n) = kkt_array(VT, batch_size, n)
+    V = array(aug_mat_length)
     fill!(V, zero(T))
 
     offset = n_tot + n_jac + n_slack + n_hess + m
@@ -124,9 +127,9 @@ function create_kkt_system(
     u_diag = _madnlp_unsafe_wrap(V, nub, offset + 2nlb + 1)
     l_lower_aug = _madnlp_unsafe_wrap(V, nlb, offset + nlb + 1)
     u_lower_aug = _madnlp_unsafe_wrap(V, nub, offset + 2nlb + nub + 1)
-    reg = VT(undef, n_tot)
-    l_lower = VT(undef, nlb)
-    u_lower = VT(undef, nub)
+    reg = array(n_tot)
+    l_lower = array(nlb)
+    u_lower = array(nub)
 
     hess = _madnlp_unsafe_wrap(V, n_hess, n_tot + 1)
     jac = _madnlp_unsafe_wrap(V, n_jac + n_slack, n_hess + n_tot + 1)
@@ -151,9 +154,9 @@ function create_kkt_system(
     hess_com, hess_csc_map = coo_to_csc(hess_raw)
 
     # tell the linear solver the saddle-point partition before it analyzes
-    _np = length(pr_diag)
-    _linear_solver = LinearSolverBarrier(create_kkt_linear_solver(linear_solver, aug_com, _np; opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering))
-    return SparseUnreducedKKTSystem(
+    _linear_solver = kkt_linear_solver(linear_solver, aug_com, n_tot; opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering)
+    return kkt_system(
+        SparseUnreducedKKTSystem, batch_size,
         hess, jac_callback, jac, quasi_newton, reg, pr_diag, du_diag,
         l_diag, u_diag, l_lower, u_lower, l_lower_aug, u_lower_aug,
         aug_raw, aug_com, aug_csc_map,
@@ -178,7 +181,7 @@ function initialize!(kkt::SparseUnreducedKKTSystem{T}) where T
     fill!(nonzeros(kkt.hess_com), zero(T)) # so that mul! in the initial primal-dual solve has no effect
 end
 
-num_variables(kkt::SparseUnreducedKKTSystem) = length(kkt.pr_diag)
+num_variables(kkt::SparseUnreducedKKTSystem) = size(kkt.pr_diag, 1)
 
 function build_kkt!(kkt::SparseUnreducedKKTSystem)
     transfer!(kkt.aug_com, kkt.aug_raw, kkt.aug_csc_map)

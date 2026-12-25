@@ -28,7 +28,7 @@ end
 Implement the [`AbstractCondensedKKTSystem`](@ref) in sparse COO format.
 
 """
-struct SparseCondensedKKTSystem{T, VT, MT, QN, LS, VI, VI32, VTu1, VTu2, EXT} <: AbstractCondensedKKTSystem{T, VT, MT, QN}
+struct SparseCondensedKKTSystem{T, VT, MT, QN, LS, VI, VI32, VTu1, VTu2, ES, EXT, C} <: AbstractCondensedKKTSystem{T, VT, MT, QN}
     # Hessian
     hess::VT
     hess_raw::SparseMatrixCOO{T, Int32, VT, VI32}
@@ -71,12 +71,13 @@ struct SparseCondensedKKTSystem{T, VT, MT, QN, LS, VI, VI32, VTu1, VTu2, EXT} <:
     ind_ineq::VI
     ind_eq::VI
     # the equality rows are condensed with the weight D = 1 / (δ - Σd), δ the equality shift
-    eq_shift::EqualityShift{T}
+    eq_shift::ES # an EqualityShift, or that of each instance of a batch
     ind_lb::VI
     ind_ub::VI
 
     # extra
     ext::EXT
+    cols::C # the KKT systems of the instances of a batch; `nothing` for one instance
 end
 
 """
@@ -110,6 +111,7 @@ function create_kkt_system(
     equality_shift_watchdog_window::Int = 20,
     equality_shift_watchdog_hold::Int = 100,
     equality_shift_watchdog_ratio::Float64 = 0.5,
+        batch_size = nothing,
 ) where {T, VT}
     ind_ineq = cb.ind_ineq
     n = cb.nvar
@@ -134,19 +136,20 @@ function create_kkt_system(
     nlb = length(cb.ind_lb)
     nub = length(cb.ind_ub)
 
-    reg = VT(undef, n_tot)
-    pr_diag = VT(undef, n_tot)
-    du_diag = VT(undef, m)
-    l_diag = VT(undef, nlb)
-    u_diag = VT(undef, nub)
-    l_lower = VT(undef, nlb)
-    u_lower = VT(undef, nub)
-    buffer = VT(undef, m)
-    buffer2 = VT(undef, m)
-    buffer3 = VT(undef, m)
-    hess = VT(undef, n_hess)
-    jac = VT(undef, n_jac)
-    diag_buffer = VT(undef, m)
+    array(n) = kkt_array(VT, batch_size, n)
+    reg = array(n_tot)
+    pr_diag = array(n_tot)
+    du_diag = array(m)
+    l_diag = array(nlb)
+    u_diag = array(nub)
+    l_lower = array(nlb)
+    u_lower = array(nub)
+    buffer = array(m)
+    buffer2 = array(m)
+    buffer3 = array(m)
+    hess = array(n_hess)
+    jac = array(n_jac)
+    diag_buffer = array(m)
     fill!(jac, zero(T))
 
     hess_raw = SparseMatrixCOO(n, n, hess_sparsity_I, hess_sparsity_J, hess)
@@ -163,9 +166,15 @@ function create_kkt_system(
     aug_com, dptr, hptr, jptr = build_condensed_aug_symbolic(hess_com, jt_csc)
 
     # tell the linear solver the saddle-point partition before it analyzes
-    _linear_solver = LinearSolverBarrier(create_kkt_linear_solver(linear_solver, aug_com, n; opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering))
+    _linear_solver = kkt_linear_solver(linear_solver, aug_com, n; opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering)
     ext = get_sparse_condensed_ext(VT, hess_com, jptr, jt_csc_map, hess_csc_map)
-    return SparseCondensedKKTSystem(
+    eq_shift() = EqualityShift{T}(;
+        base = equality_shift, retry = equality_shift_retry, factor = equality_shift_retry_factor,
+        count = equality_shift_retry_count, max = equality_shift_max, backoff_max = equality_shift_retry_backoff,
+        window = equality_shift_watchdog_window, hold = equality_shift_watchdog_hold, ratio = equality_shift_watchdog_ratio,
+    )
+    return kkt_system(
+        SparseCondensedKKTSystem, batch_size,
         hess, hess_raw, hess_com, hess_csc_map,
         jac, jt_coo, jt_csc, jt_csc_map,
         quasi_newton,
@@ -175,13 +184,9 @@ function create_kkt_system(
         aug_com, diag_buffer, dptr, hptr, jptr,
         _linear_solver,
         ind_ineq, _to_index_vector(ind_ineq, ind_eq_h),
-        EqualityShift{T}(;
-            base = equality_shift, retry = equality_shift_retry, factor = equality_shift_retry_factor,
-            count = equality_shift_retry_count, max = equality_shift_max, backoff_max = equality_shift_retry_backoff,
-            window = equality_shift_watchdog_window, hold = equality_shift_watchdog_hold, ratio = equality_shift_watchdog_ratio,
-        ),
+        batch_size === nothing ? eq_shift() : BatchVector([eq_shift() for _ in 1:batch_size]),
         cb.ind_lb, cb.ind_ub,
-        ext
+        ext,
     )
 end
 
@@ -201,7 +206,7 @@ GPU backends add a method; the default is `nothing`.
 """
 get_sparse_condensed_ext(::Type{Vector{T}},args...) where T = nothing
 
-num_variables(kkt::SparseCondensedKKTSystem) = length(kkt.pr_diag)
+num_variables(kkt::SparseCondensedKKTSystem) = size(kkt.pr_diag, 1)
 # the condensed matrix is positive definite
 function is_inertia_correct(kkt::SparseCondensedKKTSystem, num_pos, num_zero, num_neg)
     return (num_zero == 0) && (num_pos == size(kkt.hess_com, 1)) && (num_neg == 0)
@@ -274,6 +279,11 @@ Return the sparsity pattern of the condensed matrix `H + Jt * D * Jt'` and the m
 [`build_condensed_aug_coord!`](@ref) to update its values.
 """
 function build_condensed_aug_symbolic end
+
+function build_condensed_aug_symbolic(H::BatchCSC, Jt::BatchCSC)
+    aug_com, dptr, hptr, jptr = build_condensed_aug_symbolic(H.pattern, Jt.pattern)
+    return BatchCSC(aug_com, nbatch(H)), dptr, hptr, jptr
+end
 
 @inbounds function build_condensed_aug_symbolic(H::AbstractSparseMatrix{Tv,Ti}, Jt) where {Tv, Ti}
     nnzjtsj = _sym_length(Jt)

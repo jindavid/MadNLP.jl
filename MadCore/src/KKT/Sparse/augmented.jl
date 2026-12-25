@@ -4,7 +4,7 @@
 Implement the [`AbstractReducedKKTSystem`](@ref) in sparse COO format.
 
 """
-struct SparseKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractReducedKKTSystem{T, VT, MT, QN}
+struct SparseKKTSystem{T, VT, MT, QN, LS, VI, VI32, C} <: AbstractReducedKKTSystem{T, VT, MT, QN}
     hess::VT
     jac_callback::VT
     jac::VT
@@ -34,6 +34,7 @@ struct SparseKKTSystem{T, VT, MT, QN, LS, VI, VI32} <: AbstractReducedKKTSystem{
     ind_ineq::VI
     ind_lb::VI
     ind_ub::VI
+    cols::C # the KKT systems of the instances of a batch; `nothing` for one instance
 end
 
 # The data shared by the sparse augmented KKT systems, built from a SparseCallback
@@ -47,6 +48,7 @@ function _sparse_augmented_data(
     primal_shift=0.0,
     dual_shift=0.0,
         kkt_ordering::AbstractOrdering = DefaultOrdering(),
+        batch_size = nothing,
 ) where {T,VT}
 
     n_slack = length(cb.ind_ineq)
@@ -79,7 +81,8 @@ function _sparse_augmented_data(
 
     I = create_array(cb, Int32, aug_mat_length)
     J = create_array(cb, Int32, aug_mat_length)
-    V = VT(undef, aug_mat_length)
+    array(n) = kkt_array(VT, batch_size, n)
+    V = array(aug_mat_length)
     fill!(V, zero(T))  # Need to initiate V to avoid NaN
 
     offset = n_tot+n_jac+n_slack+n_hess+m
@@ -99,11 +102,11 @@ function _sparse_augmented_data(
     pr_diag = _madnlp_unsafe_wrap(V, n_tot)
     du_diag = _madnlp_unsafe_wrap(V, m, n_jac + n_slack + n_hess + n_tot + 1)
 
-    reg = VT(undef, n_tot)
-    l_diag = VT(undef, nlb)
-    u_diag = VT(undef, nub)
-    l_lower = VT(undef, nlb)
-    u_lower = VT(undef, nub)
+    reg = array(n_tot)
+    l_diag = array(nlb)
+    u_diag = array(nub)
+    l_lower = array(nlb)
+    u_lower = array(nub)
 
     hess = _madnlp_unsafe_wrap(V, n_hess, n_tot + 1)
     jac = _madnlp_unsafe_wrap(V, n_jac + n_slack, n_hess + n_tot + 1)
@@ -129,10 +132,10 @@ function _sparse_augmented_data(
     hess_com, hess_csc_map = coo_to_csc(hess_raw)
 
     # tell the linear solver the saddle-point partition before it analyzes
-    _np = length(pr_diag)
-    _linear_solver = LinearSolverBarrier(create_kkt_linear_solver(linear_solver,
-            aug_com, _np; opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering
-    ))
+    _linear_solver = kkt_linear_solver(
+        linear_solver,
+        aug_com, n_tot; opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering
+    )
 
     return (;
         hess, jac_callback, jac, quasi_newton, reg, pr_diag, du_diag,
@@ -146,9 +149,10 @@ function _sparse_augmented_data(
 end
 
 # Build KKT system directly from SparseCallback
-function create_kkt_system(::Type{SparseKKTSystem}, cb::SparseCallback, linear_solver::Type; kwargs...)
-    d = _sparse_augmented_data(cb, linear_solver; kwargs...)
-    return SparseKKTSystem(
+function create_kkt_system(::Type{SparseKKTSystem}, cb::SparseCallback, linear_solver::Type; batch_size = nothing, kwargs...)
+    d = _sparse_augmented_data(cb, linear_solver; batch_size, kwargs...)
+    return kkt_system(
+        SparseKKTSystem, batch_size,
         d.hess, d.jac_callback, d.jac, d.quasi_newton, d.reg, d.pr_diag, d.du_diag,
         d.l_diag, d.u_diag, d.l_lower, d.u_lower,
         d.aug_raw, d.aug_com, d.aug_csc_map,
@@ -159,7 +163,7 @@ function create_kkt_system(::Type{SparseKKTSystem}, cb::SparseCallback, linear_s
     )
 end
 
-num_variables(kkt::SparseKKTSystem) = length(kkt.pr_diag)
+num_variables(kkt::SparseKKTSystem) = size(kkt.pr_diag, 1)
 
 function build_kkt!(kkt::SparseKKTSystem)
     transfer!(kkt.aug_com, kkt.aug_raw, kkt.aug_csc_map)

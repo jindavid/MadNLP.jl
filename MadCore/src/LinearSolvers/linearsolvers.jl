@@ -202,6 +202,61 @@ analyze!(s::LinearSolverBarrier) = Base.invokelatest(analyze!, s.wrapped)::Bool
 is_async(s::LinearSolverBarrier) = Base.invokelatest(is_async, s.wrapped)::Bool
 
 #=
+    The linear solver of a batch
+
+The calls of a batch take a mask `M` of instances, or an instance `b`. The linear solver of a batch
+of one is that of its instance; the linear solver of several instances is a `BatchLinearSolver`.
+=#
+function factorize!(ls::AbstractLinearSolver, M)
+    for b in M
+        factorize!(column(ls, b))
+    end
+    return ls
+end
+inertia(ls::AbstractLinearSolver, b) = inertia(column(ls, b))
+improve!(ls::AbstractLinearSolver, b) = improve!(column(ls, b))
+member_error(::AbstractLinearSolver, b) = nothing
+
+"""
+    BatchLinearSolver{T} <: AbstractLinearSolver{T}
+
+The linear solver of a batch of several instances. Each instance has a linear solver of its own,
+`column(ls, b)`.
+
+An exception of a linear solver ends only the instances of its call: `member_error(ls, b)` is that
+of the last factorization or solve of instance `b`, or `nothing`.
+"""
+struct BatchLinearSolver{T} <: AbstractLinearSolver{T}
+    members::Vector{LinearSolverBarrier{T}}
+    errors::Vector{Any}
+end
+BatchLinearSolver(members::Vector{LinearSolverBarrier{T}}) where {T} =
+    BatchLinearSolver{T}(members, Vector{Any}(nothing, length(members)))
+
+nbatch(ls::BatchLinearSolver) = length(ls.members)
+column(ls::BatchLinearSolver, b) = ls.members[b]
+member_error(ls::BatchLinearSolver, b) = ls.errors[b]
+
+# Call `f()` and keep its exception, but not an interrupt, as that of the instances `M`.
+function keep_error!(f, ls::BatchLinearSolver, M)
+    try
+        f()
+    catch e
+        e isa InterruptException && rethrow()
+        foreach(b -> ls.errors[b] = e, M)
+    end
+    return
+end
+function factorize!(ls::BatchLinearSolver, M)
+    foreach(b -> ls.errors[b] = nothing, M)
+    foreach(b -> keep_error!(() -> factorize!(ls.members[b]), ls, b), M)
+    return ls
+end
+introduce(ls::BatchLinearSolver) = introduce(first(ls.members))
+is_inertia(ls::BatchLinearSolver) = is_inertia(first(ls.members))
+is_async(ls::BatchLinearSolver) = is_async(first(ls.members))
+
+#=
     Iterator's interface
 =#
 abstract type AbstractIterator{T} end

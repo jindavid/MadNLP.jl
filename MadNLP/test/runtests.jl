@@ -28,6 +28,7 @@ import SparseArrays: sparse
 
     @testset "KKTSystem" begin
         include("kkt_test.jl")
+        include("batch_kkt_test.jl")
     end
 
     @testset "MadNLP test" begin

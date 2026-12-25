@@ -1,10 +1,11 @@
 
 """
-    AbstractKKTSystem{T, VT<:AbstractVector{T}, MT<:AbstractMatrix{T}, QN<:AbstractHessian{T, VT}}
+    AbstractKKTSystem{T, VT, MT, QN<:AbstractHessian{T}}
 
-Abstract type for KKT system.
+Abstract type for KKT system, with vectors of type `VT` and matrices of type `MT`. For a batch of
+several instances, these are a `BatchMatrix` and a `BatchCSC`, which is not an `AbstractMatrix`.
 """
-abstract type AbstractKKTSystem{T, VT, MT<:AbstractMatrix{T}, QN<:AbstractHessian{T, VT}} end
+abstract type AbstractKKTSystem{T, VT, MT, QN <: AbstractHessian{T}} end
 
 """
     AbstractUnreducedKKTSystem{T, VT, MT, QN} <: AbstractKKTSystem{T, VT, MT, QN}
@@ -300,3 +301,54 @@ include("Sparse/scaled_augmented.jl")
 include("Sparse/utils.jl")
 include("Schur/schur.jl")
 
+#=
+    Batches of KKT systems
+
+`create_kkt_system(KKT, cb, linear_solver; batch_size = B)` builds the KKT system of a batch of `B`
+instances with the structure of the callback `cb` and the exact Hessian. Its arrays of values are
+`BatchMatrix`es, its sparse matrices `BatchCSC`s, and `column(kkt, b)` is the KKT system of instance
+`b`: that of a solve of its model alone, on column `b` of these arrays.
+=#
+
+# The KKT systems that have batches
+const SparseBatchKKTSystem = Union{SparseKKTSystem, SparseUnreducedKKTSystem, SparseCondensedKKTSystem, ScaledSparseKKTSystem}
+
+# An array of `n` values of a KKT system, or of the instances of a batch: there, of the type of its blocks
+kkt_array(::Type{VT}, ::Nothing, n) where {VT} = VT(undef, n)
+kkt_array(::Type{VT}, B::Integer, n) where {VT} = _madnlp_unsafe_wrap(BatchMatrix(similar(VT(undef, 0), n, B)), n)
+
+# The KKT system of type `K` with the fields `fields` and, in a batch, the KKT systems of its instances
+kkt_system(::Type{K}, ::Nothing, fields...) where {K} = K(fields..., nothing)
+function kkt_system(::Type{K}, B::Integer, fields::Vararg{Any, N}) where {K, N}
+    cols = [K(ntuple(i -> column(fields[i], b), Val(N))..., nothing) for b in 1:B]
+    return K(fields..., cols)
+end
+column(kkt::SparseBatchKKTSystem, b) = kkt.cols === nothing ? kkt : kkt.cols[b]
+nbatch(kkt::SparseBatchKKTSystem) = kkt.cols === nothing ? 1 : length(kkt.cols)
+
+# The linear solver of a KKT system for its matrix `A`. In a batch, each instance has one.
+kkt_linear_solver(linear_solver, A, n_primal; options...) =
+    LinearSolverBarrier(create_kkt_linear_solver(linear_solver, A, n_primal; options...))
+function kkt_linear_solver(linear_solver, A::BatchCSC, n_primal; options...)
+    solver(A) = create_kkt_linear_solver(linear_solver, A, n_primal; options...)
+    return BatchLinearSolver([LinearSolverBarrier(solver(column(A, b))) for b in 1:nbatch(A)])
+end
+
+# The operations of the KKT systems of the instances. (The solve of a batch of one, which is known
+# from the type of `w`, throws its exceptions.)
+function solve_kkt!(kkt::AbstractKKTSystem, w::AbstractKKTVector, M)
+    nbatch(w) == 1 && return (foreach_column(solve_kkt!, M, kkt, w); w)
+    ls = kkt.linear_solver
+    foreach(b -> keep_error!(() -> solve_kkt!(column(kkt, b), column(w, b)), ls, b), M)
+    return w
+end
+mul!(w::AbstractKKTVector, kkt::AbstractKKTSystem, x::AbstractKKTVector, alpha, beta, M) =
+    (foreach_column(mul!, M, w, kkt, x, alpha, beta); w)
+jtprod!(y, kkt::AbstractKKTSystem, x, M) = (foreach_column(jtprod!, M, y, kkt, x); y)
+initialize!(kkt::AbstractKKTSystem, M) = foreach_column(initialize!, M, kkt)
+build_kkt!(kkt::AbstractKKTSystem, M) = foreach_column(build_kkt!, M, kkt)
+compress_jacobian!(kkt::AbstractKKTSystem, M) = foreach_column(compress_jacobian!, M, kkt)
+compress_hessian!(kkt::AbstractKKTSystem, M) = foreach_column(compress_hessian!, M, kkt)
+regularize_diagonal!(kkt::AbstractKKTSystem, primal, dual, M) = foreach_column(regularize_diagonal!, M, kkt, primal, dual)
+mul_hess_blk!(wx, kkt::AbstractKKTSystem, t, M) = foreach_column(mul_hess_blk!, M, wx, kkt, t)
+set_aug_diagonal!(kkt::AbstractKKTSystem, M) = foreach_column(set_aug_diagonal!, M, kkt)

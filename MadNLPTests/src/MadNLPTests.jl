@@ -2,7 +2,7 @@ module MadNLPTests
 
 # Standard packages
 import LinearAlgebra: norm, I, mul!, dot
-import SparseArrays: sparse
+import SparseArrays: nonzeros, sparse
 import Random
 import Test: @test, @testset
 
@@ -456,6 +456,7 @@ function jump_array_type(optimizer_constructor::Function; Arr = Array)
     return nothing
 end
 
+include("wrapped_solver.jl")
 include("Instances/dummy_qp.jl")
 include("Instances/hs15.jl")
 include("Instances/hs15nohessian.jl")

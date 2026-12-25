@@ -3,7 +3,7 @@
 
 abstract type AbstractSparseMatrixCOO{Tv,Ti<:Integer} <: AbstractSparseMatrix{Tv,Ti} end
 
-mutable struct SparseMatrixCOO{Tv,Ti,VTv<:AbstractVector{Tv},VTi<:AbstractVector{Ti}} <: AbstractSparseMatrixCOO{Tv,Ti}
+mutable struct SparseMatrixCOO{Tv, Ti, VTv <: AbstractVecOrMat{Tv}, VTi <: AbstractVector{Ti}} <: AbstractSparseMatrixCOO{Tv, Ti}
     m::Int
     n::Int
     I::VTi
@@ -141,3 +141,31 @@ function force_lower_triangular!(I,J)
     end
 end
 
+"""
+    BatchCSC(A, nzval)
+
+The sparse matrices of the instances of a batch, of one sparsity pattern: that of the CSC matrix
+`A`, with the values of instance `b` in column `b` of the matrix `nzval` (`nonzeros`).
+"""
+struct BatchCSC{T, MT <: AbstractSparseMatrix{T}, VM <: AbstractMatrix{T}}
+    pattern::MT
+    nzval::VM
+end
+Base.size(A::BatchCSC) = size(A.pattern)
+Base.size(A::BatchCSC, i) = size(A.pattern, i)
+Base.eltype(::BatchCSC{T}) where {T} = T
+SparseArrays.nnz(A::BatchCSC) = nnz(A.pattern)
+SparseArrays.nonzeros(A::BatchCSC) = A.nzval
+SparseArrays.getcolptr(A::BatchCSC) = getcolptr(A.pattern)
+SparseArrays.rowvals(A::BatchCSC) = rowvals(A.pattern)
+nbatch(A::BatchCSC) = size(A.nzval, 2)
+# `B` matrices with the pattern of `A`, of zeros
+BatchCSC(A::AbstractSparseMatrix, B::Integer) = BatchCSC(A, fill!(similar(nonzeros(A), nnz(A), B), zero(eltype(A))))
+column(A::BatchCSC, b) = _get_sparse_csc(size(A), getcolptr(A), rowvals(A), _column_object(A.nzval, b))
+
+# The matrices of a batch from their values in the columns of the COO matrix
+function coo_to_csc(coo::SparseMatrixCOO{T, Ti, <:BatchMatrix}) where {T, Ti}
+    csc, map = coo_to_csc(column(coo, 1))
+    return BatchCSC(csc, nbatch(coo.V)), map
+end
+column(A::SparseMatrixCOO{T, Ti, <:BatchMatrix}, b) where {T, Ti} = SparseMatrixCOO(A.m, A.n, A.I, A.J, column(A.V, b))
