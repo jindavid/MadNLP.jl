@@ -519,6 +519,14 @@ function inertia_retry!(kkt::SparseCondensedKKTSystem{T}, k::Integer, inf_pr, to
 end
 forget_inertia_retry!(kkt::SparseCondensedKKTSystem{T}) where {T} =
     foreach(b -> column(kkt.eq_shift, b).override = zero(T), allcolumns(kkt))
+function reset!(kkt::SparseCondensedKKTSystem{T}) where {T}
+    e = kkt.eq_shift
+    e.current = e.base
+    e.override = e.window_inf_pr = zero(T)
+    e.step = -1
+    e.retries = e.backoff = e.backoff_until = e.window_start = e.window_retries = e.hold_until = 0
+    return
+end
 
 function build_kkt!(kkt::SparseCondensedKKTSystem{T}, M = allcolumns(kkt)) where {T}
     n = size(kkt.hess_com, 1)

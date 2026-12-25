@@ -106,6 +106,15 @@ solve is then tried again.
 function improve! end
 
 """
+    reset!(::AbstractLinearSolver)
+
+Undo [`improve!`](@ref), and forget what earlier factorizations left for the next one, such as their pivots: another
+instance of a batch, with a matrix of the same sparsity pattern, takes the place of the one that has ended. The
+default does nothing.
+"""
+reset!(::AbstractLinearSolver) = nothing
+
+"""
     analyze!(::AbstractLinearSolver)::Bool
 
 Run the reordering and symbolic factorization now, if the solver would otherwise run them at
@@ -203,6 +212,7 @@ is_factorized(s::LinearSolverBarrier) = Base.invokelatest(is_factorized, s.wrapp
 is_inertia(s::LinearSolverBarrier) = Base.invokelatest(is_inertia, s.wrapped)::Bool
 inertia(s::LinearSolverBarrier) = Base.invokelatest(inertia, s.wrapped)
 improve!(s::LinearSolverBarrier) = Base.invokelatest(improve!, s.wrapped)::Bool
+reset!(s::LinearSolverBarrier) = Base.invokelatest(reset!, s.wrapped)
 analyze!(s::LinearSolverBarrier) = Base.invokelatest(analyze!, s.wrapped)::Bool
 is_async(s::LinearSolverBarrier) = Base.invokelatest(is_async, s.wrapped)::Bool
 
@@ -221,6 +231,7 @@ end
 is_factorized(ls::AbstractLinearSolver, b) = is_factorized(column(ls, b))
 inertia(ls::AbstractLinearSolver, b) = inertia(column(ls, b))
 improve!(ls::AbstractLinearSolver, b) = improve!(column(ls, b))
+reset!(ls::AbstractLinearSolver, b) = reset!(column(ls, b))
 member_error(::AbstractLinearSolver, b) = nothing
 forget_errors!(::AbstractLinearSolver) = nothing
 
@@ -259,7 +270,7 @@ A linear solver for which it is `true` implements, besides the methods for one m
   the other instances do not change;
 - `is_factorized(ls, b)`, `inertia(ls, b)` and `improve!(ls, b)`, for instance `b`;
 - `introduce(ls)` and `is_inertia(ls)`, and if it runs asynchronously `is_async(ls)`;
-- optionally [`solve_scaled!`](@ref).
+- optionally `reset!(ls, b)`, for instance `b`, and [`solve_scaled!`](@ref).
 
 The uniform batch of cuDSS (`CUDSSSolver`) is such a solver.
 """
@@ -303,6 +314,7 @@ _of_instance(f, ls::BatchLinearSolver, b) = ls.together === nothing ? f(ls.membe
 is_factorized(ls::BatchLinearSolver, b) = _of_instance(is_factorized, ls, b)::Bool
 inertia(ls::BatchLinearSolver, b) = _of_instance(inertia, ls, b)
 improve!(ls::BatchLinearSolver, b) = _of_instance(improve!, ls, b)::Bool
+reset!(ls::BatchLinearSolver, b) = _of_instance(reset!, ls, b)
 introduce(ls::BatchLinearSolver) = introduce(first(ls.members))
 is_inertia(ls::BatchLinearSolver) = is_inertia(first(ls.members))
 is_async(ls::BatchLinearSolver) = is_async(first(ls.members))
@@ -315,6 +327,8 @@ abstract type AbstractIterator{T} end
 # For an iterator whose refinements may stop early (`waiting` in solve_refine!)
 is_unfinished(::AbstractIterator, b) = false
 forget_unfinished!(::AbstractIterator) = nothing
+# For the instances `M` that start in the place of others
+reset!(::AbstractIterator, M) = nothing
 
 """
     solve_refine!(x::VT, ::AbstractIterator, b::VT, w::VT; max_iter_factor = 1) where {VT <: AbstractKKTVector}

@@ -26,6 +26,7 @@ MadNLP.is_inertia(s::WrappedSolver) = MadNLP.is_inertia(s.inner)
 MadNLP.inertia(s::WrappedSolver) = MadNLP.inertia(s.inner)
 MadNLP.is_factorized(s::WrappedSolver) = MadNLP.is_factorized(s.inner)
 MadNLP.improve!(s::WrappedSolver) = MadNLP.improve!(s.inner)
+MadNLP.reset!(s::WrappedSolver) = MadNLP.reset!(s.inner)
 function MadNLP.solve_linear_system!(s::WrappedSolver, x::AbstractVector)
     s.solves += 1
     MadNLP.solve_linear_system!(s.inner, x)

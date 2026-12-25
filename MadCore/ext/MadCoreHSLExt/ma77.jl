@@ -182,6 +182,7 @@ function improve!(M::Ma77State)
     return true
 end
 
+reset!(M::Ma77State) = (M.control.u = M.opt.ma77_u; nothing)
 introduce(::Ma77State) = "ma77 v$(HSL.HSL_MA77_version())"
 input_type(::Type{Ma77State}) = :csc
 default_options(::Type{Ma77State}) = Ma77Options()

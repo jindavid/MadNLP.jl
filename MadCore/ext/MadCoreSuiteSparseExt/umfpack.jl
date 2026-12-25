@@ -31,6 +31,11 @@ function UmfpackState(
     p = Vector{Float64}(undef,csc.n)
     d = Vector{Float64}(undef,csc.n)
     full, tril_to_full_view = get_tril_to_full(Float64,csc)
+    return UmfpackState(_umfpack_lu(full, opt), csc, full, tril_to_full_view, p, d, opt, logger)
+end
+
+# The factorization with the options `opt`. Its symbolic analysis, which reads the values, follows with the first matrix.
+function _umfpack_lu(full, opt)
     controls = UMFPACK.get_umfpack_control(Float64, Int)
     # Override default controls with custom setting
     controls[4] = opt.umfpack_pivtol
@@ -41,7 +46,7 @@ function UmfpackState(
     inner = UMFPACK.UmfpackLU(full; control=controls)
     # the symbolic analysis with the given column pre-ordering, kept by the factorizations
     opt.umfpack_user_perm === nothing || UMFPACK.umfpack_symbolic!(inner, Int32.(opt.umfpack_user_perm))
-    return UmfpackState(inner, csc, full, tril_to_full_view, p, d, opt, logger)
+    return inner
 end
 
 function factorize!(M::UmfpackState)
@@ -78,6 +83,7 @@ function improve!(M::UmfpackState)
     @debug(M.logger, "improved quality: pivtol = $(M.inner.control[4])")
     return true
 end
+reset!(M::UmfpackState) = (M.inner = _umfpack_lu(M.full, M.opt); nothing)
 introduce(::UmfpackState) = "umfpack"
 is_supported(::Type{UmfpackState},::Type{Float32}) = true
 is_supported(::Type{UmfpackState},::Type{Float64}) = true

@@ -255,6 +255,11 @@ end
 
 is_unfinished(it::KrylovIterator, b) = !iszero(it.cycles[b])
 forget_unfinished!(it::KrylovIterator) = fill!(it.cycles, 0)
+function reset!(it::KrylovIterator{T}, M) where {T}
+    foreach(b -> it.cycles[b] = 0, M)
+    foreach_column(fill!, M, full(it.y), zero(T))
+    return
+end
 
 # One GMRES run for each instance of `R`, from its residual in `w` and from zero (Krylov.jl's
 # `gmres!`, or `fgmres!`, with the KKT matrix K as the operator and its factorization N as the

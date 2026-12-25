@@ -263,6 +263,13 @@ function MadCore.improve!(M::CUDSSState)
     CUDSS.cudss("factorization", M.inner, M.x_gpu, M.b_gpu, asynchronous = M.opt.cudss_asynchronous)
     return true
 end
+# The next factorization chooses its pivots anew. A matching that has waited for the values of the first matrix
+# (cudss_deferred_analysis) is computed again for the next one, with the analysis.
+function MadCore.reset!(M::CUDSSState)
+    M.inner.fresh_factorization = true
+    M.opt.cudss_matching && M.opt.cudss_deferred_analysis && (M.analyzed = false)
+    return
+end
 MadCore.is_supported(::Type{CUDSSState}, ::Type{Float32}) = true
 MadCore.is_supported(::Type{CUDSSState}, ::Type{Float64}) = true
 MadCore.introduce(M::CUDSSState) = "cuDSS v$(CUDSS.version())"

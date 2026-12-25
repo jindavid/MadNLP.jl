@@ -204,6 +204,8 @@ returns `true`, and the caller rebuilds and refactorizes it. `false` here.
 inertia_retry!(::AbstractKKTSystem, k, inf_pr, tol) = false
 # At the start of another solve: a retry whose factorization did not follow is off
 forget_inertia_retry!(::AbstractKKTSystem) = nothing
+# At the start of another instance in the place of the last one: as `forget_inertia_retry!`, and all that the retries keep
+reset!(::AbstractKKTSystem) = nothing
 
 """
     is_inertia_correct(kkt::AbstractKKTSystem, n::Int, m::Int, p::Int)

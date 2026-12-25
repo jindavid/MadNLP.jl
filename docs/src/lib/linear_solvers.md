@@ -17,6 +17,7 @@ is_factorized
 is_inertia
 inertia
 improve!
+reset!
 is_async
 ```
 

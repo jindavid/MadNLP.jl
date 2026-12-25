@@ -189,10 +189,12 @@ end
 inertia(M::ScaledShiftedSolver{T, <:BatchCSC}, b) where {T} = inertia(M.inner, b)
 is_factorized(M::ScaledShiftedSolver{T, <:BatchCSC}, b) where {T} = is_factorized(M.inner, b)
 improve!(M::ScaledShiftedSolver{T, <:BatchCSC}, b) where {T} = improve!(M.inner, b)
+reset!(M::ScaledShiftedSolver{T, <:BatchCSC}, b) where {T} = reset!(M.inner, b)
 
 is_inertia(M::ScaledShiftedSolver) = is_inertia(M.inner)
 inertia(M::ScaledShiftedSolver) = inertia(M.inner)
 improve!(M::ScaledShiftedSolver) = improve!(M.inner)
+reset!(M::ScaledShiftedSolver) = reset!(M.inner)
 is_factorized(M::ScaledShiftedSolver) = is_factorized(M.inner)
 is_async(M::ScaledShiftedSolver) = is_async(M.inner)
 introduce(M::ScaledShiftedSolver) = "$(introduce(M.inner)) (scaled and shifted)"

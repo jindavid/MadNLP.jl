@@ -167,6 +167,8 @@ module MadCoreAppleAccelerateExt
         return true
     end
 
+    reset!(M::AccelerateState) = (M.nfoptions = _numeric_options(eltype(M.tril), M.opt); M.refresh = true; nothing)
+
     introduce(M::AccelerateState) = "Apple Accelerate ($(M.opt.accelerate_factorization))"
 
     MadCore.default_options(::Type{AccelerateState}) = AccelerateOptions()
