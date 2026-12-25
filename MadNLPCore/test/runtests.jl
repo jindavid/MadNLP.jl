@@ -72,7 +72,7 @@ struct MyLDL end
         # resumes from a point with a lower violation than where restoration started.
         solve_wb() = (s = MadNLPSolver(wb; linear_solver = LDLSolver, print_level = MadNLPCore.ERROR, feasibility_fallback = false); MadNLPCore.solve!(s); s)
         solver = solve_wb()
-        theta_ref = MadNLPCore.get_RR(solver).theta_ref
+        theta_ref = MadNLPCore.get_RR(solver).theta_ref[1]
         @test MadNLPCore.feasibility_rescue!(solver, MadNLPCore.RESTORATION_FAILED; from_entry = true) == MadNLPCore.REGULAR
         @test MadNLPCore.get_theta(MadNLPCore.get_c(solver)) < 0.9 * theta_ref
         # A rejected rescue leaves the solver at the restoration phase's last iterate, and a

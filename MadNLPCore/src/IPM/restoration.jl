@@ -79,92 +79,98 @@ function RobustRestorer(solver::AbstractMadNLPSolver{T}) where {T}
     gn = get_opt(solver).feasibility_fallback_method === :gauss_newton
     ngn, mgn = gn ? get_n(solver) : 0, gn ? get_m(solver) : 0
 
-    f_R = similar(get_y(solver), get_n(solver))
-    x_ref = similar(get_y(solver), get_n(solver))
-    D_R = similar(get_y(solver), get_n(solver))
-    pp = similar(get_y(solver), get_m(solver))
-    nn = similar(get_y(solver), get_m(solver))
-    pp_trial = similar(get_y(solver), get_m(solver))
-    nn_trial = similar(get_y(solver), get_m(solver))
+    f_R = similar_batch(get_y(solver), get_n(solver))
+    x_ref = similar_batch(get_y(solver), get_n(solver))
+    D_R = similar_batch(get_y(solver), get_n(solver))
+    pp = similar_batch(get_y(solver), get_m(solver))
+    nn = similar_batch(get_y(solver), get_m(solver))
+    zp = similar_batch(get_y(solver), get_m(solver))
+    zn = similar_batch(get_y(solver), get_m(solver))
+    dpp = similar_batch(get_y(solver), get_m(solver))
+    dnn = similar_batch(get_y(solver), get_m(solver))
+    dzp = similar_batch(get_y(solver), get_m(solver))
+    dzn = similar_batch(get_y(solver), get_m(solver))
+    pp_trial = similar_batch(get_y(solver), get_m(solver))
+    nn_trial = similar_batch(get_y(solver), get_m(solver))
 
-    nn = similar(get_y(solver), get_m(solver))
-    zp = similar(get_y(solver), get_m(solver))
-    zn = similar(get_y(solver), get_m(solver))
-    dpp= similar(get_y(solver), get_m(solver))
-    dnn= similar(get_y(solver), get_m(solver))
-    dzp= similar(get_y(solver), get_m(solver))
-    dzn= similar(get_y(solver), get_m(solver))
-    pp_trial = similar(get_y(solver), get_m(solver))
-    nn_trial = similar(get_y(solver), get_m(solver))
-
+    B = nbatch(solver)
+    each(v) = BatchVector(fill(v, B))
     return RobustRestorer(
-        zero(T), 
-        f_R, 
-        x_ref, 
-        zero(T), 
-        D_R, 
-        zero(T), 
-        pp, 
-        nn, 
-        zp, zn, 
-        dpp, dnn, dzp, dzn, 
-        pp_trial, 
-        nn_trial, 
-        zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), 
-        Tuple{T, T}[], 
-        0,
+        each(zero(T)),
+        f_R,
+        x_ref,
+        each(zero(T)),
+        D_R,
+        each(zero(T)),
+        pp,
+        nn,
+        zp, zn,
+        dpp, dnn, dzp, dzn,
+        pp_trial,
+        nn_trial,
+        each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)),
+        BatchVector([Tuple{T, T}[] for _ in 1:B]),
+        each(0),
         0,
         false,
-        similar(get_y(solver), get_n(solver)),
-        similar(get_y(solver), get_m(solver)),
-        similar(get_y(solver), get_n(solver)),
-        similar(get_y(solver), get_n(solver)),
-        similar(get_y(solver), get_n(solver)),
+        similar_batch(get_y(solver), get_n(solver)),
+        similar_batch(get_y(solver), get_m(solver)),
+        similar_batch(get_y(solver), get_n(solver)),
+        similar_batch(get_y(solver), get_n(solver)),
+        similar_batch(get_y(solver), get_n(solver)),
         # Gauss-Newton workspaces, empty unless that method is selected
-        similar(get_y(solver), ngn),
-        similar(get_y(solver), ngn),
-        similar(get_y(solver), ngn),
-        similar(get_y(solver), ngn),
-        similar(get_y(solver), mgn),
-        similar(get_y(solver), mgn),
+        similar_batch(get_y(solver), ngn),
+        similar_batch(get_y(solver), ngn),
+        similar_batch(get_y(solver), ngn),
+        similar_batch(get_y(solver), ngn),
+        similar_batch(get_y(solver), mgn),
+        similar_batch(get_y(solver), mgn),
     )
 end
 
-function initialize_robust_restorer!(solver::AbstractMadNLPSolver{T}) where {T}
+function initialize_robust_restorer!(solver::AbstractMadNLPSolver{T}, M = allcolumns(solver)) where {T}
+    isempty(M) && return
     @trace(get_logger(solver),"Initializing restoration phase variables.")
-    get_RR(solver) == nothing && (set_RR!(solver, RobustRestorer(solver)))
+    get_RR(solver) === nothing && set_RR!(solver, RobustRestorer(solver))
     # Explicitly type otherwise we get type instability because compiler can't know RR != nothing
     RR::RobustRestorer = get_RR(solver)
 
-    copyto!(RR.x_ref, full(get_x(solver)))
-    RR.theta_ref = get_theta(get_c(solver))
-    RR.D_R .= min.(one(T), one(T) ./ abs.(RR.x_ref))
+    foreach_column(copyto!, M, RR.x_ref, full(get_x(solver)))
+    colmap!(RR.theta_ref, get_theta, M, get_c(solver))
+    @masked M RR.D_R .= min.(one(T), one(T) ./ abs.(RR.x_ref))
 
-    RR.mu_R = max(get_mu(solver), norm(get_c(solver), Inf))
-    RR.tau_R= max(get_opt(solver).tau_min,1-RR.mu_R)
-    RR.zeta = sqrt(RR.mu_R)
+    norm_c = colmap!(solver._work.v1, norm, M, get_c(solver), Inf)
+    for b in M
+        RR.mu_R[b] = max(solver.mu[b], norm_c[b])
+        RR.tau_R[b] = max(get_opt(solver).tau_min, 1 - RR.mu_R[b])
+        RR.zeta[b] = sqrt(RR.mu_R[b])
+    end
 
     rho = get_opt(solver).rho
-    mu = RR.mu_R
-    populate_RR_nn!(RR.nn, get_c(solver), mu, rho, allcolumns(solver))
-    RR.pp .= get_c(solver) .+ RR.nn
-    RR.zp .= RR.mu_R ./ RR.pp
-    RR.zn .= RR.mu_R ./ RR.nn
+    populate_RR_nn!(RR.nn, get_c(solver), RR.mu_R, rho, M)
+    @masked M begin
+        RR.pp .= get_c(solver) .+ RR.nn
+        RR.zp .= RR.mu_R ./ RR.pp
+        RR.zn .= RR.mu_R ./ RR.nn
+    end
 
-    RR.obj_val_R = get_obj_val_R(RR.pp,RR.nn,RR.D_R,full(get_x(solver)),RR.x_ref,get_opt(solver).rho,RR.zeta)
-    fill!(RR.f_R, zero(T))
-    empty!(RR.filter)
-    push!(RR.filter, (get_theta_max(solver),-Inf))
+    colmap!(RR.obj_val_R, get_obj_val_R, M, RR.pp, RR.nn, RR.D_R, full(get_x(solver)), RR.x_ref, get_opt(solver).rho, RR.zeta)
+    foreach_column(fill!, M, RR.f_R, zero(T))
 
-    fill!(get_y(solver), zero(T))
-    get_zl_r(solver) .= min.(get_opt(solver).rho, get_zl_r(solver))
-    get_zu_r(solver) .= min.(get_opt(solver).rho, get_zu_r(solver))
+    foreach_column(fill!, M, get_y(solver), zero(T))
+    @masked M begin
+        get_zl_r(solver) .= min.(get_opt(solver).rho, get_zl_r(solver))
+        get_zu_r(solver) .= min.(get_opt(solver).rho, get_zu_r(solver))
+    end
     # fill!(get_zl_r(solver), one(T)) # Experimental
     # fill!(get_zu_r(solver), one(T)) # Experimental
-    
-    get_cnt(solver).t = 0
 
-    # misc
-    set_del_w!(solver, zero(T))
+    for b in M
+        empty!(RR.filter[b])
+        push!(RR.filter[b], (solver.theta_max[b], -Inf))
+        solver.icnt[b].t = 0
+        # misc
+        solver.del_w[b] = zero(T)
+    end
 end
 

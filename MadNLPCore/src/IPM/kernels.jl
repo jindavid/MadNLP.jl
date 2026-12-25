@@ -109,10 +109,10 @@ function print_iter(solver::InstanceView; is_resto = false)
         "iter    objective    inf_pr   inf_du inf_compl lg(mu) lg(rg) alpha_pr ir ls"))
     if is_resto
         RR = get_RR(solver)::RobustRestorer
-        inf_du = RR.inf_du_R
-        inf_pr = RR.inf_pr_R
-        inf_compl = RR.inf_compl_R
-        mu = log10(RR.mu_R)
+        inf_du = RR.inf_du_R[b]
+        inf_pr = RR.inf_pr_R[b]
+        inf_compl = RR.inf_compl_R[b]
+        mu = log10(RR.mu_R[b])
     else
         inf_du = get_inf_du(solver)
         inf_pr = getfield(solver, :solver)._work.inf_pr_orig[b]

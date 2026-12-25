@@ -562,7 +562,7 @@ end
     # past the limit, such a phase ends the solve
     solver = solved()
     MadNLP.initialize_robust_restorer!(solver)
-    solver.RR.n_feasible_returns = MadNLP.MAX_FEASIBLE_RETURNS
+    solver.RR.n_feasible_returns[1] = MadNLP.MAX_FEASIBLE_RETURNS
     @test MadNLP.robust!(solver) == MadNLP.INFEASIBLE_PROBLEM_DETECTED
 end
 

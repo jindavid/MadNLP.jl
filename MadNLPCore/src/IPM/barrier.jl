@@ -62,57 +62,43 @@ end
 # Implement monotone update for feasibility restoration.
 # N.B: we always fall back to monotone update for restoration, no matter
 # the barrier update being used in the regular phase.
-function _update_monotone_RR!(
-    barrier::AbstractBarrierUpdate{T},
-    solver::AbstractMadNLPSolver{T},
-    sc::T
-) where T
-    RR = get_RR(solver)
-    inf_compl_mu_R = get_inf_compl_R(
-        get_x_lr(solver),
-        get_xl_r(solver),
-        get_zl_r(solver),
-        get_xu_r(solver),
-        get_x_ur(solver),
-        get_zu_r(solver),
-        RR.pp,
-        RR.zp,
-        RR.nn,
-        RR.zn,
-        RR.mu_R,
-        sc,
-    )
-    while RR.mu_R >= (barrier.mu_min::T) &&
-        max(RR.inf_pr_R,RR.inf_du_R,inf_compl_mu_R) <= get_opt(solver).barrier_tol_factor*RR.mu_R
-        mu_R = get_mu(
-            RR.mu_R,
-            (barrier.mu_min::T),
-            (barrier.mu_linear_decrease_factor::T),
-            (barrier.mu_superlinear_decrease_power::T),
-            get_opt(solver).tol,
-            get_opt(solver).barrier_tol_factor,
-        )
-        # At the floor, μ cannot decrease further
-        mu_R == RR.mu_R && break
-        RR.mu_R = mu_R
-        inf_compl_mu_R = get_inf_compl_R(
-            get_x_lr(solver),
-            get_xl_r(solver),
-            get_zl_r(solver),
-            get_xu_r(solver),
-            get_x_ur(solver),
-            get_zu_r(solver),
-            RR.pp,
-            RR.zp,
-            RR.nn,
-            RR.zn,
-            RR.mu_R,
-            sc,
-        )
-        RR.tau_R= max(get_opt(solver).tau_min,1-RR.mu_R)
-        RR.zeta = sqrt(RR.mu_R)
-        empty!(RR.filter)
-        push!(RR.filter,(get_theta_max(solver),-Inf))
+function _update_monotone_RR!(barrier::AbstractBarrierUpdate{T}, solver::AbstractMadNLPSolver{T}, sc, M) where {T}
+    RR::RobustRestorer = get_RR(solver)
+    compl_R_args = (complementarity_args(solver)..., RR.pp, RR.zp, RR.nn, RR.zn)
+    inf_compl_mu_R = colmap!(solver._work.v1, get_inf_compl_R, M, compl_R_args..., RR.mu_R, sc)
+    # the instances whose barrier sub-problem is solved
+    D = copy!(solver._masks.monotone, M)
+    while any(D)
+        for b in D
+            if !(
+                    RR.mu_R[b] >= (barrier.mu_min::T) &&
+                        max(RR.inf_pr_R[b], RR.inf_du_R[b], inf_compl_mu_R[b]) <= get_opt(solver).barrier_tol_factor * RR.mu_R[b]
+                )
+                drop!(D, b)
+                continue
+            end
+            mu_R = get_mu(
+                RR.mu_R[b],
+                (barrier.mu_min::T),
+                (barrier.mu_linear_decrease_factor::T),
+                (barrier.mu_superlinear_decrease_power::T),
+                get_opt(solver).tol,
+                get_opt(solver).barrier_tol_factor,
+            )
+            # At the floor, μ cannot decrease further
+            if mu_R == RR.mu_R[b]
+                drop!(D, b)
+                continue
+            end
+            RR.mu_R[b] = mu_R
+        end
+        colmap!(inf_compl_mu_R, get_inf_compl_R, D, compl_R_args..., RR.mu_R, sc)
+        for b in D
+            RR.tau_R[b] = max(get_opt(solver).tau_min, 1 - RR.mu_R[b])
+            RR.zeta[b] = sqrt(RR.mu_R[b])
+            empty!(RR.filter[b])
+            push!(RR.filter[b], (solver.theta_max[b], -Inf))
+        end
     end
     return
 end

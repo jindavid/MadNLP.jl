@@ -1,13 +1,13 @@
 # Workspace of the robust restoration phase
 
 mutable struct RobustRestorer{T, VT}
-    obj_val_R::T
+    obj_val_R::BatchVector{T}
     f_R::VT
     x_ref::VT
 
-    theta_ref::T
+    theta_ref::BatchVector{T}
     D_R::VT
-    obj_val_R_trial::T
+    obj_val_R_trial::BatchVector{T}
 
     pp::VT
     nn::VT
@@ -22,17 +22,17 @@ mutable struct RobustRestorer{T, VT}
     pp_trial::VT
     nn_trial::VT
 
-    inf_pr_R::T
-    inf_du_R::T
-    inf_compl_R::T
+    inf_pr_R::BatchVector{T}
+    inf_du_R::BatchVector{T}
+    inf_compl_R::BatchVector{T}
 
-    mu_R::T
-    tau_R::T
-    zeta::T
+    mu_R::BatchVector{T}
+    tau_R::BatchVector{T}
+    zeta::BatchVector{T}
 
-    filter::Vector{Tuple{T,T}}
+    filter::BatchVector{Vector{Tuple{T, T}}}
 
-    n_feasible_returns::Int
+    n_feasible_returns::BatchVector{Int}
 
     # feasibility fallback
     n_rescues::Int
