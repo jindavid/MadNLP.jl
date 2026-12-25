@@ -24,7 +24,7 @@ function madnlp(@nospecialize(model::AbstractNLPModel); specialize_model::Bool =
 end
 
 """
-    madnlp(models::AbstractVector{<:AbstractNLPModel}; options...)
+    madnlp(models::AbstractVector{<:AbstractNLPModel}; max_running = nothing, options...)
 
 Solve the models `models` together, in one [`MadNLPSolver`](@ref) with the options `options`. Return
 a vector of [`MadNLPExecutionStats`](@ref), the result of each model. On the CPU it is the result of
@@ -36,23 +36,41 @@ of the same classes (the same variables and constraints have finite lower and up
 the same ones are fixed or equalities). Their data (starting points, bounds, the values of their
 functions) may differ. Each model is wrapped in a `MadNLP.ModelBarrier`, unless
 `specialize_model = true`.
+
+With `max_running`, the instances start from a queue. At most `max_running` of them run at a time, and the
+solver has the memory for as many: when instances end, the next ones start in their place, beside those that
+still run. With a queue,
+- `models[k]` is read when instance `k` starts, so a vector may build its models. (`models[1]` gives the
+  structure and is read once more before.) An instance other than the first one that cannot be read, or has
+  another structure, ends alone with the status `INTERNAL_ERROR`;
+- the vectors of the results are on the host, also those of models on a GPU;
+- `max_iter` and `max_wall_time` are limits for each instance, from its start on.
+
+After an exception that ends the solve, such as an interrupt, the results so far are those of
+`solve!(solver, results)`, or of `madnlp` with `rethrow_error = false`. An instance that has not started
+has the status `INITIAL`.
 """
-function madnlp(@nospecialize(models::AbstractVector{<:AbstractNLPModel}); specialize_model::Bool = false, kwargs...)
-    batch = BatchedModels(specialize_model ? models : map(ModelBarrier, models))
-    return Base.invokelatest(_madnlp, batch; kwargs...)
+function madnlp(@nospecialize(models::AbstractVector{<:AbstractNLPModel}); max_running::Union{Nothing, Integer} = nothing, specialize_model::Bool = false, kwargs...)
+    return Base.invokelatest(_madnlp, batch_model(models, max_running, !specialize_model); max_running, kwargs...)
 end
 
 """
     madnlp(nlp::NLPModels.AbstractBatchNLPModel; options...)
+    madnlp(b -> nlp; max_running, options...)
 
 Solve the instances of the model `nlp` of the batch API of NLPModels as `madnlp(models)` does, with
 evaluations of all instances in one call. (With fixed variables, the last bits can differ: a model
 of one instance is not evaluated again at a point of the same norm.) The model is wrapped in a
 `MadNLP.BatchModelBarrier`, unless `specialize_model = true`.
+
+The second form calls a function that builds the model with at most `b = max_running` columns. If it has more
+instances ([`ninstances`](@ref)) than columns, [`load_instances!`](@ref) puts the instances of the queue into
+the columns. Such a model has a queue also without `max_running`.
 """
-function madnlp(@nospecialize(nlp::NLPModels.AbstractBatchNLPModel); specialize_model::Bool = false, kwargs...)
-    return Base.invokelatest(_madnlp, specialize_model ? nlp : BatchModelBarrier(nlp); kwargs...)
+function madnlp(@nospecialize(nlp::NLPModels.AbstractBatchNLPModel); max_running::Union{Nothing, Integer} = nothing, specialize_model::Bool = false, kwargs...)
+    return Base.invokelatest(_madnlp, batch_model(nlp, max_running, !specialize_model); max_running, kwargs...)
 end
+madnlp(build::Function; max_running::Integer, kwargs...) = madnlp(batch_model(build, max_running); max_running, kwargs...)
 
 function _madnlp(nlp::Union{AbstractNLPModel, NLPModels.AbstractBatchNLPModel}; kwargs...)
     solver = MadNLPSolver(nlp; kwargs...)
@@ -63,12 +81,11 @@ function _madnlp(nlp::Union{AbstractNLPModel, NLPModels.AbstractBatchNLPModel}; 
     return Base.invokelatest(solve!, solver)
 end
 
-function initialize!(solver::AbstractMadNLPSolver{T}) where T
+# The start of the instances of the mask `M`, which an instance leaves whose first evaluation fails
+function initialize!(solver::AbstractMadNLPSolver{T}, M = copy!(solver._masks.init, allcolumns(solver))) where {T}
 
     nlp = get_nlp(solver)
     opt = get_opt(solver)
-    # (an instance whose first evaluation fails leaves the mask)
-    M = copy!(solver._masks.init, allcolumns(solver))
 
     # Initializing variables
     @trace(get_logger(solver),"Initializing variables.")
@@ -134,6 +151,39 @@ function initialize!(solver::AbstractMadNLPSolver{T}) where T
     end
     return
 end
+
+# The columns of the mask `M` as the constructor leaves them, for an instance that takes the place of another
+# one: the vectors that it fills, the values of the instances, and what the KKT systems, their linear solvers
+# and the refinement keep. (`initialize!` sets the other vectors before they are read.)
+function reset!(solver::AbstractMadNLPSolver{T}, M) where {T}
+    for x in (full(get_x(solver)), full(get_f(solver)), full(get_zl(solver)), full(get_zu(solver)), get_c(solver), get_rhs(solver))
+        foreach_column(fill!, M, x, zero(T))
+    end
+    foreach(x -> reset_values!(x, M), (solver, get_inertia_corrector(solver), get_RR(solver), get_watchdog(solver)))
+    reset!(get_iterator(solver), M)
+    ls = get_kkt(solver).linear_solver
+    for b in M
+        reset!(column(get_kkt(solver), b))
+        reset!(ls, b)
+        attach_counters!(column(ls, b), solver.icnt[b])
+    end
+    return
+end
+# The values of the instances of `M` in the fields of `x` that have a value per instance
+function reset_values!(x, M)
+    for i in 1:nfields(x)
+        v = getfield(x, i)
+        v isa BatchVector && foreach(b -> v[b] = initial_value(eltype(v)), M)
+    end
+    return
+end
+# The value of an instance that starts: zero for a number, a count and a flag, an empty filter, ...
+initial_value(::Type{T}) where {T} = T()
+initial_value(::Type{T}) where {T <: Real} = zero(T)
+initial_value(::Type{Tuple{T, T}}) where {T} = (zero(T), zero(T))
+initial_value(::Type{String}) = " "
+initial_value(::Type{Status}) = REGULAR
+initial_value(::Type{MadNLPCounters}) = MadNLPCounters(start_time = _now())
 
 abstract type DualInitializeOptions end
 struct DualInitializeSetZero <: DualInitializeOptions end
@@ -215,7 +265,8 @@ in `stats` by modifying inplace the values. The options are specified in `kwargs
 
 The solver of a batch of models returns, and takes as `stats`, a vector of `MadNLPExecutionStats`.
 Those of a model of the batch API get new vectors in each solve, which on a GPU are the columns of one
-array for all instances: `copy` a vector to keep it without the others.
+array for all instances: `copy` a vector to keep it without the others. With `max_running`, the vectors
+of the results are on the host.
 """
 solve!(solver::AbstractMadNLPSolver; kwargs...) = solve!(solver, execution_stats(solver, get_nlp(solver)); kwargs...)
 function solve!(solver::AbstractMadNLPSolver, stats::Union{MadNLPExecutionStats, AbstractVector{<:MadNLPExecutionStats}}; kwargs...)
@@ -231,19 +282,30 @@ function solve!(solver::AbstractMadNLPSolver, stats::Union{MadNLPExecutionStats,
     end
 
     _reset_regions!(get_cnt(solver))
-    sweeps = 0
+    sweeps = idle = 0
+    single, queue = is_single(solver), has_queue(solver)
+    # (instances that do not start keep the status INITIAL, not the result of another solve)
+    queue && any(s -> s.status != INITIAL, stats) && copyto!(stats, execution_stats(solver, get_nlp(solver)))
     try
         if all(==(INITIAL), solver.status)
             @notice(get_logger(solver),"This is $(introduce()), running with $(introduce(get_kkt(solver).linear_solver))\n")
-            nbatch(solver) > 1 && @notice(get_logger(solver), @sprintf("Number of instances in the batch.....................: %8i", nbatch(solver)))
+            single || @notice(get_logger(solver), @sprintf("Number of instances in the batch.....................: %8i", ninstances(solver)))
+            queue && @notice(get_logger(solver), @sprintf("Number of instances that run at a time...............: %8i", nbatch(solver)))
             print_init(instance(solver))
-            @phase_region get_cnt(solver) :initialize_time initialize!(solver)
-        else # resolving the problem
+            queue || @phase_region get_cnt(solver) :initialize_time initialize!(solver)
+        elseif !queue # resolving the problem
             fill!(solver.status, REGULAR)
             reinitialize!(solver)
         end
+        if queue # all columns are free, and the instances start from the first one on
+            fill!(solver.rescue, REGULAR)
+            fill!(solver.instance_index, 0)
+            solver.n_started = 0
+        end
 
-        while any(b -> is_running(solver, b), allcolumns(solver))
+        while any(b -> is_running(solver, b), allcolumns(solver)) || (queue && n_waiting(solver) > 0)
+            # (through invokelatest, so that the code of the queue is compiled only for solvers that have one)
+            queue && (idle = Base.invokelatest(refill!, solver, stats, idle)::Int)
             print_sweep(solver, sweeps; header = true)
             sweep!(solver)
             print_sweep(solver, sweeps)
@@ -260,14 +322,14 @@ function solve!(solver::AbstractMadNLPSolver, stats::Union{MadNLPExecutionStats,
     finally
         timer_flush!(get_cnt(solver).timer, get_cnt(solver))
         get_cnt(solver).total_time = _now() - get_cnt(solver).start_time
-        if nbatch(solver) == 1
+        if single
             s = instance(solver)
             if !(get_status(s) < SOLVE_SUCCEEDED)
                 print_summary(s)
             end
             @notice(get_logger(solver), "$(Base.text_colors[color_status(get_status(s))])EXIT: $(get_status_output(get_status(s), get_opt(solver)))$(Base.text_colors[:normal])")
         else
-            print_batch_summary(solver, sweeps)
+            print_batch_summary(solver, stats, sweeps)
         end
         get_opt(solver).disable_garbage_collector &&
             (GC.enable(true); @warn(get_logger(solver),"Julia garbage collector is turned back on"))
@@ -280,26 +342,123 @@ function solve!(solver::AbstractMadNLPSolver, stats::Union{MadNLPExecutionStats,
     return stats
 end
 
-# The results of the solver of one model, or of a batch of models
+#=
+    The queue
+
+A solver has a queue with the option `max_running`, or if its model has more instances than columns. The
+instances start in their order, at first one in each column, and one that ends gives its column to the next
+one. The steps of a sweep do not know of it: between two sweeps, `refill!` writes the results of instances
+that have ended and starts others in their columns.
+=#
+n_waiting(solver::AbstractMadNLPSolver) = ninstances(solver) - solver.n_started
+
+# The start of a few instances takes about as long as that of many on a GPU, and the running ones wait for it. Also, a
+# sweep has the calls of its most demanding instance, so that instances at different points of their solves make
+# all sweeps longer. So the free columns are filled together: once they have cost START_SWEEPS sweeps of all
+# columns, or when they suffice for all instances that wait, or when no instance runs. Returns this cost so far, in
+# columns times sweeps.
+const START_SWEEPS = 24
+function refill!(solver::AbstractMadNLPSolver, stats, idle)
+    n, B = n_waiting(solver), nbatch(solver)
+    n > 0 || return 0
+    slots = [b for b in allcolumns(solver) if !is_running(solver, b)]
+    idle += length(slots)
+    length(slots) >= min(n, B) || idle >= START_SWEEPS * B || return idle
+    resize!(slots, min(n, length(slots)))
+    update_stats!(stats, solver, slots)
+    start!(solver, stats, slots, solver.n_started .+ (1:length(slots)))
+    return 0
+end
+
+function start!(solver::AbstractMadNLPSolver, stats, slots, instances)
+    # (0 until the data of the next instance are in place: an interrupt leaves no result of one to another)
+    foreach(b -> solver.instance_index[b] = 0, slots)
+    solver.n_started = last(instances)
+    M = copy!(solver._masks.init, slots)
+    @phase_region get_cnt(solver) :initialize_time begin
+        reset!(solver, M)
+        load!(solver, stats, slots, instances)
+        initialize!(solver, filter!(b -> solver.instance_index[b] > 0, M))
+    end
+    return
+end
+
+# The data of the instances `instances` into the columns `slots`: those of a vector of models one by one, those of
+# a model of the batch API in one call, or after an exception one by one. An instance that cannot be loaded ends with
+# its exception, and its column stays free.
+function load!(solver::AbstractMadNLPSolver, stats, slots, instances)
+    nlp, opt = get_nlp(solver), get_opt(solver)
+    each_alone() = foreach((b, k) -> load!(solver, stats, [b], [k]), slots, instances)
+    length(slots) > 1 && nlp isa BatchedModels && return each_alone()
+    try
+        load_instances!(nlp, slots, instances)
+        cb = renew_callback(
+            get_cb(solver), nlp, copy!(solver._masks.start, slots); opt.fixed_variable_treatment, opt.equality_treatment,
+        )
+        set_cb!(solver, cb)
+        foreach((b, k) -> solver.instance_index[b] = k, slots, instances)
+    catch e
+        e isa InterruptException && rethrow()
+        length(slots) > 1 && return each_alone()
+        solver.status[only(slots)] = stats[only(instances)].status = exception_status(e)
+        @warn(get_logger(solver), "Instance $(only(instances)) of the batch cannot be loaded: $(sprint(showerror, e))")
+    end
+    return
+end
+
+# The results of the solver of one model, or of the first `N` instances of a batch. With a queue they are on the
+# host, since those of all instances may not fit on the device.
 execution_stats(solver, nlp) = MadNLPExecutionStats(instance(solver))
-function execution_stats(solver, nlp::NLPModels.AbstractBatchNLPModel)
-    # (`update_stats!` sets the vectors for a model evaluated in one call)
-    sizes = get_cb(solver) isa MadCore.TogetherCallback ? (0, 0) : (get_nvar(nlp), get_ncon(nlp))
-    return [MadNLPExecutionStats(undef, instance(solver, b), sizes...) for b in allcolumns(solver)]
+function execution_stats(solver, nlp::NLPModels.AbstractBatchNLPModel, N = ninstances(nlp))
+    x0 = get_x0(get_nlp(instance(solver)))
+    x = has_queue(solver) ? similar(Array{eltype(x0)}, 0) : x0
+    # (without a queue, `update_stats!` sets the vectors of a model of the batch API)
+    n, m = get_cb(solver) isa MadCore.TogetherCallback && !has_queue(solver) ? (0, 0) : (get_nvar(nlp), get_ncon(nlp))
+    return [MadNLPExecutionStats(get_opt(solver), x, n, m) for _ in 1:N]
 end
 update_stats!(stats::MadNLPExecutionStats, solver) = update!(stats, instance(solver))
-function update_stats!(stats::AbstractVector{<:MadNLPExecutionStats}, solver)
-    if get_cb(solver) isa MadCore.TogetherCallback
-        # the vectors of all instances of a batch model together: those of an instance are their columns
-        n, m = get_nvar(get_nlp(solver)), get_ncon(get_nlp(solver))
-        vectors = map(len -> similar_batch(get_y(solver), len), (n, m, n, n, m))
-        _unpack_solution!(vectors, solver)
-        foreach(b -> MadCore._set_vectors!(stats[b], map(A -> owned_column(A, b), vectors)...), allcolumns(solver))
-    else
-        foreach(b -> _unpack_solution!(MadCore._vectors(stats[b]), instance(solver, b)), allcolumns(solver))
+# The results of the instances in the columns `slots`
+function update_stats!(stats::AbstractVector{<:MadNLPExecutionStats}, solver, slots = allcolumns(solver))
+    slots = filter(b -> solver.instance_index[b] > 0, slots)
+    isempty(slots) && return stats
+    results = [stats[solver.instance_index[b]] for b in slots]
+    foreach((r, b) -> MadCore.update_values!(r, instance(solver, b)), results, slots)
+    together, y = get_cb(solver) isa MadCore.TogetherCallback, get_y(solver)
+    if !together && (!has_queue(solver) || column(y, 1) isa Array)
+        foreach((r, b) -> _unpack_solution!(MadCore._vectors(r), instance(solver, b)), results, slots)
+        return stats
     end
-    foreach(b -> MadCore.update_values!(stats[b], instance(solver, b)), allcolumns(solver))
+    # the vectors of all instances together: those of an instance are their columns
+    n, m = get_nvar(get_nlp(solver)), get_ncon(get_nlp(solver))
+    vectors = map(len -> similar_batch(y, len), (n, m, n, n, m))
+    if together
+        _unpack_solution!(vectors, solver)
+    else
+        foreach(b -> _unpack_solution!(map(A -> column(A, b), vectors), instance(solver, b)), slots)
+    end
+    if has_queue(solver)
+        _copy_to_host!(results, map(A -> MadCore._matrix(A)[:, slots], vectors))
+    else
+        foreach((r, b) -> MadCore._set_vectors!(r, map(A -> owned_column(A, b), vectors)...), results, slots)
+    end
     return stats
+end
+# The matrices `vectors` of a device, with a column for each of `results`, into their vectors on the host. A
+# copy from a GPU costs as much as about 10^4 more numbers. So the vectors of small instances are copied
+# together, in blocks through one buffer. (A buffer for all of them would take longer to allocate than to fill.)
+function _copy_to_host!(results, vectors)
+    X = vcat(vectors...)
+    len = size(X, 1)
+    buffer = Matrix{eltype(X)}(undef, len, clamp(2^19 ÷ len, 1, length(results)))
+    for block in Iterators.partition(eachindex(results), size(buffer, 2))
+        copyto!(buffer, 1, X, (first(block) - 1) * len + 1, len * length(block))
+        i = 1
+        for r in results[block], v in MadCore._vectors(r)
+            copyto!(v, 1, buffer, i, length(v))
+            i += length(v)
+        end
+    end
+    return
 end
 # In a batch, a model that throws at the evaluations for the multipliers of its fixed variables
 # (`update_z!`, the last step) keeps its other results, and those of the other instances.
@@ -338,7 +497,7 @@ function fail!(solver::MadNLPSolver, b, e::Exception)
     # an objective that is not a number at the first point is not kept
     e isa InvalidNumberException && e.callback == :obj && (solver.obj_val[b] = 0)
     e isa InvalidNumberException ||
-        @warn(get_logger(solver), "Instance $b of the batch ends with an exception: $(sprint(showerror, e))")
+        @warn(get_logger(solver), "Instance $(solver.instance_index[b]) of the batch ends with an exception: $(sprint(showerror, e))")
     return
 end
 fail!(v::InstanceView, b, e::Exception) = fail!(getfield(v, :solver), getfield(v, :b), e)
@@ -425,7 +584,7 @@ end
 
 function reached_limit(solver::AbstractMadNLPSolver, b)
     solver.icnt[b].k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
-    _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
+    _now() - solver.icnt[b].start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
     return nothing
 end
 

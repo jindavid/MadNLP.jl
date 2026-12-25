@@ -106,7 +106,7 @@ function rescue_iteration!(solver::AbstractMadNLPSolver, F)
         status[b] = solver.rescue[b]
         if !(s.iter < max_iter && norm_c[b] > s.tol)
             drop!(D, b)
-        elseif _now() - get_cnt(solver).start_time >= opt.max_wall_time
+        elseif _now() - solver.icnt[b].start_time >= opt.max_wall_time
             status[b] = MAXIMUM_WALLTIME_EXCEEDED
             drop!(D, b)
         elseif !(get_intermediate_callback(solver)(instance(solver, b), UserCallbackRobust())::Bool)

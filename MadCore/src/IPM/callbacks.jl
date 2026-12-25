@@ -40,7 +40,7 @@ get_cnt(solver::AbstractMadNLPSolver, b) = get_cnt(solver)
 
 # Call `f()`. In a batch of several instances, an exception ends only the instances `M` (`fail!`).
 @inline function or_fail!(f::F, solver::AbstractMadNLPSolver, M) where {F}
-    nbatch(solver) == 1 && return f()
+    is_single(solver) && return f()
     try
         f()
     catch e

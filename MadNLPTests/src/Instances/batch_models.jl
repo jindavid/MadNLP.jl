@@ -39,11 +39,11 @@ maratos_models() = map(range(0.2, 6.0; length = 5)) do t
     NLPModelsJuMP.MathOptNLPModel(m)
 end
 
-# A maximization with a fixed variable
-fixed_max_models() = map([[0.5, 0.5, 0.5, 0.5], [1.5, 0.0, -1.0, 0.2], [-1.0, 0.0, 1.0, 1.0]]) do x0
+# A maximization with a fixed variable, whose value differs
+fixed_max_models() = map([([0.5, 0.5, 0.5, 0.5], 0.7), ([1.5, 0.0, -1.0, 0.2], 0.4), ([-1.0, 0.0, 1.0, 1.0], 0.9)]) do (x0, x2)
     m = Model()
     @variable(m, -2 <= x[i = 1:4] <= 2, start = x0[i])
-    fix(x[2], 0.7; force = true)
+    fix(x[2], x2; force = true)
     @constraint(m, x[1]^2 + x[2] * x[3] + x[4] <= 2.0)
     @constraint(m, x[1] * x[4] + x[3] == 0.5)
     @objective(m, Max, x[1] * x[2] - (x[1] - 1)^2 - x[2] * x[3]^2 - (x[4] - 0.3)^4)

@@ -21,9 +21,9 @@ function (cb::TraceCallback)(s::MadNLP.AbstractMadNLPSolver, mode)
 end
 
 # The result of an instance: its statistics and its counters, without the timings
-function outcome(s::MadNLP.AbstractMadNLPSolver)
-    stats = MadNLP.update!(MadNLP.MadNLPExecutionStats(s), s)
-    c = s.cnt
+outcome(s::MadNLP.AbstractMadNLPSolver) = outcome(MadNLP.update!(MadNLP.MadNLPExecutionStats(s), s))
+function outcome(stats::MadNLP.MadNLPExecutionStats)
+    c = stats.counters
     return (
         stats.status, stats.iter, stats.objective, stats.solution, stats.constraints, stats.multipliers,
         stats.multipliers_L, stats.multipliers_U, stats.dual_feas, stats.primal_feas,
@@ -34,32 +34,32 @@ function outcome(s::MadNLP.AbstractMadNLPSolver)
     )
 end
 
-# The `WrappedSolver` of instance `b`, behind the shifts of ShiftedPreset
-wrapped(solver, b) = MadNLP.column(solver.kkt.linear_solver, b).inner
+# The `WrappedSolver` of instance `b`, under ShiftedPreset behind its shifts
+function wrapped(solver, b)
+    ls = MadNLP.column(solver.kkt.linear_solver, b).wrapped
+    return ls isa MadNLPTests.WrappedSolver ? ls : ls.inner
+end
 
-# Solve each model alone and the models as a batch; return the batch solver, whether the trace and
-# the result of each instance are those of its model alone (`isequal`), and the traces. The models are
-# behind a `ModelBarrier`, so that the solvers of all families have one type for each preset. With
-# `linear_solver = WrappedSolver`, `shapes[b]` changes the solutions of the linear solver of model `b`.
-function fidelity(models; shapes = nothing, options...)
+# Solve each model alone and the models as a batch, of which `max_running` run at a time; return the batch
+# solver, whether the trace and the result of each instance are those of its model alone (`isequal`), the
+# traces, and the results. The models are behind a `ModelBarrier`, so that the solvers of all families have
+# one type for each preset. With `linear_solver = WrappedSolver`, `shapes[k]` changes the solutions of the
+# linear solver of model `k`. `solve!` solves the batch.
+function fidelity(models; max_running = length(models), shapes = nothing, solve! = MadNLP.solve!, options...)
     singles = map(eachindex(models)) do b
         reset_evals!(models[b])
         cb = TraceCallback([Any[]])
         solver = MadNLP.MadNLPSolver(MadNLP.ModelBarrier(models[b]); print_level = MadNLP.ERROR, rethrow_error = false, intermediate_callback = cb, options...)
         shapes === nothing || (wrapped(solver, 1).shape = shapes[b])
-        MadNLP.solve!(solver)
-        (only(cb.traces), outcome(MadNLP.instance(solver)))
+        (only(cb.traces), outcome(MadNLP.solve!(solver)))
     end
     foreach(reset_evals!, models)
     cb = TraceCallback([Any[] for _ in models])
-    batch = MadNLP.MadNLPSolver(MadNLP.BatchedModels(map(MadNLP.ModelBarrier, models)); print_level = MadNLP.ERROR, rethrow_error = false, intermediate_callback = cb, options...)
-    shapes === nothing || foreach(b -> wrapped(batch, b).shape = shapes[b], eachindex(models))
-    MadNLP.solve!(batch)
-    same = [
-        isequal(cb.traces[b], singles[b][1]) && isequal(outcome(MadNLP.instance(batch, b)), singles[b][2])
-            for b in eachindex(models)
-    ]
-    return batch, same, first.(singles)
+    batch = MadNLP.MadNLPSolver(map(MadNLP.ModelBarrier, models); max_running, print_level = MadNLP.ERROR, rethrow_error = false, intermediate_callback = cb, options...)
+    shapes === nothing || foreach(b -> wrapped(batch, b).shape = x -> shapes[batch.instance_index[b]](x), 1:MadNLP.nbatch(batch))
+    results = solve!(batch)
+    same = [isequal(cb.traces[k], singles[k][1]) && isequal(outcome(results[k]), singles[k][2]) for k in eachindex(models)]
+    return batch, same, first.(singles), results
 end
 
 # Nonconvex: the inertia correction perturbs the Hessian
@@ -89,7 +89,7 @@ const LINE_SEARCH_CASES = (
     (-1.0, [0.0, 0.0, 1.0, 0.0]), (3.0, [0.5, 0.50005, 1.0, 0.0]), (-1.0, [0.6, 0.60005, 1.0, 0.0]),
 )
 
-# A model whose evaluations fail. `throws` holds the evaluations that throw (`:obj`, `:grad`, `:cons`,
+# A model whose evaluations fail. `throws` holds the evaluations that throw `exception` (`:obj`, `:grad`, `:cons`,
 # `:jac`, `:hess`, `:jtprod`), each from its given count on; `nans` those with a value that is not a
 # number: the objective, the constraints and the Jacobian at the given count, the Hessian from it on.
 struct FailingModel{T, M <: NLPModels.AbstractNLPModel{T, Vector{T}}} <: NLPModels.AbstractNLPModel{T, Vector{T}}
@@ -99,16 +99,17 @@ struct FailingModel{T, M <: NLPModels.AbstractNLPModel{T, Vector{T}}} <: NLPMode
     throws::Dict{Symbol, Int}
     nans::Dict{Symbol, Int}
     evals::Dict{Symbol, Int}
+    exception::Exception
 end
-FailingModel(inner; throws = (;), nans = (;)) =
-    FailingModel(inner, inner.meta, NLPModels.Counters(), Dict{Symbol, Int}(pairs(throws)), Dict{Symbol, Int}(pairs(nans)), Dict{Symbol, Int}())
+FailingModel(inner; throws = (;), nans = (;), exception = ErrorException("this evaluation of the model is not available")) =
+    FailingModel(inner, inner.meta, NLPModels.Counters(), Dict{Symbol, Int}(pairs(throws)), Dict{Symbol, Int}(pairs(nans)), Dict{Symbol, Int}(), exception)
 # the counts of the evaluations of a model, from zero for each solve
 reset_evals!(m) = nothing
 reset_evals!(m::FailingModel) = empty!(m.evals)
 # the count of an evaluation, which throws or not, and its result
 function evaluate(f, m::FailingModel, name)
     k = m.evals[name] = get(m.evals, name, 0) + 1
-    k >= get(m.throws, name, typemax(Int)) && error("the evaluation $name of this model is not available")
+    k >= get(m.throws, name, typemax(Int)) && throw(m.exception)
     y = f()
     nan = get(m.nans, name, 0)
     (k == nan || name === :hess && 0 < nan < k) || return y
@@ -127,6 +128,17 @@ NLPModels.hess_structure!(m::FailingModel, I::AbstractVector{T}, J::AbstractVect
 NLPModels.hess_coord!(m::FailingModel{T}, x, y, H::AbstractVector; obj_weight = one(T)) where {T} =
     evaluate(() -> NLPModels.hess_coord!(m.inner, x, y, H; obj_weight), m, :hess)
 
+const PRESETS = ((;), (; preset = MadNLP.CondensedPreset), (; preset = MadNLP.ShiftedPreset))
+const FAMILIES = (
+    "different finishing sweeps" => () -> [MadNLPTests.HS15Model(; x0, dense = false) for x0 in ([1.0, 1.0], [-2.0, 1.0], [0.5, 3.0], [3.0, -1.0])],
+    "soft restoration and robust phase beside regular iterations" => MadNLPTests.restoration_models,
+    "infeasible instances: robust phase and feasibility rescue" => MadNLPTests.disk_models,
+    "second-order corrections" => MadNLPTests.maratos_models,
+    "inertia correction" => () -> [nonconvex_model(x0) for x0 in ([0.1, 0.1], [0.5, -0.3], [-0.2, 0.4], [1.2, 0.1])],
+    "fixed variable, maximization" => MadNLPTests.fixed_max_models,
+    "line search branches" => () -> [line_search_model(c, x0) for (c, x0) in LINE_SEARCH_CASES],
+)
+
 # The modes of the calls of the intermediate callback in the traces of the instances, and the
 # types of their steps
 modes(traces) = Set(t[1] for trace in traces for t in trace)
@@ -134,16 +146,6 @@ ftypes(traces) = Set(t[15] for trace in traces for t in trace)
 statuses(batch) = [MadNLP.instance(batch, b).status for b in 1:MadNLP.nbatch(batch)]
 
 @testset "Batches of several instances follow their single solves" begin
-    presets = ((;), (; preset = MadNLP.CondensedPreset), (; preset = MadNLP.ShiftedPreset))
-    families = (
-        "different finishing sweeps" => () -> [MadNLPTests.HS15Model(; x0, dense = false) for x0 in ([1.0, 1.0], [-2.0, 1.0], [0.5, 3.0], [3.0, -1.0])],
-        "soft restoration and robust phase beside regular iterations" => MadNLPTests.restoration_models,
-        "infeasible instances: robust phase and feasibility rescue" => MadNLPTests.disk_models,
-        "second-order corrections" => MadNLPTests.maratos_models,
-        "inertia correction" => () -> [nonconvex_model(x0) for x0 in ([0.1, 0.1], [0.5, -0.3], [-0.2, 0.4], [1.2, 0.1])],
-        "fixed variable, maximization" => MadNLPTests.fixed_max_models,
-        "line search branches" => () -> [line_search_model(c, x0) for (c, x0) in LINE_SEARCH_CASES],
-    )
     # what the instances go through, under the default options
     events = Dict(
         "different finishing sweeps" => (batch, traces) -> length(unique(length.(traces))) > 1,
@@ -155,26 +157,26 @@ statuses(batch) = [MadNLP.instance(batch, b).status for b in 1:MadNLP.nbatch(bat
         "second-order corrections" => (batch, traces) -> issubset(("F", "H"), ftypes(traces)),
         "line search branches" => (batch, traces) -> any(t -> ftypes([t]) == Set([" "]), traces),
     )
-    for (name, family) in families, options in presets
+    for (name, family) in FAMILIES, options in PRESETS
         @testset "$name $options" begin
             batch, same, traces = fidelity(family(); options...)
             @test all(same)
             isempty(options) && haskey(events, name) && @test events[name](batch, traces)
         end
     end
-    @testset "watchdog at every line search $options" for options in presets
+    @testset "watchdog at every line search $options" for options in PRESETS
         batch, same, traces = fidelity([line_search_model(c, x0) for (c, x0) in LINE_SEARCH_CASES]; watchdog_shortened_iter_trigger = 0, options...)
         @test all(same)
         @test "w" in ftypes(traces)
     end
     @testset "barrier rule $(nameof(typeof(barrier)))" for barrier in (MadNLP.QualityFunctionUpdate(), MadNLP.LOQOUpdate())
-        for family in (last(families[1]), last(families[3]), last(families[7]))
+        for family in (last(FAMILIES[1]), last(FAMILIES[3]), last(FAMILIES[7]))
             batch, same, _ = fidelity(family(); barrier)
             @test all(same)
         end
     end
     @testset "$kkt_system" for kkt_system in (MadNLP.SparseUnreducedKKTSystem, MadNLP.ScaledSparseKKTSystem)
-        batch, same, _ = fidelity(last(families[3])(); kkt_system)
+        batch, same, _ = fidelity(last(FAMILIES[3])(); kkt_system)
         @test all(same)
     end
     @testset "$name" for (name, options) in (
@@ -182,7 +184,7 @@ statuses(batch) = [MadNLP.instance(batch, b).status for b in 1:MadNLP.nbatch(bat
             "no inertia" => (; inertia_correction_method = MadNLP.InertiaIgnore),
             "Gauss-Newton rescue" => (; feasibility_fallback_method = :gauss_newton),
         )
-        for family in (last(families[2]), last(families[3]), last(families[5]))
+        for family in (last(FAMILIES[2]), last(FAMILIES[3]), last(FAMILIES[5]))
             batch, same, _ = fidelity(family(); options...)
             @test all(same)
         end
@@ -316,13 +318,12 @@ end
 end
 
 @testset "Failures of instances of a batch" begin
-    presets = ((;), (; preset = MadNLP.CondensedPreset), (; preset = MadNLP.ShiftedPreset))
     # the disk models of these data, the second one with the failures `options`
     failing(; options...) = [
         FailingModel(MadNLPTests.disk_model(1.0, [0.5, 0.5])), FailingModel(MadNLPTests.disk_model(1.0, [0.2, -0.3]); options...),
         FailingModel(MadNLPTests.disk_model(1.2, [0.2, -0.3])),
     ]
-    @testset "$name fails at the first point $options" for options in presets, (name, failure, status) in (
+    @testset "$name fails at the first point $options" for options in PRESETS, (name, failure, status) in (
                 ("the objective", (; nans = (; obj = 1)), MadNLP.INVALID_NUMBER_OBJECTIVE),
                 ((string(f), (; throws = (; f => 1)), MadNLP.INTERNAL_ERROR) for f in (:obj, :grad, :cons, :jac, :hess))...,
             )
@@ -331,7 +332,7 @@ end
         @test statuses(batch) == [MadNLP.SOLVE_SUCCEEDED, status, MadNLP.SOLVE_SUCCEEDED]
         @test name != "the objective" || iszero(batch.obj_val[2])
     end
-    @testset "failing evaluations $options" for options in presets
+    @testset "failing evaluations $options" for options in PRESETS
         models = [
             FailingModel(MadNLPTests.disk_model(1.0, [0.5, 0.5]); nans = (; cons = 3)),
             FailingModel(MadNLPTests.disk_model(1.0, [0.2, -0.3]); throws = (; hess = 4)),
@@ -406,8 +407,7 @@ end
 @testset "A second solve of a solver" begin
     solver_of(models; options...) = MadNLP.MadNLPSolver(models; print_level = MadNLP.ERROR, rethrow_error = false, options...)
     second_solve(models; options...) = (solver = solver_of(models; options...); MadNLP.solve!(solver); MadNLP.solve!(solver))
-    presets = ((;), (; preset = MadNLP.CondensedPreset), (; preset = MadNLP.ShiftedPreset))
-    @testset "$family $options" for options in presets, family in (:disk_models, :restoration_models, :fixed_max_models)
+    @testset "$family $options" for options in PRESETS, family in (:disk_models, :restoration_models, :fixed_max_models)
         models = getfield(MadNLPTests, family)()
         singles = [second_solve(model; options...) for model in models]
         @test all(r -> r.status in (MadNLP.SOLVE_SUCCEEDED, MadNLP.INFEASIBLE_PROBLEM_DETECTED), singles)
@@ -587,5 +587,311 @@ MadNLP.introduce(::TogetherSolver) = "LDL, all instances together"
         debug = masked_log(models; file_print_level = MadNLP.DEBUG)
         @test any(startswith("inst iter    objective"), debug)
         @test any(l -> occursin(r"^   2 +\d+r", l), debug)
+    end
+end
+
+# A vector of models that calls `on_read(k)` when model `k` is read
+struct HookedVector{M} <: AbstractVector{M}
+    models::Vector{M}
+    on_read::Any
+end
+Base.size(v::HookedVector) = size(v.models)
+Base.getindex(v::HookedVector, k::Int) = (v.on_read(k); v.models[k])
+
+# The first `nbatch` instances of the batch model `inner` as the columns of a model with `n` instances
+struct Columns{T, MT, M <: NLPModels.AbstractBatchNLPModel{T, MT}} <: NLPModels.AbstractBatchNLPModel{T, MT}
+    inner::M
+    n::Int
+    meta::NLPModels.BatchNLPModelMeta{T, MT}
+end
+Columns(inner, n) = Columns(inner, n, inner.meta)
+MadNLP.ninstances(c::Columns) = c.n
+for f in (:obj!, :grad!, :cons!, :jac_coord!)
+    @eval NLPModels.$f(c::Columns, X::AbstractMatrix, out::$(f == :obj! ? AbstractVector : AbstractMatrix)) = NLPModels.$f(c.inner, X, out)
+end
+NLPModels.hess_coord!(c::Columns, X::AbstractMatrix, Y::AbstractMatrix, w::AbstractVector, H::AbstractMatrix) = NLPModels.hess_coord!(c.inner, X, Y, w, H)
+NLPModels.jac_structure!(c::Columns, rows::AbstractVector, cols::AbstractVector) = NLPModels.jac_structure!(c.inner, rows, cols)
+NLPModels.hess_structure!(c::Columns, rows::AbstractVector, cols::AbstractVector) = NLPModels.hess_structure!(c.inner, rows, cols)
+
+# A callback that calls `on_iteration(k, iter)` at iteration `iter` of instance `k`
+struct HookCallback <: MadNLP.AbstractUserCallback
+    on_iteration::Any
+end
+(cb::HookCallback)(s::MadNLP.AbstractMadNLPSolver, mode) = (cb.on_iteration(MadNLP.instance_index(s), s.cnt.k); true)
+
+# Fill what the columns of a solver hold between two solves with values that the start of an instance must not read.
+spoiled(::Type{T}) where {T <: AbstractFloat} = T(NaN)
+spoiled(::Type{T}) where {T <: Integer} = T(10^6)
+spoiled(::Type{Bool}) = true
+spoiled(::Type{Tuple{T, T}}) where {T} = (T(NaN), T(NaN))
+function spoil!(x)
+    for i in 1:nfields(x)
+        v = getfield(x, i)
+        if v isa MadNLP.BatchMatrix
+            fill!(v, NaN)
+        elseif v isa MadNLP.AbstractKKTVector
+            fill!(MadNLP.full(v), NaN)
+        elseif v isa MadNLP.BatchCSC
+            fill!(SparseArrays.nonzeros(v), NaN)
+        elseif v isa MadNLP.BatchVector && eltype(v) <: Union{Real, Tuple}
+            fill!(v, spoiled(eltype(v)))
+        end
+    end
+    return
+end
+function spoil_columns!(solver)
+    index = copy(solver.instance_index)
+    foreach(spoil!, (solver, solver._work, solver.kkt, solver.iterator, solver.inertia_corrector, solver.RR, solver.watchdog))
+    copyto!(solver.instance_index, index)
+    solver.cb isa MadNLP.TogetherCallback && spoil!(solver.cb.evaluation)
+    for b in 1:MadNLP.nbatch(solver)
+        MadNLP.improve!(solver.kkt.linear_solver, b)
+        push!(solver.filter[b], (-Inf, -Inf))
+        solver.barrier_state[b] = MadNLP.AdaptiveBarrierState(false, 10, 0.0)
+        solver.resto_phase[b] = MadNLP.ROBUST
+        hasproperty(solver.kkt, :eq_shift) || continue
+        shift = solver.kkt.eq_shift[b]
+        shift.current = shift.override = shift.window_inf_pr = 1.0
+        shift.retries = shift.backoff = shift.backoff_until = shift.window_retries = shift.hold_until = 10^6
+    end
+    return
+end
+
+# Models of one structure for `(i, j) = (1, 2)`, `n = 3` and the default bounds
+function structured_model(start; i = 1, j = 2, n = 3, upper = 2.0)
+    m = MadNLPTests.Model()
+    MadNLPTests.@variable(m, 0 <= x[1:n] <= upper, start = start)
+    MadNLPTests.@constraint(m, x[i] * x[j] >= 1)
+    MadNLPTests.@objective(m, Min, sum((x[k] - 0.5)^2 for k in 1:n))
+    return MadNLPTests.NLPModelsJuMP.MathOptNLPModel(m)
+end
+
+# The instances of a queue take the columns of others, whatever these went through.
+@testset "A queue of instances" begin
+    orders(N) = (1:N, N:-1:1, [2:2:N; 1:2:N])
+    @testset "each instance as alone, $max_running at a time: $name $options" for (name, family) in FAMILIES, options in PRESETS, max_running in 1:3
+        models = family()
+        for order in orders(length(models))
+            batch, same, _ = fidelity(models[order]; max_running, options...)
+            @test MadNLP.nbatch(batch) == max_running && all(same)
+        end
+    end
+    inexact(x) = (x .*= 1 .+ 0.3 .* sin.(1:length(x)))
+    variants = (
+        (; watchdog_shortened_iter_trigger = 0), (; barrier = MadNLP.QualityFunctionUpdate()), (; barrier = MadNLP.LOQOUpdate()),
+        (; kkt_system = MadNLP.SparseUnreducedKKTSystem), (; kkt_system = MadNLP.ScaledSparseKKTSystem),
+        (; inertia_correction_method = MadNLP.InertiaFree), (; inertia_correction_method = MadNLP.InertiaIgnore),
+        (; feasibility_fallback_method = :gauss_newton), (; nlp_scaling = false), (; nlp_scaling_max_gradient = 1.0e-2), (; dual_initialized = true),
+        (; linear_solver = MadNLP.UmfpackSolver), (; linear_solver = LDLSolver),
+        # solves that fail and factorizations that are improved
+        (; linear_solver = MadNLPTests.WrappedSolver, shapes = fill(inexact, 5), max_iter = 50, feasibility_fallback = false),
+        (; linear_solver = MadNLPTests.WrappedSolver, shapes = fill(inexact, 5), max_iter = 50, preset = MadNLP.ShiftedPreset, krylov_max_iter = 2),
+    )
+    @testset "each instance as alone, $options" for options in variants
+        for (name, family) in FAMILIES[[2, 3, 5]]
+            _, same, _ = fidelity(reverse(family()); max_running = 3, options...)
+            @test all(same)
+        end
+    end
+    # Each instance starts as soon as a column is free, beside others in any phase. Of more than four, a few whose
+    # refinements are slow wait for further solves until the next sweep (`held`).
+    @testset "starts at once, beside instances that wait for further solves" begin
+        held_at_starts = 0
+        function solve_at_once!(solver)
+            stats = MadNLP.MadNLPCore.execution_stats(solver, solver.nlp)
+            solver.n_started = 0
+            fill!(solver.instance_index, 0)
+            while solver.n_started < length(stats) || any(b -> MadNLP.MadNLPCore.is_running(solver, b), 1:MadNLP.nbatch(solver))
+                n = solver.n_started
+                MadNLP.MadNLPCore.refill!(solver, stats, typemax(Int) ÷ 2)
+                solver.n_started > n && (held_at_starts += count(solver._work.held))
+                MadNLP.sweep!(solver)
+            end
+            return MadNLP.MadNLPCore.update_stats!(stats, solver)
+        end
+        for (_, family) in FAMILIES[[2, 3, 5, 7]], max_running in (3, 5, 8), krylov_max_cycles in (5, 20)
+            models = repeat(family(), 8)
+            shapes = [k % 7 == 3 ? inexact : identity for k in eachindex(models)]
+            _, same, _ = fidelity(
+                models; shapes, max_running, solve! = solve_at_once!, max_iter = 60, preset = MadNLP.ShiftedPreset,
+                linear_solver = MadNLPTests.WrappedSolver, krylov_max_iter = 2, krylov_max_cycles,
+            )
+            @test all(same)
+        end
+        @test held_at_starts > 10
+    end
+
+    # (behind the barriers, so that the solvers of the test sets below have few types)
+    models = [MadNLP.ModelBarrier(MadNLPTests.HS15Model(; x0, dense = false)) for x0 in ([1.0, 1.0], [-2.0, 1.0], [0.5, 3.0], [3.0, -1.0], [0.1, 0.1], [2.0, 2.0], [-1.0, -1.0], [0.0, 1.0])]
+    stacked(models, B) = MadNLP.BatchModelBarrier(MadNLPTests.StackedModels(models, B))
+    options = (; print_level = MadNLP.ERROR)
+    singles = [madnlp(model; options...) for model in models]
+    @testset "the results have the order of the models, $max_running at a time" for max_running in (1, 3, 8, 100)
+        solver = MadNLPSolver(models; max_running, options...)
+        @test MadNLP.nbatch(solver) == min(max_running, 8)
+        results = MadNLP.solve!(solver)
+        @test all(same_stats.(results, singles))
+        @test all(same_stats.(MadNLP.solve!(solver), singles))
+        @test all(same_stats.(madnlp(models; max_running, options...), singles))
+        # the function gets the number of columns that the batch model may have
+        @test all(same_stats.(madnlp(b -> MadNLPTests.StackedModels(models, b); max_running, options...), singles))
+        @test all(same_stats.(MadNLP.solve!(MadNLPSolver(b -> stacked(models, b); max_running, options...)), singles))
+    end
+    @testset "a model of the batch API, jtprod! $jtprod_available, $B at a time $options" for jtprod_available in (true, false), B in 1:3, options in PRESETS
+        for family in (MadNLPTests.fixed_max_models, MadNLPTests.disk_models)
+            results = madnlp(MadNLPTests.StackedModels(family(), B; jtprod_available); print_level = MadNLP.ERROR, options...)
+            @test all(same_stats.(results, [madnlp(model; print_level = MadNLP.ERROR, options...) for model in family()]))
+        end
+    end
+    @testset "a start reads nothing that the column holds, $name $preset" for preset in PRESETS, name in (:restoration_models, :disk_models, :fixed_max_models)
+        family = getfield(MadNLPTests, name)()
+        family = [family; family[end:-1:1]]
+        alone = [madnlp(model; options..., preset...) for model in family]
+        for batch in (map(MadNLP.ModelBarrier, family), stacked(family, 2))
+            solver = MadNLPSolver(batch; max_running = 2, options..., preset...)
+            MadNLP.solve!(solver)
+            spoil_columns!(solver)
+            @test all(same_stats.(MadNLP.solve!(solver), alone))
+        end
+    end
+
+    # an instance that fails leaves its column to the next one
+    data = ((1.0, [0.5, 0.5]), (1.0, [0.2, -0.3]), (1.2, [0.2, -0.3]), (3.0, [1.0, 1.0]))
+    failures = (
+        (; nans = (; obj = 1)), (; nans = (; cons = 3)), (; nans = (; hess = 4)), (; throws = (; obj = 1)), (; throws = (; grad = 1)),
+        (; throws = (; cons = 1)), (; throws = (; jac = 1)), (; throws = (; hess = 1)), (; throws = (; hess = 4)),
+    )
+    @testset "failure of instance $p, $max_running at a time $preset" for p in 1:4, max_running in 1:3, preset in PRESETS
+        for failure in failures, linear_solver in (isempty(preset) ? (; linear_solver = MadNLPTests.WrappedSolver) : (;), (;))
+            family = [FailingModel(MadNLPTests.disk_model(c, x0); (k == p ? failure : (;))...) for (k, (c, x0)) in enumerate(data)]
+            _, same, _ = fidelity(family; max_running, preset..., linear_solver...)
+            @test all(same)
+        end
+    end
+    # an instance of another structure than the first one ends alone, wherever it is
+    @testset "$name of instance $p, $max_running at a time" for p in 2:4, max_running in (1, 2, 4), (name, other) in (
+                "other sizes" => (; n = 4), "another pattern" => (; j = 3), "bounds of other classes" => (; upper = Inf),
+            )
+        family = [structured_model(0.8 + 0.1 * k; (k == p ? other : (;))...) for k in 1:4]
+        alone = [madnlp(model; options...) for model in family]
+        batches = Any[family]
+        # (without other instances to load, the constructor checks the columns of a model of the batch API)
+        name == "bounds of other classes" && max_running < 4 && push!(batches, b -> MadNLPTests.StackedModels(family, b))
+        for batch in batches
+            results = madnlp(batch; max_running, options...)
+            @test all(k -> same_stats(results[k], alone[k]), filter(!=(p), 1:4))
+            @test results[p].status == MadNLP.INTERNAL_ERROR && results[p].iter == 0 && iszero(results[p].solution)
+        end
+    end
+    @testset "instance $p cannot be read, $max_running at a time" for p in (2, 3, 6), max_running in (1, 3, 8)
+        reads = Int[]
+        results = madnlp(HookedVector(models, k -> (push!(reads, k); k == p && error("no data"))); max_running, options...)
+        @test all(k -> same_stats(results[k], singles[k]), filter(!=(p), 1:8))
+        @test results[p].status == MadNLP.INTERNAL_ERROR && results[p].iter == 0 && iszero(results[p].solution)
+        @test reads == [1; 1:8]
+    end
+    @testset "models of several types, $max_running at a time" for max_running in (1, 3, 8)
+        family = [isodd(k) ? model : FailingModel(model) for (k, model) in enumerate(models)]
+        @test !isconcretetype(eltype(family))
+        for batch in (family, HookedVector(family, identity))
+            @test all(same_stats.(MadNLP.solve!(MadNLPSolver(batch; max_running, options...)), singles))
+            @test all(same_stats.(madnlp(batch; max_running, options...), singles))
+        end
+    end
+    @testset "an exception of a model of the batch API ends the instances of the call" begin
+        family = [FailingModel(model; throws = k == 4 ? (; hess = 5) : (;)) for (k, model) in enumerate(models)]
+        results = madnlp(MadNLPTests.StackedModels(family, 2); options...)
+        failed = [r.status != MadNLP.SOLVE_SUCCEEDED for r in results]
+        @test failed[4] && count(failed) == 2 && results[4].status == MadNLP.INTERNAL_ERROR
+        @test all(same_stats.(results, singles) .| failed)
+    end
+
+    # the results of a solve that is stopped: those of the instances that finished, and none of the others
+    function check_stopped(results, status)
+        finished = [r.status == MadNLP.SOLVE_SUCCEEDED for r in results]
+        @test 0 < count(finished) < 8
+        @test all(same_stats.(results, singles) .| .!finished)
+        @test MadNLP.INITIAL in [r.status for r in results] && all(r -> r.status in (status, MadNLP.INITIAL), results[.!finished])
+        @test all(r -> r.status != MadNLP.INITIAL || r.iter == 0 && iszero(r.solution), results)
+        return
+    end
+    @testset "a solve that is stopped, $max_running at a time" for max_running in 1:3
+        stopping(e) = HookCallback((k, iter) -> k == 5 && iter == 3 && throw(e))
+        for batch in (models, stacked(models, max_running)), (e, status) in (
+                    (InterruptException(), MadNLP.USER_REQUESTED_STOP), (ErrorException("stop"), MadNLP.INTERNAL_ERROR),
+                )
+            stopped = (; max_running, intermediate_callback = stopping(e), options...)
+            check_stopped(madnlp(batch; rethrow_error = false, stopped...), status)
+            # the exception is thrown as by a solve without a queue, and `results` has the results so far
+            @test_throws typeof(e) madnlp(batch; stopped...)
+            solver = MadNLPSolver(batch; stopped...)
+            results = MadNLP.MadNLPCore.execution_stats(solver, solver.nlp)
+            @test_throws typeof(e) MadNLP.solve!(solver, results)
+            check_stopped(results, status)
+        end
+        # while instances are loaded, in the first solve and in the third one, whose results are not those of the second
+        stop = Ref(true)
+        hooked = HookedVector(models, k -> stop[] && k == 6 && throw(InterruptException()))
+        solver = MadNLPSolver(hooked; max_running, rethrow_error = false, options...)
+        check_stopped(MadNLP.solve!(solver), MadNLP.USER_REQUESTED_STOP)
+        stop[] = false
+        results = MadNLP.solve!(solver)
+        @test all(same_stats.(results, singles))
+        stop[] = true
+        check_stopped(MadNLP.solve!(solver, results), MadNLP.USER_REQUESTED_STOP)
+    end
+    @testset "an interrupt while the last results are written leaves the garbage collector on" begin
+        # (the only product with Jᵀ of a solve is that for the multipliers of the fixed variables)
+        family = [FailingModel(model; throws = k == 3 ? (; jtprod = 1) : (;), exception = InterruptException()) for (k, model) in enumerate(MadNLPTests.fixed_max_models())]
+        @test_throws InterruptException madnlp(family; max_running = 2, disable_garbage_collector = true, options...)
+        @test GC.enable(true)
+    end
+
+    @testset "when instances start" begin
+        solver = MadNLPSolver(models; max_running = 4, options...)
+        stats = MadNLP.MadNLPCore.execution_stats(solver, solver.nlp)
+        solver.n_started = 0
+        refill!(idle) = MadNLP.MadNLPCore.refill!(solver, stats, idle)
+        limit = 4 * MadNLP.MadNLPCore.START_SWEEPS
+        @test refill!(0) == 0 && solver.instance_index == 1:4
+        solver.status[2] = MadNLP.SOLVE_SUCCEEDED
+        @test refill!(3) == 4 && solver.n_started == 4 # a free column is counted
+        @test refill!(limit - 1) == 0 && solver.instance_index == [1, 5, 3, 4]
+        @test stats[2].status == MadNLP.SOLVE_SUCCEEDED && solver.status[2] == MadNLP.REGULAR
+        solver.status[[1, 3, 4]] .= MadNLP.SOLVE_SUCCEEDED
+        @test refill!(0) == 0 && solver.instance_index == [6, 5, 7, 8] # a column for each instance that waits
+        solver.status .= MadNLP.SOLVE_SUCCEEDED
+        @test refill!(0) == 0 && solver.instance_index == [6, 5, 7, 8]
+    end
+    @testset "the time limit of an instance counts from its start" begin
+        slow = HookCallback((k, iter) -> k == 2 && iter == 0 && sleep(2.1))
+        results = madnlp(models; max_running = 1, max_wall_time = 2.0, intermediate_callback = slow, options...)
+        @test results[2].status == MadNLP.MAXIMUM_WALLTIME_EXCEEDED && all(r -> r.status == MadNLP.SOLVE_SUCCEEDED, results[3:8])
+    end
+    @testset "arguments" begin
+        @test_throws ArgumentError madnlp(models; max_running = 0, options...)
+        @test_throws ArgumentError madnlp(b -> MadNLPTests.StackedModels(models, b); max_running = 0, options...)
+        @test_throws ArgumentError madnlp(MadNLPTests.StackedModels(models); max_running = 3, options...)
+        @test_throws ArgumentError madnlp(MadNLP.ModelBarrier{Float64, Vector{Float64}}[]; max_running = 3, options...)
+        @test_throws ArgumentError madnlp(models; max_running = 1, hessian_approximation = MadNLP.CompactLBFGS, options...)
+        # a queue of one instance is a batch too
+        @test_throws ArgumentError madnlp(models[1:1]; max_running = 3, hessian_approximation = MadNLP.CompactLBFGS, options...)
+        @test same_stats(only(madnlp(models[1:1]; max_running = 3, options...)), singles[1])
+        # more columns than instances, and more instances than columns without a method to load them
+        @test_throws ArgumentError madnlp(Columns(MadNLPTests.StackedModels(models), 5); options...)
+        results = madnlp(Columns(MadNLPTests.StackedModels(models[1:3]), 5); options...)
+        @test all(same_stats.(results[1:3], singles[1:3])) && all(r -> r.status == MadNLP.INTERNAL_ERROR, results[4:5])
+    end
+    @testset "log" begin
+        log = masked_log(models; max_running = 3)
+        @test any(l -> contains(l, "Number of instances in the batch") && endswith(l, " 8"), log)
+        @test any(l -> contains(l, "Number of instances that run at a time") && endswith(l, " 3"), log)
+        @test any(l -> occursin(r"^ +8  .*Optimal Solution Found", l), log)
+        lines = [parse.(Int, split(l)[2:4]) for l in log if occursin(r"^ {0,4}\d+  +\d+  +\d+  +\d+  ", l)]
+        @test all(l -> l[1] + l[2] <= 3, lines) && issorted(last.(lines)) && last(last(lines)) == 8
+        # the numbers of the instances that are not solved
+        failing = [k == 6 ? FailingModel(model; nans = (; obj = 1)) : FailingModel(model) for (k, model) in enumerate(models)]
+        log = masked_log(failing; max_running = 3)
+        @test any(l -> occursin(r"^ +1  .*Invalid number in NLP objective.* \(6\)", l), log)
     end
 end

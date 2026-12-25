@@ -116,6 +116,13 @@ mutable struct MadNLPSolver{
     resto_phase::BatchVector{Status} # RESTORE or ROBUST once the start of that phase has run, REGULAR otherwise
     resto_error::BatchVector{T} # the error of the soft restoration phase at its iterate (get_F)
 
+    # Whether the instances start from a queue, the instance in each column, 0 for a column that is free
+    # for the next one, and the number of instances that have started. (Without a queue, instance `b` is
+    # in column `b`.)
+    queue::Bool
+    instance_index::BatchVector{Int}
+    n_started::Int
+
     _work::W # the work values of each instance (`WORK_VALUES`)
     _masks::MK # the instances of the steps of a sweep (`MASKS`)
 end
@@ -129,7 +136,7 @@ const NLP_SOLVER_FIELDS = (
 )
 
 # Fields that only the solver reads, without getters and setters
-const INTERNAL_FIELDS = (:icnt, :ended, :rescue, :resto_phase, :resto_error, :_work, :_masks)
+const INTERNAL_FIELDS = (:icnt, :ended, :rescue, :resto_phase, :resto_error, :queue, :instance_index, :n_started, :_work, :_masks)
 
 # The fields with a value per instance. Their getters and setters read and write the value of a
 # solver of one instance; the solver itself reads the `BatchVector`s, `solver.mu[b]`.
@@ -188,10 +195,10 @@ batch_masks(B) = NamedTuple{MASKS}(ntuple(_ -> Mask(B), Val(length(MASKS))))
 """
     instance(solver::MadNLPSolver, b = 1)
 
-Instance `b` of the solver. Its fields (`instance(solver, b).mu`) and getters
-(`get_x(instance(solver, b))`) give the numbers and the vectors of instance `b`; an assignment sets a
-number (`instance(solver, b).mu = 0.1`). The intermediate callback is called with an instance. Its type
-is a subtype of `AbstractMadNLPSolver`, but not `MadNLPSolver`.
+Instance `b` of the solver, or with `max_running` the instance in its column `b`. Its fields
+(`instance(solver, b).mu`) and getters (`get_x(instance(solver, b))`) give the numbers and the vectors
+of the instance; an assignment sets a number (`instance(solver, b).mu = 0.1`). The intermediate callback
+is called with an instance. Its type is a subtype of `AbstractMadNLPSolver`, but not `MadNLPSolver`.
 
 The vectors share the memory of the solver: the next iteration changes them, and in a batch of
 several instances they are valid only as long as the solver exists. `copy` a vector to keep it.
@@ -221,9 +228,10 @@ end
 """
     instance_index(s)
 
-The number `b` of the instance `s = instance(solver, b)`, for example in the intermediate callback of a batch.
+The number of the instance `s` among those of its batch, for example in the intermediate callback. It is `b` for
+`s = instance(solver, b)`, unless with `max_running` another instance has taken this column.
 """
-instance_index(v::InstanceView) = getfield(v, :b)
+instance_index(v::InstanceView) = v.instance_index
 
 get_cnt(solver::MadNLPSolver, b) = solver.icnt[b]
 
@@ -269,10 +277,11 @@ function MadNLPSolver(nlp::AbstractNLPModel; kwargs...)
 end
 
 """
-    MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; options...)
+    MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; max_running = nothing, options...)
 
 Instantiate a `MadNLPSolver` of a batch of models of one structure (see [`madnlp`](@ref)), or of a
-model of the batch API of NLPModels (`NLPModels.AbstractBatchNLPModel`). [`solve!`](@ref) returns a
+model of the batch API of NLPModels (`NLPModels.AbstractBatchNLPModel`), or of a function `b -> model`
+that builds one with at most `b = max_running` columns. [`solve!`](@ref) returns a
 vector of [`MadNLPExecutionStats`](@ref), the result of each model, and [`instance`](@ref)`(solver, b)`
 is the solver of model `b`.
 
@@ -283,17 +292,49 @@ linear solver of an instance ends that instance only, whatever `rethrow_error`. 
 model of the batch API ends all the instances that it evaluates: such a model returns values that are
 not finite where an instance cannot be evaluated. The batch needs a sparse KKT system with the exact
 Hessian.
+
+With `max_running`, the solver has at most as many columns, each for one instance at a time, and the instances
+start from a queue in `solve!`. `instance(solver, b)` is then the instance in column `b`, and
+[`instance_index`](@ref) gives its number. A second `solve!` starts with the first instance again.
 """
-MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; kwargs...) = MadNLPSolver(BatchedModels(models); kwargs...)
+MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; max_running::Union{Nothing, Integer} = nothing, kwargs...) =
+    MadNLPSolver(batch_model(models, max_running); max_running, kwargs...)
+MadNLPSolver(build::Function; max_running::Integer, kwargs...) = MadNLPSolver(batch_model(build, max_running); max_running, kwargs...)
 # (with the options of a solve of instance 1)
-function MadNLPSolver(nlp::NLPModels.AbstractBatchNLPModel; kwargs...)
+function MadNLPSolver(nlp::NLPModels.AbstractBatchNLPModel; max_running::Union{Nothing, Integer} = nothing, kwargs...)
+    batch_model(nlp, max_running)
+    queue = max_running !== nothing || ninstances(nlp) > nbatch(nlp)
     nlp1 = column(nlp, 1)
     options = load_options(nlp1; kwargs...)
-    nbatch(nlp) == 1 && nlp isa BatchedModels || check_batch_options(options)
+    !queue && ninstances(nlp) == 1 && nlp isa BatchedModels || check_batch_options(options)
     # Through invokelatest, build_solver is compiled for the type of the options. Inferred here, their
     # type is less precise, and its inference goes through all KKT systems and linear solvers.
-    return Base.invokelatest(build_solver, nlp, nlp1, options)
+    return Base.invokelatest(build_solver, nlp, nlp1, options, queue)
 end
+
+# (For one model this is a constant: no code of the queue is compiled for its solver.)
+has_queue(solver::MadNLPSolver) = solver.nlp isa NLPModels.AbstractBatchNLPModel && solver.queue
+
+# The model of a batch, from the models of the instances, or from its model or a function that builds it with at most
+# `max_running` columns. `barrier` hides the types of the models.
+function batch_model(@nospecialize(models::AbstractVector), max_running, barrier = false)
+    max_running === nothing && return BatchedModels(barrier ? map(ModelBarrier, models) : models)
+    _check_max_running(max_running)
+    isempty(models) && throw(ArgumentError("a batch needs at least one model"))
+    # Instance 1 gives the structure and stands in all columns, until the instances of the queue take them. (Models
+    # of several types fit into one column behind the barrier.)
+    model = barrier || !isconcretetype(eltype(models)) ? ModelBarrier(first(models)) : first(models)
+    return BatchedModels(fill(model, min(max_running, length(models))), models)
+end
+batch_model(build::Function, max_running, barrier = false) = (_check_max_running(max_running); batch_model(build(max_running), max_running, barrier))
+function batch_model(nlp::NLPModels.AbstractBatchNLPModel, max_running, barrier = false)
+    B, N = nbatch(nlp), ninstances(nlp)
+    B <= N || throw(ArgumentError("the batch model has $B columns for $N instances: build it with at most $N"))
+    max_running === nothing || B <= max_running ||
+        throw(ArgumentError("the batch model has $B columns, more than max_running = $max_running: build it with fewer, or pass a function `b -> model` that builds it with at most `b` columns"))
+    return barrier ? BatchModelBarrier(nlp) : nlp
+end
+_check_max_running(n) = n >= 1 || throw(ArgumentError("max_running = $n: at least one instance runs at a time"))
 
 # A batch of several instances and a model of the batch API need a sparse KKT system with the exact
 # Hessian.
@@ -311,9 +352,9 @@ end
 
 # The solver for loaded options. Separate from the keyword constructor so that it is
 # compiled once per model and option types, not again for every set of keyword names and
-# value types a caller passes. `nlp` is one model, or the batch of models of the instances, and
-# `nlp1` the model of instance 1.
-function build_solver(nlp, nlp1::AbstractNLPModel{T, VT}, options::NamedTuple) where {T, VT}
+# value types a caller passes. `nlp` is one model, or the batch of models of the instances, `nlp1` the
+# model of instance 1, and `queue` whether the instances start from a queue.
+function build_solver(nlp, nlp1::AbstractNLPModel{T, VT}, options::NamedTuple, queue::Bool = false) where {T, VT}
 
     ipm_opt = options.interior_point
     logger = options.logger
@@ -335,6 +376,7 @@ function build_solver(nlp, nlp1::AbstractNLPModel{T, VT}, options::NamedTuple) w
 
     # (the sizes and the index sets of a batch are those of instance 1)
     B = nbatch(cb)
+    single = !queue && ninstances(nlp) == 1
     batch_of_instances(x) = cb isa BatchCallback ? batch(x, B) : batch(x)
     ind_lb = cb.ind_lb
     ind_ub = cb.ind_ub
@@ -343,6 +385,7 @@ function build_solver(nlp, nlp1::AbstractNLPModel{T, VT}, options::NamedTuple) w
     ns = length(cb.ind_ineq)
     nx::Int = n_variables(cb)
     n = nx+ns
+    n == 0 && queue && throw(ArgumentError("a queue of instances needs a problem with a free variable"))
     m::Int = n_constraints(cb)
     nlb = length(ind_lb)
     nub = length(ind_ub)
@@ -360,7 +403,7 @@ function build_solver(nlp, nlp1::AbstractNLPModel{T, VT}, options::NamedTuple) w
         kkt_options...,
     )
 
-    icnt = BatchVector(B == 1 ? [cnt] : [MadNLPCounters(start_time = cnt.start_time) for _ in 1:B])
+    icnt = BatchVector(single ? [cnt] : [MadNLPCounters(start_time = cnt.start_time) for _ in 1:B])
     if hasproperty(kkt, :linear_solver)
         for b in 1:B
             attach_counters!(column(kkt.linear_solver, b), icnt[b])
@@ -368,8 +411,9 @@ function build_solver(nlp, nlp1::AbstractNLPModel{T, VT}, options::NamedTuple) w
     end
 
     @trace(logger,"Initializing iterative solver.")
-    # (the iterator of a batch of one, which may be that of another package, has no use for `icnt`)
-    counters = B == 1 ? (; cnt) : (; cnt, icnt)
+    # (the iterator of a batch of one, which may be that of another package, has no use for `icnt`; with a
+    # queue it needs the constructor and the method for a batch, also if one instance runs at a time)
+    counters = single ? (; cnt) : (; cnt, icnt)
     iterator = ipm_opt.iterator(kkt; counters..., logger, opt = options.iterative_refinement)
 
     # (not inlined: compiled once for the vectors of a kind)
@@ -448,6 +492,7 @@ function build_solver(nlp, nlp1::AbstractNLPModel{T, VT}, options::NamedTuple) w
         options.intermediate_callback,
         each(INITIAL), BatchVector{Dict}([Dict() for _ in 1:B]),
         each(false), each(REGULAR), each(REGULAR), each(zero(T)),
+        queue, BatchVector(collect(1:B)), B,
         work_values(T, B), batch_masks(B),
     )
 

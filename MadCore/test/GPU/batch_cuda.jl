@@ -296,6 +296,85 @@ end
     end
 end
 
+# `n` models of the chain with `size` variables on the GPU, each built when it is read
+struct ChainModels <: AbstractVector{MadNLP.AbstractNLPModel{Float64, CuVector{Float64, CUDA.DeviceMemory}}}
+    size::Int
+    n::Int
+end
+Base.size(models::ChainModels) = (models.n,)
+Base.getindex(models::ChainModels, k::Int) = MadNLP.PrecompileChainModel(models.size, CUDA.zeros(Float64, 0))
+
+# More instances than columns: each has the result that it has in a batch of all, whatever the instance before it in
+# its column went through.
+@testset "A queue of instances on a GPU" begin
+    vectors = (:solution, :multipliers, :multipliers_L, :multipliers_U, :constraints)
+    function same_result(r, s)
+        r.status == s.status || return false
+        s.status == MadNLP.SOLVE_SUCCEEDED || return true
+        return all(vectors) do f
+            a, c = Array(getfield(r, f)), Array(getfield(s, f))
+            norm(a - c, Inf) <= 1.0e-6 * max(1, norm(c, Inf))
+        end
+    end
+    families = (
+        regular = map(gpu_model ∘ batch_family_model, range(0.0, 2.0; length = 40)),
+        infeasible = map(gpu_model, repeat(MadNLPTests.disk_models(), 5)), fixed = map(gpu_model, repeat(MadNLPTests.fixed_max_models(), 5)),
+    )
+    @testset "$family $(nameof(preset)), uniform batch of cuDSS: $uniform" for (family, models) in pairs(families),
+            preset in (MadNLP.ShiftedPreset, MadNLP.CondensedPreset), uniform in (true, false)
+
+        options = (; preset, cudss_uniform_batch = uniform, print_level = MadNLP.ERROR)
+        whole = madnlp(models; options...)
+        for max_running in (100, 8, 1)
+            solver = MadNLPSolver(b -> MadNLPTests.StackedModels(models, b); max_running, options...)
+            @test MadNLP.nbatch(solver) == min(max_running, length(models))
+            for results in (madnlp(models; max_running, options...), MadNLP.solve!(solver), MadNLP.solve!(solver))
+                @test all(same_result.(results, whole))
+                # on the host: N results do not fill the device
+                @test all(r -> all(f -> getfield(r, f) isa Vector{Float64}, vectors), results)
+            end
+        end
+    end
+    # With the deterministic mode of cuDSS, every bit is that of a batch of all: a start leaves nothing of the
+    # instance before it in the linear solver, whose matching reads the values under ShiftedPreset.
+    @testset "the same bits, $family $(nameof(preset)), $max_running at a time" for (family, models) in pairs(families),
+            preset in (MadNLP.ShiftedPreset, MadNLP.CondensedPreset), max_running in (6, 2)
+
+        options = (; preset, cudss_deterministic = true, print_level = MadNLP.ERROR)
+        same_bits(r, s) = r.status == s.status && r.iter == s.iter && all(f -> isequal(Array(getfield(r, f)), Array(getfield(s, f))), vectors)
+        @test all(same_bits.(madnlp(models; max_running, options...), madnlp(models; options...)))
+    end
+    @testset "failures and values that are not numbers $(nameof(preset))" for preset in (MadNLP.ShiftedPreset, MadNLP.CondensedPreset)
+        options = (; preset, print_level = MadNLP.ERROR)
+        models = families.regular[1:12]
+        whole = madnlp(models; options...)
+        # an objective that throws in the first or in a later evaluation, and a start that is not a number
+        failing = [ThrowingModel(m, k == 2 ? 1 : k == 7 ? 5 : typemax(Int)) for (k, m) in enumerate(models)]
+        copyto!(failing[4].meta.x0, fill(NaN, length(failing[4].meta.x0)))
+        for max_running in (3, 1)
+            foreach(m -> m.evals[] = 0, failing)
+            results = madnlp(failing; max_running, options...)
+            @test [r.status == MadNLP.SOLVE_SUCCEEDED for r in results] == [!(k in (2, 4, 7)) for k in 1:12]
+            @test all(k -> k in (2, 4, 7) || same_result(results[k], whole[k]), 1:12)
+        end
+        copyto!(failing[4].meta.x0, fill(0.5, length(failing[4].meta.x0)))
+    end
+    # The memory is that of the columns: the results of an instance of this model take 0.8 MB.
+    @testset "memory of the device, $name" for (name, batch) in (
+            "a model of the batch API" => (N, B) -> MadNLPTests.StackedModels(fill(ChainModels(20_000, 1)[1], N), B),
+            "a vector that builds its models" => (N, B) -> ChainModels(20_000, N),
+        )
+        function used_memory(N)
+            solver = MadNLPSolver(batch(N, 4); max_running = 4, preset = MadNLP.ShiftedPreset, print_level = MadNLP.ERROR, max_iter = 3)
+            results = MadNLP.solve!(solver)
+            @test all(r -> r.status == MadNLP.MAXIMUM_ITERATIONS_EXCEEDED, results)
+            return GC.@preserve solver results (GC.gc(); GC.gc(); CUDA.reclaim(); CUDA.used_memory())
+        end
+        used_memory(8)
+        @test used_memory(100) <= used_memory(8) + 2^23
+    end
+end
+
 # The options that the uniform batch does not have give each instance a solver of its own.
 @testset "Options of cuDSS without a uniform batch" begin
     default = MadCore.default_options(MadCore.CUDSSSolver)
