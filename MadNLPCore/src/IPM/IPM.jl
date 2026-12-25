@@ -12,6 +12,8 @@ mutable struct MadNLPSolver{
         IC <: AbstractInertiaCorrector,
         KKTVec <: AbstractKKTVector{T, VT},
         PV <: PrimalVector{T},
+        W <: NamedTuple,
+        MK <: NamedTuple,
         ICB,
     } <: AbstractMadNLPSolver{T}
 
@@ -111,6 +113,9 @@ mutable struct MadNLPSolver{
     resto_phase::Status # RESTORE or ROBUST once the start of that phase has run, REGULAR otherwise
     sc::T # the scaling of the termination tests, which the barrier update takes over
     resto_error::T # the error of the soft restoration phase at its iterate (get_F)
+
+    _work::W # the work values of each instance (`WORK_VALUES`)
+    _masks::MK # the instances of the steps of a sweep (`MASKS`)
 end
 
 # Fields of `MadNLPSolver` beyond `MadCore.SOLVER_FIELDS`, with their getters and setters.
@@ -122,7 +127,7 @@ const NLP_SOLVER_FIELDS = (
 )
 
 # Fields that only the solver reads, without getters and setters
-const INTERNAL_FIELDS = (:icnt, :ended, :rescue, :resto_phase, :sc, :resto_error)
+const INTERNAL_FIELDS = (:icnt, :ended, :rescue, :resto_phase, :sc, :resto_error, :_work, :_masks)
 
 # The fields with a value per instance. Their getters and setters read and write the value of a
 # solver of one instance; the solver itself reads the `BatchVector`s, `solver.mu[b]`.
@@ -131,6 +136,33 @@ const INSTANCE_FIELDS = (
     :inf_compl_mu, :tau, :alpha, :alpha_z, :del_w_last, :barrier_state, :output,
     :theta_min, :theta_max, :ftype, :filter,
 )
+
+# The work values of each instance (`MadNLPSolver._work`): the numbers and the flags that several
+# functions of a step use, and `v1` to `v5` and `flag` for the locals of one function, which names
+# what they hold. The next function of the solver may overwrite those.
+const WORK_VALUES = (
+    :mu_prev, :mu_avg, :res_primal, :res_dual, :sigma, :phi, :phi_1, # the barrier update
+    :theta, :varphi, # the tests with the filter
+    :v1, :v2, :v3, :v4, :v5,
+)
+const WORK_FLAGS = (
+    :progress, # the barrier update
+    :flag,
+)
+work_values(::Type{T}, B) where {T} = (;
+    NamedTuple{WORK_VALUES}(ntuple(_ -> BatchVector{T}(B), Val(length(WORK_VALUES))))...,
+    NamedTuple{WORK_FLAGS}(ntuple(_ -> BatchVector{Bool}(B), Val(length(WORK_FLAGS))))...,
+    golden = BatchVector([GoldenSearch{T}() for _ in 1:B]), # the golden-section search of the barrier update
+)
+
+# The masks of the steps of a sweep (`MadNLPSolver._masks`): the instances that a step, or a
+# round of the loop of a step, runs on, and `sub` for those of one operation. An instance that leaves
+# the iteration of the sweep, or fails, leaves all of them (`leave!`, `fail!`).
+const MASKS = (
+    :barrier, :monotone, :golden, # the barrier update
+    :sub,
+)
+batch_masks(B) = NamedTuple{MASKS}(ntuple(_ -> Mask(B), Val(length(MASKS))))
 
 """
     instance(solver::MadNLPSolver, b = 1)
@@ -333,6 +365,7 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
         options.intermediate_callback,
         each(INITIAL), BatchVector{Dict}([Dict() for _ in 1:B]),
         false, REGULAR, REGULAR, zero(T), zero(T),
+        work_values(T, B), batch_masks(B),
     )
 
 end
