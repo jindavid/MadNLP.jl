@@ -2,15 +2,16 @@ include("types.jl")
 include("options.jl")
 
 mutable struct MadNLPSolver{
-    T,
-    VT <: AbstractVector{T},
-    VI <: AbstractVector{Int},
-    KKTSystem <: AbstractKKTSystem{T},
-    Model <: AbstractNLPModel{T,VT},
-    CB <: AbstractCallback{T},
-    Iterator <: AbstractIterator{T},
-    IC <: AbstractInertiaCorrector,
-    KKTVec <: AbstractKKTVector{T, VT},
+        T,
+        VT <: AbstractVector{T},
+        VI <: AbstractVector{Int},
+        KKTSystem <: AbstractKKTSystem{T},
+        Model <: AbstractNLPModel{T, VT},
+        CB <: AbstractCallback{T},
+        Iterator <: AbstractIterator{T},
+        IC <: AbstractInertiaCorrector,
+        KKTVec <: AbstractKKTVector{T, VT},
+        PV <: PrimalVector{T},
         ICB,
         BU <: AbstractBarrierUpdate{T},
         CNT <: MadNLPCounters,
@@ -30,15 +31,15 @@ mutable struct MadNLPSolver{
     nlb::Int
     nub::Int
 
-    x::PrimalVector{T, VT, VI} # primal (after reformulation)
+    x::PV # primal (after reformulation)
     y::VT # dual
-    zl::PrimalVector{T, VT, VI} # dual (after reformulation)
-    zu::PrimalVector{T, VT, VI} # dual (after reformulation)
-    xl::PrimalVector{T, VT, VI} # primal lower bound (after reformulation)
-    xu::PrimalVector{T, VT, VI} # primal upper bound (after reformulation)
+    zl::PV # dual (after reformulation)
+    zu::PV # dual (after reformulation)
+    xl::PV # primal lower bound (after reformulation)
+    xu::PV # primal upper bound (after reformulation)
 
     obj_val::T
-    f::PrimalVector{T, VT, VI}
+    f::PV
     c::VT
 
     jacl::VT
@@ -51,7 +52,7 @@ mutable struct MadNLPSolver{
     _w3::KKTVec
     _w4::KKTVec
 
-    x_trial::PrimalVector{T, VT, VI}
+    x_trial::PV
     c_trial::VT
     obj_val_trial::T
 
