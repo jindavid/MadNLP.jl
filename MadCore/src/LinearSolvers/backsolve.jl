@@ -47,7 +47,7 @@ default_options(::Type{RichardsonIterator}, tol) = RichardsonOptions(richardson_
 _norms_inf(w, x) = (; norm_w = norm(w, Inf), norm_x = norm(x, Inf))
 
 # The refinements of the instances of the mask `M`, in rounds over those that go on. Returns whether
-# the solve of each instance succeeded.
+# the solve of each instance succeeded. (The rounds are short: none is left for a later call.)
 function solve_refine!(
         x::VT,
         iterator::R,
@@ -55,6 +55,7 @@ function solve_refine!(
         w::VT,
         M;
         max_iter_factor = 1,   # times richardson_max_iter (a retried factorization of the condensed system)
+        waiting = 0,
     ) where {T, VT, R <: RichardsonIterator{T}}
     @debug(iterator.logger, "Iterative solver initiated")
 
