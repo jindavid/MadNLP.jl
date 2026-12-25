@@ -108,11 +108,10 @@ mutable struct MadNLPSolver{
     output::BatchVector{Dict}
 
     # The state of the phases between the sweeps of the solve loop (solver.jl)
-    ended::Bool # the iteration of this sweep is over: the later steps of the sweep skip it
-    rescue::Status # the status of the failed phase during its feasibility rescue, REGULAR otherwise
-    resto_phase::Status # RESTORE or ROBUST once the start of that phase has run, REGULAR otherwise
-    sc::T # the scaling of the termination tests, which the barrier update takes over
-    resto_error::T # the error of the soft restoration phase at its iterate (get_F)
+    ended::BatchVector{Bool} # the iteration of this sweep is over: the later steps of the sweep skip it
+    rescue::BatchVector{Status} # the status of the failed phase during its feasibility rescue, REGULAR otherwise
+    resto_phase::BatchVector{Status} # RESTORE or ROBUST once the start of that phase has run, REGULAR otherwise
+    resto_error::BatchVector{T} # the error of the soft restoration phase at its iterate (get_F)
 
     _work::W # the work values of each instance (`WORK_VALUES`)
     _masks::MK # the instances of the steps of a sweep (`MASKS`)
@@ -127,7 +126,7 @@ const NLP_SOLVER_FIELDS = (
 )
 
 # Fields that only the solver reads, without getters and setters
-const INTERNAL_FIELDS = (:icnt, :ended, :rescue, :resto_phase, :sc, :resto_error, :_work, :_masks)
+const INTERNAL_FIELDS = (:icnt, :ended, :rescue, :resto_phase, :resto_error, :_work, :_masks)
 
 # The fields with a value per instance. Their getters and setters read and write the value of a
 # solver of one instance; the solver itself reads the `BatchVector`s, `solver.mu[b]`.
@@ -141,6 +140,7 @@ const INSTANCE_FIELDS = (
 # functions of a step use, and `v1` to `v5` and `flag` for the locals of one function, which names
 # what they hold. The next function of the solver may overwrite those.
 const WORK_VALUES = (
+    :sc, :sd, :inf_pr_orig, # the termination tests
     :mu_prev, :mu_avg, :res_primal, :res_dual, :sigma, :phi, :phi_1, # the barrier update
     :del_w_prev, :del_c_prev, # the inertia correction
     :theta, :varphi, :varphi_d, :theta_trial, :varphi_trial, :alpha_max, :alpha_min, # the line search
@@ -165,9 +165,11 @@ work_values(::Type{T}, B) where {T} = (;
 # round of the loop of a step, runs on, and `sub` for those of one operation. An instance that leaves
 # the iteration of the sweep, or fails, leaves all of them (`leave!`, `fail!`).
 const MASKS = (
+    :regular, # the stages of the regular iteration
     :barrier, :monotone, :golden, # the barrier update
     :ic, :ic_round, # the inertia correction
     :line_search, :soc, :soc_round, :watchdog, # the line search, its second-order correction; the watchdog
+    :restoration, :start, :back, # a restoration phase, the instances that start it, that return
     :sub,
 )
 batch_masks(B) = NamedTuple{MASKS}(ntuple(_ -> Mask(B), Val(length(MASKS))))
@@ -368,7 +370,7 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
         inertia_corrector, nothing, nothing, BatchVector([AdaptiveBarrierState() for _ in 1:B]),
         options.intermediate_callback,
         each(INITIAL), BatchVector{Dict}([Dict() for _ in 1:B]),
-        false, REGULAR, REGULAR, zero(T), zero(T),
+        each(false), each(REGULAR), each(REGULAR), each(zero(T)),
         work_values(T, B), batch_masks(B),
     )
 

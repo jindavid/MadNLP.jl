@@ -23,12 +23,12 @@ const MAX_RESCUES = 3
 # The rescue after a failure of the regular phase, from the current point, or of the robust phase (the
 # status is then ROBUST), from the point where that phase started
 function rescue_step!(solver::AbstractMadNLPSolver)
-    solver.rescue == REGULAR && return
+    solver.rescue[1] == REGULAR && return
     from_entry = get_status(solver) == ROBUST
     from_entry || (get_cnt(solver).restoration_cnt += 1)
-    status = @phase_region get_cnt(solver) :restoration_time feasibility_rescue!(solver, solver.rescue; from_entry)
+    status = @phase_region get_cnt(solver) :restoration_time feasibility_rescue!(solver, solver.rescue[1]; from_entry)
     set_status!(solver, from_entry ? restoration_verdict(get_RR(solver), status) : status)
-    solver.rescue = REGULAR
+    solver.rescue[1] = REGULAR
     return
 end
 

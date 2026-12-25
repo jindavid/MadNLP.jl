@@ -71,10 +71,6 @@ function inf_pr_orig_entries!(solver::AbstractMadNLPSolver, M = allcolumns(solve
     return buf
 end
 
-# The convergence test uses this measure in place of the slack residual; the filter and the
-# barrier sub-problem keep the slack residual.
-get_inf_total(solver::AbstractMadNLPSolver) = max(get_inf_pr_orig(solver), get_inf_du(solver), get_inf_compl(solver))
-
 function set_initial_rhs!(solver::AbstractMadNLPSolver{T}, kkt::AbstractKKTSystem, M = allcolumns(solver)) where {T}
     f = primal(get_f(solver))
     zl = primal(get_zl(solver))
@@ -87,17 +83,27 @@ function set_initial_rhs!(solver::AbstractMadNLPSolver{T}, kkt::AbstractKKTSyste
     return
 end
 
-# The watchdog state, or `nothing` for a solver type without a `watchdog` field, which then
-# runs without the watchdog.
-watchdog_state(solver::AbstractMadNLPSolver) =
-    hasfield(typeof(solver), :watchdog) ? get_watchdog(solver) : nothing
+# The watchdog state, or `nothing` as long as no iteration has started the watchdog
+watchdog_state(solver::AbstractMadNLPSolver) = get_watchdog(solver)
 watchdog_active(solver::AbstractMadNLPSolver, b) =
     get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && wd.in_watchdog[b]
 
 get_theta(solver::AbstractMadNLPSolver) = get_theta(get_c(solver))
 get_varphi(solver::AbstractMadNLPSolver) = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
 
-function print_iter(solver::MadNLPSolver; is_resto=false)
+# The iteration line of each instance of the mask `M`
+function print_iter(solver::MadNLPSolver, M; is_resto = false)
+    _logs(get_logger(solver), INFO) || return
+    is_resto || colmap!(solver._work.inf_pr_orig, norm, M, inf_pr_orig_entries!(solver, M), Inf)
+    for b in M
+        print_iter(instance(solver, b); is_resto)
+    end
+    return
+end
+# Whether the logger prints messages of level `level`, on the screen or to its file
+_logs(logger, level) = get_level(logger) <= level || (MadCore.get_file(logger) !== nothing && MadCore.get_file_level(logger) <= level)
+function print_iter(solver::InstanceView; is_resto = false)
+    b = getfield(solver, :b)
     obj_scale = get_cb(solver).obj_scale[]
     mod(get_cnt(solver).k,10)==0&& @info(get_logger(solver),@sprintf(
         "iter    objective    inf_pr   inf_du inf_compl lg(mu) lg(rg) alpha_pr ir ls"))
@@ -109,7 +115,7 @@ function print_iter(solver::MadNLPSolver; is_resto=false)
         mu = log10(RR.mu_R)
     else
         inf_du = get_inf_du(solver)
-        inf_pr = get_inf_pr_orig(solver)
+        inf_pr = getfield(solver, :solver)._work.inf_pr_orig[b]
         inf_compl = get_inf_compl(solver)
         mu = log10(get_mu(solver))
     end
