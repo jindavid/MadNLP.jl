@@ -586,135 +586,139 @@ function run_phase!(solver::AbstractMadNLPSolver, phase::Status)
 end
 
 # The start of the soft restoration phase: the backup of the iterate, and the error there.
-function start_restore!(solver::AbstractMadNLPSolver{T}) where {T}
-    set_del_w!(solver, zero(T))
+function start_restore!(solver::AbstractMadNLPSolver{T}, M) where {T}
     # Backup the previous primal iterate
-    copyto!(primal(get__w1(solver)), full(get_x(solver)))
-    copyto!(dual(get__w1(solver)), get_y(solver))
-    copyto!(dual(get__w2(solver)), get_c(solver))
+    foreach_column(copyto!, M, primal(get__w1(solver)), full(get_x(solver)))
+    foreach_column(copyto!, M, dual(get__w1(solver)), get_y(solver))
+    foreach_column(copyto!, M, dual(get__w2(solver)), get_c(solver))
 
-    solver.resto_error[1] = get_F(
+    colmap!(
+        solver.resto_error,
+        get_F,
+        M,
         get_c(solver),
         primal(get_f(solver)),
         primal(get_zl(solver)),
         primal(get_zu(solver)),
         get_jacl(solver),
-        get_x_lr(solver),
-        get_xl_r(solver),
-        get_zl_r(solver),
-        get_xu_r(solver),
-        get_x_ur(solver),
-        get_zu_r(solver),
-        get_mu(solver),
+        complementarity_args(solver)...,
+        solver.mu,
     )
-    set_alpha_z!(solver, zero(T))
-    set_ftype!(solver, "R")
+    for b in M
+        solver.del_w[b] = zero(T)
+        solver.alpha_z[b] = zero(T)
+        solver.ftype[b] = "R"
+    end
     return
 end
 
 # One iteration of the soft restoration phase: the step along the last direction, the tests at the
 # new iterate, and the next direction. The error of the phase at the iterate is in `resto_error`.
-function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
-    alpha_max = get_alpha_max(
-        primal(get_x(solver)),
-        primal(get_xl(solver)),
-        primal(get_xu(solver)),
-        primal(get_d(solver)),
-        get_tau(solver),
+function restore_iteration!(solver::AbstractMadNLPSolver{T}, S) where {T}
+    w = solver._work
+    opt = get_opt(solver)
+    alpha_max, alpha_du = w.alpha_max, w.v1
+    colmaps!(
+        S,
+        (alpha_max, get_alpha_max, primal(get_x(solver)), primal(get_xl(solver)), primal(get_xu(solver)), primal(get_d(solver)), solver.tau),
+        (alpha_du, get_alpha_z, get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), solver.tau),
     )
-    set_alpha!(
-        solver, min(
-            alpha_max,
-            get_alpha_z(get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), get_tau(solver)),
-        )
-    )
+    for b in S
+        solver.alpha[b] = min(alpha_max[b], alpha_du[b])
+    end
 
-    axpy!(get_alpha(solver), primal(get_d(solver)), full(get_x(solver)))
-    axpy!(get_alpha(solver), dual(get_d(solver)), get_y(solver))
-    get_zl_r(solver) .+= get_alpha(solver) .* dual_lb(get_d(solver))
-    get_zu_r(solver) .+= get_alpha(solver) .* dual_ub(get_d(solver))
+    foreach_column(axpy!, S, solver.alpha, primal(get_d(solver)), full(get_x(solver)))
+    foreach_column(axpy!, S, solver.alpha, dual(get_d(solver)), get_y(solver))
+    @masked S begin
+        get_zl_r(solver) .+= solver.alpha .* dual_lb(get_d(solver))
+        get_zu_r(solver) .+= solver.alpha .* dual_ub(get_d(solver))
+    end
 
-    eval_cons_wrapper!(solver, get_c(solver), get_x(solver))
-    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
-    set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
+    eval_cons_wrapper!(solver, get_c(solver), get_x(solver), S)
+    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver), S)
+    eval_f_wrapper!(solver, solver.obj_val, get_x(solver), S)
 
-    !get_opt(solver).jacobian_constant && eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
-    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver))
+    !opt.jacobian_constant && eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver), S)
+    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver), S)
 
-    F_trial = get_F(
+    F_trial = colmap!(
+        w.v1,
+        get_F,
+        S,
         get_c(solver),
         primal(get_f(solver)),
         primal(get_zl(solver)),
         primal(get_zu(solver)),
         get_jacl(solver),
-        get_x_lr(solver),
-        get_xl_r(solver),
-        get_zl_r(solver),
-        get_xu_r(solver),
-        get_x_ur(solver),
-        get_zu_r(solver),
-        get_mu(solver),
+        complementarity_args(solver)...,
+        solver.mu,
     )
     # a trial point whose error is not finite (an evaluation at it failed) falls back too
-    if !(F_trial <= get_opt(solver).soft_resto_pderror_reduction_factor * solver.resto_error[1])
-        copyto!(primal(get_x(solver)), primal(get__w1(solver)))
-        copyto!(get_y(solver), dual(get__w1(solver)))
-        copyto!(get_c(solver), dual(get__w2(solver))) # restore the previous primal iterate
-        return end_phase!(solver, ROBUST)
+    for b in S
+        if !(F_trial[b] <= opt.soft_resto_pderror_reduction_factor * solver.resto_error[b])
+            copyto!(column(primal(get_x(solver)), b), column(primal(get__w1(solver)), b))
+            copyto!(column(get_y(solver), b), column(dual(get__w1(solver)), b))
+            copyto!(column(get_c(solver), b), column(dual(get__w2(solver)), b)) # restore the previous primal iterate
+            end_phase!(solver, b, ROBUST)
+        end
     end
 
-    adjust_boundary!(get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
+    adjust_boundary!(get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), solver.mu, S)
 
-    solver.resto_error[1] = F_trial
+    for b in S
+        solver.resto_error[b] = F_trial[b]
+    end
 
-    theta = get_theta(get_c(solver))
-    varphi = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
-
-    get_cnt(solver).k += 1
-    !(get_intermediate_callback(solver)(instance(solver), UserCallbackRestore())::Bool) && return end_phase!(solver, USER_REQUESTED_STOP)
-
-    is_filter_acceptable(get_filter(solver), theta, varphi) ? (return end_phase!(solver, REGULAR)) : (get_cnt(solver).t += 1)
-    get_cnt(solver).k >= get_opt(solver).max_iter && return end_phase!(solver, MAXIMUM_ITERATIONS_EXCEEDED)
-    _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return end_phase!(solver, MAXIMUM_WALLTIME_EXCEEDED)
-
-
-    sd = get_sd(get_y(solver), get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
-    sc = get_sc(get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
-    set_inf_pr!(solver, get_inf_pr(get_c(solver)))
-    set_inf_du!(
-        solver, get_inf_du(
-            primal(get_f(solver)),
-            primal(get_zl(solver)),
-            primal(get_zu(solver)),
-            get_jacl(solver),
-            sd,
-        )
+    theta, varphi = w.theta, w.varphi
+    colmaps!(
+        S,
+        (theta, get_theta, get_c(solver)),
+        (varphi, get_varphi, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu),
     )
 
-    set_inf_compl!(solver, get_inf_compl(get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), sc))
-    set_inf_compl_mu!(solver, get_inf_compl(get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), get_mu(solver), sc))
-    print_iter(solver, allcolumns(solver))
+    for b in S
+        cnt = solver.icnt[b]
+        cnt.k += 1
+        if !(get_intermediate_callback(solver)(instance(solver, b), UserCallbackRestore())::Bool)
+            end_phase!(solver, b, USER_REQUESTED_STOP)
+        elseif is_filter_acceptable(solver.filter[b], theta[b], varphi[b])
+            end_phase!(solver, b, REGULAR)
+        else
+            cnt.t += 1
+            limit = reached_limit(solver, b)
+            limit === nothing || end_phase!(solver, b, limit)
+        end
+    end
 
-    !get_opt(solver).hessian_constant && eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
-    set_aug_diagonal!(get_kkt(solver), solver)
-    set_aug_rhs!(solver, get_kkt(solver), get_c(solver), get_mu(solver))
 
-    dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), get_mu(solver), get_opt(solver).kappa_d)
-    factorize_wrapper!(solver)
+    colmaps!(
+        S,
+        residual_maps(solver)...,
+        (solver.inf_compl_mu, get_inf_compl, complementarity_args(solver)..., solver.mu, w.sc),
+    )
+    print_iter(solver, S)
+
+    !opt.hessian_constant && eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver), S)
+    set_aug_diagonal!(get_kkt(solver), solver, S)
+    set_aug_rhs!(solver, get_kkt(solver), get_c(solver), solver.mu, S)
+
+    dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), solver.mu, opt.kappa_d, S)
+    factorize_wrapper!(solver, S)
     # a failed refinement or a non-finite step (a failed Cholesky factorization of a nonconvex
     # problem) goes to the robust restoration phase
-    solve_refine_wrapper!(
-        get_d(solver), solver, get_p(solver), get__w4(solver)
-    ) && all(isfinite, full(get_d(solver))) || return end_phase!(solver, ROBUST)
-
-    set_ftype!(solver, "f")
+    solved = solve_refine_wrapper!(
+        get_d(solver), solver, get_p(solver), get__w4(solver), S
+    )
+    finite = colmap!(w.flag, is_valid, mask!(b -> solved[b], solver._masks.sub, S), full(get_d(solver)))
+    for b in S
+        if solved[b] && finite[b]
+            solver.ftype[b] = "f"
+        else
+            end_phase!(solver, b, ROBUST)
+        end
+    end
     return
 end
-
-# (so far of a solver of one instance)
-restore_iteration!(solver::AbstractMadNLPSolver, S) = restore_iteration!(solver)
-start_restore!(solver::AbstractMadNLPSolver, M) = any(M) && start_restore!(solver)
-end_phase!(solver::AbstractMadNLPSolver, status::Status) = end_phase!(solver, 1, status)
 
 # Largest number of times one solve returns from a restoration phase that converged at a
 # feasible point; after that, such a phase ends the solve as infeasible.
