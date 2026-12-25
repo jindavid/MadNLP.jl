@@ -526,11 +526,11 @@ end
     MadCore.update_con_scale_sparse!
 =#
 
-function MadCore.update_con_scale_sparse!(
-        con_scale::VT,
-        jac_I,
-        jac_buffer,
-    ) where {T, VT <: AbstractGPUVector{T}}
+MadCore.update_con_scale_sparse!(con_scale::AbstractGPUVector, jac_I, jac_buffer) =
+    _update_con_scale_sparse!(con_scale, jac_I, jac_buffer, Base.OneTo(1))
+foreach_column(::typeof(MadCore.update_con_scale_sparse!), M, con_scale::GPUBatch, jac_I, jac_buffer) =
+    _update_con_scale_sparse!(con_scale.data, jac_I, _data_of(jac_buffer), M)
+function _update_con_scale_sparse!(con_scale, jac_I, jac_buffer, M)
     ind_jac = adapt(get_backend(jac_I), collect(1:length(jac_I)))
     inds = map((i, j) -> (i, j), jac_I, ind_jac)
     !isempty(inds) && MadCore._sort_tuples!(inds)
@@ -541,9 +541,9 @@ function MadCore.update_con_scale_sparse!(
             con_scale,
             ptr,
             inds,
-            jac_I,
-            jac_buffer;
-            ndrange = length(ptr) - 1,
+            jac_buffer,
+            device_columns(M, con_scale);
+            ndrange = (length(ptr) - 1, length(M)),
         )
     end
     return

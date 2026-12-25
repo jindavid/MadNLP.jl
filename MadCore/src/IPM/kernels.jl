@@ -128,20 +128,17 @@ function finish_aug_solve!(kkt::AbstractKKTSystem, d::AbstractKKTVector)
     return
 end
 
-function set_initial_bounds!(xl::AbstractVector{T}, xu::AbstractVector{T}, tol) where T
+function set_initial_bounds!(xl::AbstractVecOrMat{T}, xu::AbstractVecOrMat{T}, tol, M = allcolumns(xl)) where {T}
     # If `tol` is set to zero, keep the bounds unchanged.
     # An infinite bound stays as it is: relaxing it would compute `Inf * tol`, whose
     # derivative is `NaN` when `T` is a dual number (`Inf * 0`).
     if tol > zero(T)
-        map!(
-            x->isfinite(x) ? x - max(one(T), abs(x)) * tol : x,
-            xl, xl
-        )
-        map!(
-            x->isfinite(x) ? x + max(one(T), abs(x)) * tol : x,
-            xu, xu
-        )
+        @masked M begin
+            xl .= ifelse.(isfinite.(xl), xl .- max.(one(T), abs.(xl)) .* tol, xl)
+            xu .= ifelse.(isfinite.(xu), xu .+ max.(one(T), abs.(xu)) .* tol, xu)
+        end
     end
+    return
 end
 
 # Kernel functions ---------------------------------------------------------
@@ -255,8 +252,9 @@ function initialize_variable(x::T, xl, xu, bound_push, bound_fac) where T
     return x
 end
 
-function initialize_variables!(x, xl, xu, bound_push, bound_fac)
-    map!((x,l,u) -> initialize_variable(x,l,u, bound_push, bound_fac), x, x, xl, xu)
+function initialize_variables!(x, xl, xu, bound_push, bound_fac, M = allcolumns(x))
+    @masked M x .= initialize_variable.(x, xl, xu, bound_push, bound_fac)
+    return
 end
 
 function adjust_boundary!(

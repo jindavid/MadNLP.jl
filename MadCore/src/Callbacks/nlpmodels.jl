@@ -237,6 +237,8 @@ most `max_gradient`. The scaling factor is at most 1.
 function set_obj_scale!(obj_scale, f::VT, max_gradient) where {T,VT<:AbstractVector{T}}
     return obj_scale[] = min(one(T), max_gradient / norm(f, Inf))
 end
+# from the gradient in `cb.grad_buffer`
+set_obj_scale!(cb::AbstractCallback, max_gradient, M) = set_obj_scale!(cb.obj_scale, cb.grad_buffer, max_gradient)
 
 """
     set_con_scale_sparse!(con_scale, jac_I, jac_buffer, max_gradient)
@@ -246,14 +248,16 @@ indices `jac_I` and values `jac_buffer`, has an infinity norm of at most `max_gr
 The scaling factors are at most 1.
 """
 function set_con_scale_sparse!(
-    con_scale::VT,
-    jac_I,
-    jac_buffer,
-    max_gradient,
-) where {T,VT<:AbstractVector{T}}
-    fill!(con_scale, one(T))
-    update_con_scale_sparse!(con_scale, jac_I, jac_buffer)
-    return map!(x -> min(one(T), max_gradient / x), con_scale, con_scale)
+        con_scale::VT,
+        jac_I,
+        jac_buffer,
+        max_gradient,
+        M = allcolumns(con_scale),
+    ) where {T, VT <: AbstractVecOrMat{T}}
+    @masked M con_scale .= one(T)
+    foreach_column(update_con_scale_sparse!, M, con_scale, jac_I, jac_buffer)
+    @masked M con_scale .= min.(one(T), max_gradient ./ con_scale)
+    return con_scale
 end
 function update_con_scale_sparse!(con_scale, jac_I, jac_buffer)
     @inbounds @simd for i in 1:length(jac_I)
@@ -268,11 +272,13 @@ end
 Expand the row scaling `con_scale` to the nonzeros of the Jacobian.
 """
 function set_jac_scale_sparse!(
-    jac_scale::VT,
-    con_scale,
-    jac_I,
-) where {T,VT<:AbstractVector{T}}
-    return copyto!(jac_scale, @view(con_scale[jac_I]))
+        jac_scale::VT,
+        con_scale,
+        jac_I,
+        M = allcolumns(jac_scale),
+    ) where {T, VT <: AbstractVecOrMat{T}}
+    @masked M jac_scale .= _rows(con_scale, jac_I)
+    return jac_scale
 end
 
 function set_con_scale_dense!(
@@ -606,12 +612,12 @@ end
 # Constant subtracted from each constraint. Under `RelaxEquality` every row is a
 # slack row whose bounds carry the right-hand side, so the constant is zero and the
 # relaxation is applied once, to the slack bounds.
-function treat_equality_initialize!(::EnforceEquality, rhs, lcon, ucon)
-    rhs .= (lcon .== ucon) .* lcon
+function treat_equality_initialize!(::EnforceEquality, rhs, lcon, ucon, M = allcolumns(rhs))
+    @masked M rhs .= (lcon .== ucon) .* lcon
     return
 end
-function treat_equality_initialize!(::RelaxEquality, rhs, lcon, ucon)
-    fill!(rhs, zero(eltype(rhs)))
+function treat_equality_initialize!(::RelaxEquality, rhs, lcon, ucon, M = allcolumns(rhs))
+    @masked M rhs .= zero(eltype(rhs))
     return
 end
 # Initiate fixed variables. By default, do nothing.
@@ -628,47 +634,52 @@ function treat_fixed_variable_initialize!(
     return
 end
 
+# The starting point, of one instance or of a batch model
 function initialize!(
-    cb::AbstractCallback,
-    x,
-    xl,
-    xu,
-    y0,
-    rhs,
-    ind_ineq;
-    tol = 1e-8,
-    bound_push = 1e-2,
-    bound_fac = 1e-2,
-)
+        cb::AbstractCallback,
+        x,
+        xl,
+        xu,
+        y0,
+        rhs,
+        ind_ineq,
+        M = allcolumns(x);
+        tol = 1.0e-8,
+        bound_push = 1.0e-2,
+        bound_fac = 1.0e-2,
+    )
     x0 = variable(x)
     lvar = variable(xl)
     uvar = variable(xu)
 
     nlp = cb.nlp
     con_buffer = cb.con_buffer
-    grad_buffer = cb.grad_buffer
 
-    x0 .= get_x0(cb)
-    y0 .= get_y0(cb)
-    lvar .= get_lvar(cb)
-    uvar .= get_uvar(cb)
+    @masked M begin
+        x0 .= get_x0(cb)
+        y0 .= get_y0(cb)
+        lvar .= get_lvar(cb)
+        uvar .= get_uvar(cb)
+    end
     lcon = get_lcon(nlp)
     ucon = get_ucon(nlp)
 
-    treat_fixed_variable_initialize!(cb, x0, lvar, uvar)
+    foreach_column(treat_fixed_variable_initialize!, M, cb, x0, lvar, uvar)
 
-    set_initial_bounds!(lvar, uvar, tol)
-    initialize_variables!(x0, lvar, uvar, bound_push, bound_fac)
+    set_initial_bounds!(lvar, uvar, tol, M)
+    initialize_variables!(x0, lvar, uvar, bound_push, bound_fac, M)
 
-    eval_cons_callback!(cb, x0, con_buffer)
+    foreach_column(eval_cons_callback!, M, cb, x0, con_buffer)
 
-    slack(xl) .= view(lcon, ind_ineq)
-    slack(xu) .= view(ucon, ind_ineq)
-    treat_equality_initialize!(cb.equality_handler, rhs, lcon, ucon)
-    copyto!(slack(x), @view(con_buffer[ind_ineq]))
+    @masked M begin
+        slack(xl) .= _rows(lcon, ind_ineq)
+        slack(xu) .= _rows(ucon, ind_ineq)
+        slack(x) .= _rows(con_buffer, ind_ineq)
+    end
+    treat_equality_initialize!(cb.equality_handler, rhs, lcon, ucon, M)
 
-    set_initial_bounds!(slack(xl), slack(xu), tol)
-    initialize_variables!(slack(x), slack(xl), slack(xu), bound_push, bound_fac)
+    set_initial_bounds!(slack(xl), slack(xu), tol, M)
+    initialize_variables!(slack(x), slack(xl), slack(xu), bound_push, bound_fac, M)
     return
 end
 
@@ -695,12 +706,14 @@ get_lvar(cb::AbstractCallback) = get_lvar(cb.nlp)
 get_uvar(cb::AbstractCallback) = get_uvar(cb.nlp)
 # Getters to unpack solution
 unpack_obj(cb::AbstractCallback, obj_val) = cb.obj_sign * obj_val ./ cb.obj_scale[]
+# the factor of the multipliers in the sign and scale of the original model
+_multiplier_scale(cb::AbstractCallback) = cb.obj_sign / cb.obj_scale[]
 """
     unpack_cons!(c_full, cb::AbstractCallback, c)
 
 Store in `c_full` the constraints `c` without the scaling of `cb`.
 """
-function unpack_cons!(c_full::AbstractVector, cb::AbstractCallback, c::AbstractVector)
+function unpack_cons!(c_full::AbstractVecOrMat, cb::AbstractCallback, c::AbstractVecOrMat)
     c_full .= c ./ cb.con_scale
 end
 """
@@ -717,7 +730,7 @@ end
 Store in `z_full` the bound multipliers `z` in the sign and scale of the original model.
 """
 function unpack_z!(z_full, cb::AbstractCallback, z)
-    z_full .= z .* (cb.obj_sign / cb.obj_scale[])
+    return z_full .= z .* _multiplier_scale(cb)
 end
 """
     unpack_y!(y_full, cb::AbstractCallback, y)
@@ -725,7 +738,7 @@ end
 Store in `y_full` the constraint multipliers `y` in the sign and scale of the original model.
 """
 function unpack_y!(y_full, cb::AbstractCallback, y)
-    y_full .= (y .* cb.con_scale) .* (cb.obj_sign / cb.obj_scale[])
+    return y_full .= (y .* cb.con_scale) .* _multiplier_scale(cb)
 end
 
 # N.B.: Special getters if we use SparseCallback with a MakeParameter fixed_handler,
@@ -756,7 +769,7 @@ function unpack_x!(x_full, cb::SparseCallback{T, VT, VI, NLP, FH}, x) where {T, 
 end
 function unpack_z!(z_full, cb::SparseCallback{T, VT, VI, NLP, FH}, z) where {T, VT, VI, NLP, FH<:MakeParameter}
     free = cb.fixed_handler.free
-    z_full[free] .= z .* (cb.obj_sign / cb.obj_scale[])
+    return _rows(z_full, free) .= z .* _multiplier_scale(cb)
 end
 
 
@@ -771,39 +784,40 @@ Compute the scaling of the objective and the constraints of `cb` from the gradie
 Jacobian at `x`, and apply it to `y`, `rhs` and the slacks of `x`, `xl` and `xu`.
 """
 function set_scaling!(
-    cb::SparseCallback,
-    x,
-    xl,
-    xu,
-    y0,
-    rhs,
-    ind_ineq,
-    nlp_scaling_max_gradient,
-)
+        cb::AbstractCallback,
+        x,
+        xl,
+        xu,
+        y0,
+        rhs,
+        ind_ineq,
+        nlp_scaling_max_gradient,
+        M = allcolumns(x),
+    )
     x0 = variable(x)
 
-    nlp = cb.nlp
-    obj_scale = cb.obj_scale
     con_scale = cb.con_scale
     jac_scale = cb.jac_scale
     con_buffer = cb.con_buffer
     grad_buffer = cb.grad_buffer
 
     # Set scaling
-    jac = similar(con_buffer, cb.nnzj)
-    eval_jac_callback!(cb, x0, jac)
-    set_con_scale_sparse!(con_scale, cb.jac_I, jac, nlp_scaling_max_gradient)
-    set_jac_scale_sparse!(jac_scale, con_scale, cb.jac_I)
+    jac = similar_batch(con_buffer, cb.nnzj)
+    foreach_column(eval_jac_callback!, M, cb, x0, jac)
+    set_con_scale_sparse!(con_scale, cb.jac_I, jac, nlp_scaling_max_gradient, M)
+    set_jac_scale_sparse!(jac_scale, con_scale, cb.jac_I, M)
 
-    eval_grad_f_callback!(cb, x0, grad_buffer)
-    set_obj_scale!(obj_scale, grad_buffer, nlp_scaling_max_gradient)
+    foreach_column(eval_grad_f_callback!, M, cb, x0, grad_buffer)
+    set_obj_scale!(cb, nlp_scaling_max_gradient, M)
 
-    con_scale_slk = @view(con_scale[ind_ineq])
-    y0 ./= con_scale
-    rhs .*= con_scale
-    slack(x) .*= con_scale_slk
-    slack(xl) .= _scale_bound.(slack(xl), con_scale_slk)
-    slack(xu) .= _scale_bound.(slack(xu), con_scale_slk)
+    con_scale_slk = _rows(con_scale, ind_ineq)
+    @masked M begin
+        y0 ./= con_scale
+        rhs .*= con_scale
+        slack(x) .*= con_scale_slk
+        slack(xl) .= _scale_bound.(slack(xl), con_scale_slk)
+        slack(xu) .= _scale_bound.(slack(xu), con_scale_slk)
+    end
     return
 end
 
@@ -1204,20 +1218,25 @@ unless the fixed variables are treated with [`MakeParameter`](@ref).
 function update_z!(cb, x, y, zl, zu, jacl) end
 
 function update_z!(cb::AbstractCallback{T, VT, FH}, x, y, zl, zu, jacl) where {T, VT, FH<:MakeParameter}
-    fixed_handler = cb.fixed_handler::MakeParameter
-    ind_fixed = fixed_handler.fixed
+    ind_fixed = cb.fixed_handler.fixed
     # (zero, if an evaluation throws)
     _rows(zl, ind_fixed) .= zero(T)
     _rows(zu, ind_fixed) .= zero(T)
+    g_fixed = _rows(_lagrangian_gradient!(cb, x, y), ind_fixed)
+    _rows(zl, ind_fixed) .= cb.obj_sign .* max.(zero(T), cb.obj_sign .* g_fixed)
+    _rows(zu, ind_fixed) .= cb.obj_sign .* max.(zero(T), .-cb.obj_sign .* g_fixed)
+    return
+end
+
+# ∇f + ∇cᵀ y at the point `x`, in all variables
+function _lagrangian_gradient!(cb::AbstractCallback{T}, x, y) where {T}
+    fixed_handler = cb.fixed_handler::MakeParameter
     g_full = fixed_handler.g_full
     jtv = similar(g_full) ; fill!(jtv, zero(T))
     NLPModels.grad!(cb.nlp, x, g_full)       # ∇f
     NLPModels.jtprod!(cb.nlp, x, y, jtv)     # ∇cᵀ y
     g_full .+= jtv                           # ∇f + ∇cᵀ y
-    g_fixed = view(g_full, ind_fixed)
-    zl[ind_fixed] .= cb.obj_sign .* max.(zero(T), cb.obj_sign .* g_fixed)
-    zu[ind_fixed] .= cb.obj_sign .* max.(zero(T), .-cb.obj_sign .* g_fixed)
-    return
+    return g_full
 end
 
 function _set_diag!(A, inds, a)
