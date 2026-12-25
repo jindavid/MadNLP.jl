@@ -121,10 +121,36 @@ const NLP_SOLVER_FIELDS = (
 # Fields that only the solver reads, without getters and setters
 const INTERNAL_FIELDS = (:ended, :rescue, :resto_phase, :sc, :resto_error)
 
+"""
+    instance(solver::MadNLPSolver, b = 1)
+
+Instance `b` of the solver. Its fields (`instance(solver, b).mu`) and getters
+(`get_x(instance(solver, b))`) give the numbers and the vectors of instance `b`; an assignment sets a
+number (`instance(solver, b).mu = 0.1`). The intermediate callback is called with an instance. Its type
+is a subtype of `AbstractMadNLPSolver`, but not `MadNLPSolver`.
+
+The vectors share the memory of the solver: the next iteration changes them, and in a batch of
+several instances they are valid only as long as the solver exists. `copy` a vector to keep it.
+"""
+instance(solver::MadNLPSolver, b::Integer = 1) = InstanceView(solver, Int(b))
+
+struct InstanceView{T, S <: MadNLPSolver{T}} <: AbstractMadNLPSolver{T}
+    solver::S
+    b::Int
+end
+
+@inline Base.getproperty(v::InstanceView, name::Symbol) = column(getfield(getfield(v, :solver), name), getfield(v, :b))
+Base.propertynames(v::InstanceView) = fieldnames(typeof(getfield(v, :solver)))
+@inline Base.setproperty!(v::InstanceView, name::Symbol, x) = setproperty!(getfield(v, :solver), name, x)
+
 define_solver_accessors(@__MODULE__, MadNLPSolver, NLP_SOLVER_FIELDS)
 
 include("kernels.jl")
 define_solver_accessors(@__MODULE__, MadNLPSolver, FILTER_FIELDS)
+for field in (MadCore.SOLVER_FIELDS..., NLP_SOLVER_FIELDS..., FILTER_FIELDS...)
+    @eval @inline $(Symbol("get_", field))(v::InstanceView) = getproperty(v, $(QuoteNode(field)))
+    @eval @inline $(Symbol("set_", field, "!"))(v::InstanceView, x) = setproperty!(v, $(QuoteNode(field)), x)
+end
 include("restoration.jl")
 include("feasibility.jl")
 include("inertiacorrector.jl")

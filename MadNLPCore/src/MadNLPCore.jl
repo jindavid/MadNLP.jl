@@ -18,6 +18,8 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
     has_constraints, is_dense_callback, is_valid, mul_hess_blk!, parse_option,
     set_blas_num_threads, timer_flush!, _now, _reset_regions!, attach_counters!,
     inertia_retry!, get_kkt, input_type, is_inertia, should_regularize_dual, get_iterator
+# batches
+import MadCore: column
 import NLPModels: AbstractNLPModel, get_x0, obj
 import Printf: @sprintf
 
@@ -40,7 +42,7 @@ const NLPCORE_PUBLIC_NAMES = (
     :AbstractBarrierUpdate, :AbstractAdaptiveUpdate, :MonotoneUpdate, :LOQOUpdate,
     :QualityFunctionUpdate, :AbstractInertiaCorrector, :InertiaAuto, :InertiaBased,
     :InertiaFree, :InertiaIgnore, :DualInitializeOptions, :DualInitializeLeastSquares,
-    :DualInitializeSetZero, :preset_perturbation,
+    :DualInitializeSetZero, :preset_perturbation, :instance,
     # the getters of the fields of MadNLPSolver beyond MadCore.SOLVER_FIELDS, but its scratch buffers
     (Symbol("get_", f) for f in NLP_SOLVER_FIELDS if !startswith(string(f), "_"))...,
 )

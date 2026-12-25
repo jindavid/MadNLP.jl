@@ -371,7 +371,7 @@ function _check_convergence!(solver::AbstractMadNLPSolver{T}) where {T}
 
     # evaluate termination criteria
     @trace(get_logger(solver), "Evaluating termination criteria.")
-    !(get_intermediate_callback(solver)(solver, UserCallbackRegular())::Bool) && return (USER_REQUESTED_STOP, sc)
+    !(get_intermediate_callback(solver)(instance(solver), UserCallbackRegular())::Bool) && return (USER_REQUESTED_STOP, sc)
     inf_total = get_inf_total(solver)
     inf_total <= get_opt(solver).tol && return (SOLVE_SUCCEEDED, sc)
     inf_total <= get_opt(solver).acceptable_tol ?
@@ -579,7 +579,7 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     varphi = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
 
     get_cnt(solver).k += 1
-    !(get_intermediate_callback(solver)(solver, UserCallbackRestore())::Bool) && return end_phase!(solver, USER_REQUESTED_STOP)
+    !(get_intermediate_callback(solver)(instance(solver), UserCallbackRestore())::Bool) && return end_phase!(solver, USER_REQUESTED_STOP)
 
     is_filter_acceptable(get_filter(solver), theta, varphi) ? (return end_phase!(solver, REGULAR)) : (get_cnt(solver).t += 1)
     get_cnt(solver).k >= get_opt(solver).max_iter && return end_phase!(solver, MAXIMUM_ITERATIONS_EXCEEDED)
@@ -701,7 +701,7 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     )
 
     print_iter(solver; is_resto = true)
-    !(get_intermediate_callback(solver)(solver, UserCallbackRobust())::Bool) && return end_robust!(solver, USER_REQUESTED_STOP)
+    !(get_intermediate_callback(solver)(instance(solver), UserCallbackRobust())::Bool) && return end_robust!(solver, USER_REQUESTED_STOP)
 
     if max(RR.inf_pr_R, RR.inf_du_R, RR.inf_compl_R) <= get_opt(solver).tol
         # A feasible point is not evidence of infeasibility: the regular phase takes over,
