@@ -19,7 +19,7 @@ MadNLP = {path = "../MadNLP"}
 JuMP = "1.25"
 LinearAlgebra = "1.10"
 MadNLP = "0.12"
-NLPModels = "0.21.8"
+NLPModels = "0.21.10"
 NLPModelsJuMP = "0.13"
 Random = "1.10"
 SparseArrays = "1.10"
