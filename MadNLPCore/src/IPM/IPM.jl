@@ -152,8 +152,11 @@ end
 # value types a caller passes.
 function build_solver(nlp::AbstractNLPModel, options::NamedTuple)
     o = options.interior_point
-    return build_solver(
-        nlp, options, o.callback, o.kkt_system, o.linear_solver, o.iterator, o.inertia_correction_method,
+    # The options store the types as run-time values, so what follows is inferred for partly known
+    # types only. Through invokelatest, Julia does not infer it here, and does not look up the
+    # constructors for such types again at each load of the compiled code.
+    return Base.invokelatest(
+        build_solver, nlp, options, o.callback, o.kkt_system, o.linear_solver, o.iterator, o.inertia_correction_method,
         o.hessian_approximation, o.fixed_variable_treatment, o.equality_treatment;
         kkt_options = (; o.kkt_options..., factorization_options(o)...),
         barrier = o.barrier,
