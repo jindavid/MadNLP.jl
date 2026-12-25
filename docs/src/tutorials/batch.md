@@ -44,6 +44,14 @@ The models share the options of the solve. A batch takes any of the presets `Aug
 `SparseCondensedKKTSystem`, `SparseUnreducedKKTSystem` or `ScaledSparseKKTSystem`) and the exact
 Hessian; `madnlp` throws an `ArgumentError` for other options.
 
+## Solving a batch on a GPU
+
+Batches are made for GPUs: with models on a GPU, such as the models of ExaModels on
+`CUDABackend()`, one kernel runs each operation for all instances. This holds for the KKT systems of
+the presets, `SparseKKTSystem` and `SparseCondensedKKTSystem`. With `SparseUnreducedKKTSystem` and
+`ScaledSparseKKTSystem`, the operations on the KKT systems run one instance after the other. Each
+instance has a linear solver of its own.
+
 ## How a batch runs
 
 The instances run their iterations together. Each sweep of the solve takes every instance one

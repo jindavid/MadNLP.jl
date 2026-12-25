@@ -100,7 +100,6 @@ function _bound_rows(n, ind_lb, ind_ub)
     return _BoundRows(positions(ind_lb), positions(ind_ub))
 end
 MadCore.kernel_rows(like::AbstractGPUVector, ind_lb, ind_ub, hess, jac) = (; bounds = _bound_rows(length(like), ind_lb, ind_ub))
-MadCore.kernel_rows(like::GPUBatch, ind_lb, ind_ub, hess, jac) = (; bounds = _bound_rows(size(like, 1), ind_lb, ind_ub))
 
 # the numbers of rows of the blocks of a KKT vector: primal, dual, lower bounds, upper bounds
 _block_sizes(w) = (size(MadCore.primal(w), 1), size(MadCore.dual(w), 1), size(MadCore.dual_lb(w), 1), size(MadCore.dual_ub(w), 1))
@@ -729,5 +728,170 @@ function MadCore._build_scale_augmented_system_coo!(dest, src, scaling::Abstract
         m;
         ndrange = nnz(src),
     )
+    return
+end
+
+#=
+    Batches of sparse KKT systems
+
+The products of the KKT systems of several instances, each in one kernel on the matrices of their
+values. A product with a sparse matrix runs by rows of its pattern (`_SparseRows`), one work item per
+row and instance. One instance takes the products of the sparse library of the backend, which divides
+long rows: with a dense row of 10^4 entries, these kernels take 25 to 40 times as long (H200).
+=#
+const GPUBatchKKTVector{T} = MadCore.AbstractKKTVector{T, <:GPUBatch{T}}
+const GPUBatchSparseKKT{T} = MadCore.SparseKKTSystem{T, <:GPUBatch{T}}
+const GPUBatchCondensedKKT{T} = MadCore.SparseCondensedKKTSystem{T, <:GPUBatch{T}}
+
+_transfer!(dest::MadCore.BatchCSC, src, map, M) = _transfer_to_csc!(nonzeros(dest), src.V.data, _csc_grouping(map)..., M)
+
+MadCore.build_kkt!(kkt::GPUBatchSparseKKT, M) = _transfer!(kkt.aug_com, kkt.aug_raw, kkt.aug_csc_map, M)
+function MadCore.compress_jacobian!(kkt::GPUBatchSparseKKT{T}, M) where {T}
+    ns, nj = length(kkt.ind_ineq), size(kkt.jac, 1)
+    @masked M MadCore._rows(kkt.jac, (nj - ns + 1):nj) .= -one(T)
+    return _transfer!(kkt.jac_com, kkt.jac_raw, kkt.jac_csc_map, M)
+end
+MadCore.compress_hessian!(kkt::GPUBatchSparseKKT, M) = _transfer!(kkt.hess_com, kkt.hess_raw, kkt.hess_csc_map, M)
+
+# The pattern of a sparse matrix by rows: the entries of row `i` are `ptr[i]:(ptr[i + 1] - 1)`,
+# entry `p` in column `ind[p]` with its value at position `nz[p]` of the nonzeros. For a
+# symmetric matrix stored as its lower triangle, `ptr`, `ind`, `nz` are the entries left of the
+# diagonal of each row, and `lo[i]:hi[i]` the nonzeros of column `i` from the diagonal down,
+# nonzero `j` in row `row[j]`.
+struct _SparseRows{VI}
+    ptr::VI
+    ind::VI
+    nz::VI
+    lo::VI
+    hi::VI
+    row::VI
+end
+Adapt.adapt_structure(to, r::_SparseRows) =
+    _SparseRows(adapt(to, r.ptr), adapt(to, r.ind), adapt(to, r.nz), adapt(to, r.lo), adapt(to, r.hi), adapt(to, r.row))
+
+# The rows of the CSC matrix `A` (`which = :rows`), of its transpose (`:transpose`), or of the symmetric
+# matrix of its lower triangle (`:symmetric`)
+function _sparse_rows(A, which::Symbol)
+    colptr, rowval = Vector{Int32}(Array(getcolptr(A))), Vector{Int32}(Array(rowvals(A)))
+    m, n = size(A)
+    like(v) = copyto!(similar(getcolptr(A), Int32, length(v)), v)
+    none = Int32[]
+    if which === :transpose
+        return _SparseRows(like(colptr), like(rowval), like(collect(Int32, 1:length(rowval))), like(none), like(none), like(none))
+    end
+    lo, hi = zeros(Int32, which === :symmetric ? n : 0), zeros(Int32, which === :symmetric ? n : 0)
+    ptr = zeros(Int32, m + 1)
+    for col in 1:n, j in colptr[col]:(colptr[col + 1] - 1)
+        (which === :symmetric && rowval[j] <= col) || (ptr[rowval[j] + 1] += 1)
+    end
+    if which === :symmetric
+        for col in 1:n
+            first_nz = colptr[col]
+            while first_nz < colptr[col + 1] && rowval[first_nz] < col
+                first_nz += 1
+            end
+            lo[col], hi[col] = first_nz, colptr[col + 1] - 1
+        end
+    end
+    ptr[1] = 1
+    for i in 2:length(ptr)
+        ptr[i] += ptr[i - 1]
+    end
+    ind, nz, next = zeros(Int32, ptr[end] - 1), zeros(Int32, ptr[end] - 1), copy(ptr)
+    for col in 1:n, j in colptr[col]:(colptr[col + 1] - 1)
+        which === :symmetric && rowval[j] <= col && continue
+        p = next[rowval[j]]
+        ind[p], nz[p] = col, j
+        next[rowval[j]] = p + 1
+    end
+    return _SparseRows(like(ptr), like(ind), like(nz), like(lo), like(hi), like(rowval))
+end
+
+# The maps of a batch: the bounds of the primal rows, and the rows of the Hessian, of the matrix `jac`
+# (the Jacobian, or its transpose in the condensed system) and of its transpose
+MadCore.kernel_rows(like::GPUBatch, ind_lb, ind_ub, hess, jac) = (;
+    bounds = _bound_rows(size(like, 1), ind_lb, ind_ub),
+    hess = _sparse_rows(hess, :symmetric), jac = _sparse_rows(jac, :rows), jac_t = _sparse_rows(jac, :transpose),
+)
+
+# `y` scaled by `beta`, as `mul!` scales its destination before it adds the product
+@inline _scaled(y, beta) = isone(beta) ? y : (iszero(beta) ? zero(y) : y * beta)
+
+# Y = beta Y + alpha A X for the columns of the mask `M`, the matrices `A` of the instances with
+# the pattern `rows` and their values in the columns of `V`
+@noinline function _batch_mul!(Y, rows::_SparseRows, V, X, M, alpha, beta)
+    T = eltype(Y)
+    (isempty(Y) || isempty(M)) && return Y
+    _batch_mul_kernel!(get_backend(Y))(
+        Y, rows.ptr, rows.ind, rows.nz, rows.lo, rows.hi, rows.row, V, X, device_columns(M, Y), T(alpha), T(beta); ndrange = (size(Y, 1), length(M)),
+    )
+    return Y
+end
+@kernel function _batch_mul_kernel!(
+        y, @Const(ptr), @Const(ind), @Const(nz), @Const(lo), @Const(hi), @Const(row), @Const(v), @Const(x), @Const(columns), alpha, beta,
+    )
+    i, c = @index(Global, NTuple)
+    @inbounds let b = columns[c]
+        acc = zero(eltype(y))
+        for p in ptr[i]:(ptr[i + 1] - 1)
+            acc += v[nz[p], b] * x[ind[p], b]
+        end
+        # the column of a symmetric matrix from the diagonal down
+        if i <= length(lo)
+            for j in lo[i]:hi[i]
+                acc += v[j, b] * x[row[j], b]
+            end
+        end
+        y[i, b] = _scaled(y[i, b], beta) + alpha * acc
+    end
+end
+
+function MadCore.mul!(w::GPUBatchKKTVector{T}, kkt::GPUBatchSparseKKT{T}, x::GPUBatchKKTVector{T}, alpha, beta, M) where {T}
+    hv, jv = nonzeros(kkt.hess_com), nonzeros(kkt.jac_com)
+    wx, xx, wz, xz = MadCore.primal(w).data, MadCore.primal(x).data, MadCore.dual(w).data, MadCore.dual(x).data
+    _batch_mul!(wx, kkt.rows.hess, hv, xx, M, alpha, beta)
+    _batch_mul!(wx, kkt.rows.jac_t, jv, xz, M, alpha, one(T))
+    _batch_mul!(wz, kkt.rows.jac, jv, xx, M, alpha, beta)
+    return _kktmul!(w, kkt, x, alpha, beta, M)
+end
+
+function MadCore.mul!(w::GPUBatchKKTVector{T}, kkt::GPUBatchCondensedKKT{T}, x::GPUBatchKKTVector{T}, alpha, beta, M) where {T}
+    n, m, ns = size(kkt.hess_com, 1), size(kkt.jt_csc, 2), length(kkt.ind_ineq)
+    X, W = MadCore.full(x).data, MadCore.full(w).data
+    xx, xs, xz = MadCore._rows(X, 1:n), MadCore._rows(X, (n + 1):(n + ns)), MadCore._rows(X, (n + ns + 1):(n + ns + m))
+    wx, ws, wz = MadCore._rows(W, 1:n), MadCore._rows(W, (n + 1):(n + ns)), MadCore._rows(W, (n + ns + 1):(n + ns + m))
+    hv, jv = nonzeros(kkt.hess_com), nonzeros(kkt.jt_csc)
+    _batch_mul!(wx, kkt.rows.hess, hv, xx, M, alpha, beta)
+    _batch_mul!(wx, kkt.rows.jac, jv, xz, M, alpha, one(T))
+    _batch_mul!(wz, kkt.rows.jac_t, jv, xx, M, alpha, beta)
+    @masked M begin
+        ws .= beta .* ws .- alpha .* MadCore._rows(xz, kkt.ind_ineq)
+        MadCore._rows(wz, kkt.ind_ineq) .-= alpha .* xs
+    end
+    return _kktmul!(w, kkt, x, alpha, beta, M)
+end
+
+function MadCore.jtprod!(y::GPUBatch{T}, kkt::GPUBatchSparseKKT{T}, x::GPUBatch{T}, M) where {T}
+    jv = nonzeros(kkt.jac_com)
+    _batch_mul!(y.data, kkt.rows.jac_t, jv, x.data, M, one(T), zero(T))
+    return y
+end
+function MadCore.jtprod!(y::GPUBatch{T}, kkt::GPUBatchCondensedKKT{T}, x::GPUBatch{T}, M) where {T}
+    n = size(kkt.hess_com, 1)
+    jv = nonzeros(kkt.jt_csc)
+    _batch_mul!(MadCore._rows(y.data, 1:n), kkt.rows.jac, jv, x.data, M, one(T), zero(T))
+    @masked M MadCore._rows(y, (n + 1):size(y, 1)) .= .- MadCore._rows(x, kkt.ind_ineq)
+    return y
+end
+
+function MadCore.mul_hess_blk!(wx::GPUBatch{T}, kkt::GPUSparseKKT{T}, t::GPUBatch{T}, M) where {T}
+    n = size(kkt.hess_com, 1)
+    W, X = wx.data, t.data
+    hv = nonzeros(kkt.hess_com)
+    _batch_mul!(MadCore._rows(W, 1:n), kkt.rows.hess, hv, MadCore._rows(X, 1:n), M, one(T), zero(T))
+    @masked M begin
+        MadCore._rows(W, (n + 1):size(W, 1)) .= zero(T)
+        W .+= X .* kkt.pr_diag
+    end
     return
 end
