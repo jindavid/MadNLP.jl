@@ -1,10 +1,12 @@
 # Batches of several instances on a GPU: each instance against its single solve on the GPU (status
 # and iterations, solutions to 1e-8) and on the CPU, the batch against batches of other
-# compositions (to 1e-8, and bit for bit with the deterministic mode of cuDSS), under ShiftedPreset
-# and CondensedPreset.
+# compositions (to 1e-8, and bit for bit with the deterministic mode of cuDSS), with the uniform
+# batch of cuDSS and with a solver per instance, under ShiftedPreset and CondensedPreset; the
+# searches of the uniform batch of cuDSS against the matrices of its members.
 
 import MadNLPTests: NLPModelsJuMP, @variable, @constraint, @objective
-using LinearAlgebra: norm
+using LinearAlgebra: norm, tril, eigvals, Symmetric
+using SparseArrays: sparse, nonzeros, nnz
 
 # A family of models of one structure with the data `p`
 function batch_family_model(p)
@@ -25,9 +27,9 @@ gpu_model(model) = MadCore.SparseWrapperModel(CuArray, model)
     solution(r) = Array(r.solution)
     # (ShiftedPreset with the flexible GMRES of a batch, its default, and with the GMRES of a single solve)
     variants = ((MadNLP.ShiftedPreset, (;)), (MadNLP.ShiftedPreset, (; krylov_flexible = false)), (MadNLP.CondensedPreset, (;)))
-    for (preset, extra) in variants
-        @testset "$(nameof(preset)) $extra" begin
-            options = (; preset, print_level = MadNLP.ERROR, extra...)
+    for (preset, extra) in variants, uniform in (true, false)
+        @testset "$(nameof(preset)) $extra, uniform batch of cuDSS: $uniform" begin
+            options = (; preset, cudss_uniform_batch = uniform, print_level = MadNLP.ERROR, extra...)
             singles = [madnlp(m; options...) for m in models]
             hosts = [madnlp(m; preset, print_level = MadNLP.ERROR) for m in cpu_models]
             results = madnlp(models; options...)
@@ -46,16 +48,18 @@ gpu_model(model) = MadCore.SparseWrapperModel(CuArray, model)
                 @test r.iter == results[b].iter
                 @test norm(solution(r) - solution(results[b]), Inf) <= 1.0e-8 * max(1, norm(solution(results[b]), Inf))
             end
-            # and bit for bit with the deterministic mode of cuDSS (cuDSS is not reproducible bit
-            # for bit otherwise)
-            deterministic = (; options..., cudss_deterministic = true)
-            all_ = madnlp(models; deterministic...)
-            others = madnlp(models[[4, 1, 3]]; deterministic...)
-            for (b, r) in zip((4, 1, 3), others)
-                @test r.status == all_[b].status == MadNLP.SOLVE_SUCCEEDED
-                @test r.iter == all_[b].iter
-                @test isequal(solution(r), solution(all_[b]))
-                @test isequal(r.objective, all_[b].objective)
+            # and bit for bit with the deterministic mode of cuDSS, which gives each instance a
+            # solver of its own (cuDSS is not reproducible bit for bit otherwise)
+            if !uniform
+                deterministic = (; options..., cudss_deterministic = true)
+                all_ = madnlp(models; deterministic...)
+                others = madnlp(models[[4, 1, 3]]; deterministic...)
+                for (b, r) in zip((4, 1, 3), others)
+                    @test r.status == all_[b].status == MadNLP.SOLVE_SUCCEEDED
+                    @test r.iter == all_[b].iter
+                    @test isequal(solution(r), solution(all_[b]))
+                    @test isequal(r.objective, all_[b].objective)
+                end
             end
         end
     end
@@ -162,6 +166,7 @@ MadCore.NLPModels.hess_structure!(m::ThrowingModel, I::AbstractVector{S}, J::Abs
     variants = (
         "ShiftedPreset" => shifted, "ShiftedPreset, GMRES of a single solve" => (; shifted..., krylov_flexible = false),
         "CondensedPreset" => condensed, "Jacobi scaling" => (; shifted..., kkt_scaler = MadNLP.JacobiScaler()),
+        "scaling in one sweep" => (; shifted..., kkt_scaler = MadNLP.MaxNormScaler()),
         "watchdog at every line search" => (; condensed..., watchdog_shortened_iter_trigger = 0),
         "Gauss-Newton rescue" => (; condensed..., feasibility_fallback_method = :gauss_newton),
         "LOQO barrier rule" => (; condensed..., barrier = MadNLP.LOQOUpdate()),
@@ -260,4 +265,78 @@ end
         @test all(r -> r.status == MadNLP.SOLVE_SUCCEEDED, solve(B))
     end
     @test used_memory() <= first_use + 2^23
+end
+
+# The options that the uniform batch does not have give each instance a solver of its own.
+@testset "Options of cuDSS without a uniform batch" begin
+    default = MadCore.default_options(MadCore.CUDSSSolver)
+    @test MadCore.factorizes_batches(MadCore.CUDSSSolver, default)
+    for (name, value) in (
+            (:cudss_uniform_batch, false), (:cudss_deterministic, true), (:cudss_ir, 2),
+            (:cudss_analysis_each_factorization, true), (:cudss_reanalyze_on_improve, true),
+        )
+        opt = deepcopy(default)
+        setproperty!(opt, name, value)
+        @test !MadCore.factorizes_batches(MadCore.CUDSSSolver, opt)
+    end
+end
+
+# The factorizations of the members of a uniform batch of cuDSS: a member without the expected
+# result is found by a search, and has the inertia or the failure of its matrix; the solves of each
+# member are those of its matrix. The KKT matrices [W Jᵀ; J -I], W = diag(w) and J = [I 0], have
+# the inertia (count(>(0), w), 0, count(<(0), w) + n_dual), and no principal minor near zero
+# (|w| ≥ 2), in any pivot order; the tridiagonal matrices with the diagonal w and 1/2 beside it have
+# no Cholesky factorization if some w < 0.
+@testset "Searches of the uniform batch of cuDSS" begin
+    np, nd, B = 6, 3, 20
+    function kkt(w)
+        K = zeros(np + nd, np + nd)
+        for j in 1:np
+            K[j, j] = w[j]
+        end
+        for i in 1:nd
+            K[np + i, i] = K[i, np + i] = 1.0
+            K[np + i, np + i] = -1.0
+        end
+        return K
+    end
+    tridiagonal(w) = [i == j ? w[i] : abs(i - j) == 1 ? 0.5 : 0.0 for i in 1:np, j in 1:np]
+    # member b, with a negative entry of w if b is in `bad`
+    weights(b, bad) = [b in bad && j == 1 + b % np ? -2.0 - b / B : 2.0 + b / B for j in 1:np]
+    for (algorithm, matrix) in ((MadCore.LDL, kkt), (MadCore.CHOLESKY, tridiagonal))
+        @testset "$algorithm" begin
+            mats = [matrix(weights(b, ())) for b in 1:B]
+            n, pattern = size(first(mats), 1), sparse(tril(first(mats)))
+            A = MadCore.BatchCSC(CUDA.CUSPARSE.CuSparseMatrixCSC{Float64, Cint}(pattern), CUDA.zeros(Float64, nnz(pattern), B))
+            opt = MadCore.default_options(MadCore.CUDSSSolver)
+            opt.cudss_algorithm = algorithm
+            algorithm == MadCore.LDL && MadCore.set_block_structure!(opt, np, nd)
+            S = MadCore.create_linear_solver(MadCore.CUDSSSolver, A; opt)
+            # the members factorized in each round, and those of them without the expected result
+            rounds = ((1:B, ()), (1:12, (3, 4, 11)), (1:B, (2, 7, 8, 9, 15)), ([5, 9, 13, 17], (9, 13)), ([16, 17, 18, 19], (16, 18, 19)), ([4], (4,)))
+            for (members, bad) in rounds
+                for b in members
+                    mats[b] = matrix(weights(b, bad))
+                    copyto!(view(nonzeros(A), :, b), nonzeros(sparse(tril(mats[b]))))
+                end
+                M = MadCore.Mask([b in members for b in 1:B])
+                MadCore.factorize!(S, M)
+                for b in members
+                    if algorithm == MadCore.LDL
+                        λ = eigvals(Symmetric(mats[b]))
+                        @test MadCore.is_factorized(S, b)
+                        @test MadCore.inertia(S, b) == (count(>(0), λ), 0, count(<(0), λ))
+                    else
+                        @test MadCore.is_factorized(S, b) == !(b in bad)
+                    end
+                end
+                X = CUDA.rand(Float64, n, B)
+                R = Array(X)
+                MadCore.solve!(S, X, MadCore.Mask(fill(true, B)))
+                for b in 1:B
+                    MadCore.is_factorized(S, b) && @test mats[b] * Array(X)[:, b] ≈ R[:, b] rtol = 1.0e-10
+                end
+            end
+        end
+    end
 end

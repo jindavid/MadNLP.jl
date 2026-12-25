@@ -52,8 +52,8 @@ PanuaPardisoSolver
 
 ## Linear solvers of a batch
 In a [batch of models](../tutorials/batch.md), each instance has a linear solver of its own, unless the
-linear solver factorizes the matrices of all instances in one call. A
-package may bring such a solver: it implements the methods listed by `factorizes_batches`. Their
+linear solver factorizes the matrices of all instances in one call. cuDSS does so on NVIDIA GPUs. A
+package may bring another such solver: it implements the methods listed by `factorizes_batches`. Their
 argument `M` is the set of instances to factorize or to solve: a loop over it gives their numbers, and
 `MadCore.@masked` assigns their columns.
 

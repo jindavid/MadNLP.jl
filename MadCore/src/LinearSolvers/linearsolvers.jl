@@ -260,6 +260,8 @@ A linear solver for which it is `true` implements, besides the methods for one m
 - `is_factorized(ls, b)`, `inertia(ls, b)` and `improve!(ls, b)`, for instance `b`;
 - `introduce(ls)` and `is_inertia(ls)`, and if it runs asynchronously `is_async(ls)`;
 - optionally [`solve_scaled!`](@ref).
+
+The uniform batch of cuDSS (`CUDSSSolver`) is such a solver.
 """
 factorizes_batches(linear_solver, opt) = false
 
