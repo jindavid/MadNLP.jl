@@ -79,8 +79,8 @@ with and without a fixed variable at each of `sizes`, since large problems use d
 reduction and scan kernels on a GPU, and run the restoration phases on a solved
 instance, which these problems never enter on their own. The first of `presets` (the
 caller's default) runs at every size, the others, whose barrier rules and iterative
-refinement differ, at the first size. Batches of two instances run at the first size under
-the presets `batches`, since their solver has a type of its own. `options` are passed to the solver (e.g.
+refinement differ, at the first size. Batches of two instances, with a third one in the queue, run at the
+first size under the presets `batches`, since their solver has a type of its own. `options` are passed to the solver (e.g.
 `linear_solver`). Models are built here so that, when this runs inside
 `@compile_workload`, the code compiled while building them is kept too.
 """
@@ -92,7 +92,11 @@ function _precompile_solves(
     append!(runs, [(preset, first(sizes), 2) for preset in batches])
     for (preset, n, B) in runs, fixed in (false, true)
         nlp = PrecompileChainModel(n, like; fixed)
-        madnlp(B == 1 ? nlp : [nlp, nlp]; print_level = ERROR, preset, options...)
+        if B == 1
+            madnlp(nlp; print_level = ERROR, preset, options...)
+        else
+            madnlp([nlp, nlp, nlp]; max_running = B, print_level = ERROR, preset, options...)
+        end
     end
     for (preset, n, B) in runs
         nlp = ModelBarrier(PrecompileChainModel(n, like))
