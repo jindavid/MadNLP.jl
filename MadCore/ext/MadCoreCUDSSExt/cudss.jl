@@ -313,6 +313,7 @@ function MadCore.create_linear_solver(
     # as CUDSSState: the lower triangle by columns is the upper triangle by rows
     inner = CUDSS.CudssSolver(pattern.colPtr, pattern.rowVal, values, opt.cudss_algorithm == MadCore.CHOLESKY ? "SPD" : "S", 'U')
     set_cudss_options!(inner, opt)
+    set_batch_defaults!(inner, opt, n)
     set_user_perm!(inner, opt.cudss_user_perm)
     CUDSS.cudss_set(inner, "ubatch_size", B)
     CUDSS.cudss_set(inner, "ubatch_mask", ones(Cint, B))
@@ -324,6 +325,19 @@ end
 MadCore.factorizes_batches(::Type{MadCore.CUDSSSolver}, opt::CudssSolverOptions) =
     opt.cudss_uniform_batch && !opt.cudss_deterministic && opt.cudss_ir == 0 &&
     !opt.cudss_analysis_each_factorization && !opt.cudss_reanalyze_on_improve
+
+# Where the options leave the choice to cuDSS, uniform batches use the Cholesky factorization "algo1",
+# and nested dissection down to leaves of about 4 rows, at most cuDSS's 10 levels: the fastest
+# setting on the condensed KKT matrices of AC optimal power flow problems.
+function set_batch_defaults!(inner::CUDSS.CudssSolver, opt::CudssSolverOptions, n::Integer)
+    if opt.cudss_algorithm == MadCore.CHOLESKY && opt.cudss_factorization_alg == "default"
+        CUDSS.cudss_set(inner, "factorization_alg", "algo1")
+    end
+    if opt.cudss_reordering_alg == "default" && opt.cudss_user_perm === nothing
+        CUDSS.cudss_set(inner, "nd_nlevels", clamp(floor(Int, log2(max(n, 1) / 4)), 2, 10))
+    end
+    return
+end
 
 MadCore.nbatch(S::CUDSSBatchState) = length(S.factorized)
 
