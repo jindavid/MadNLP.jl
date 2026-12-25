@@ -99,6 +99,7 @@ function initialize!(solver::AbstractMadNLPSolver{T}) where T
         solver.tau[b] = max(get_opt(solver).tau_min, one(T) - get_opt(solver).barrier.mu_init)
         push!(solver.filter[b], (solver.theta_max[b], -T(Inf)))
         solver.status[b] = REGULAR
+        solver._work.held[b] = false
     end
     return
 end
@@ -138,6 +139,8 @@ function reinitialize!(solver::AbstractMadNLPSolver{T}) where T
         x .= get_x0(cb)
     end
     MadCore.forget_errors!(get_kkt(solver).linear_solver)
+    MadCore.forget_unfinished!(get_iterator(solver))
+    MadCore.forget_inertia_retry!(get_kkt(solver))
 
     eval_f_wrapper!(solver, solver.obj_val, get_x(solver), M)
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver), M)
@@ -159,8 +162,9 @@ function reinitialize!(solver::AbstractMadNLPSolver{T}) where T
             RR.infeasible_seen[b] = false
         end
         solver.icnt[b].tiny_step = false
-        # an earlier solve may have stopped inside a restoration phase or a rescue
+        # an earlier solve may have stopped inside a restoration phase, a rescue or an inertia correction
         solver.resto_phase[b] = solver.rescue[b] = REGULAR
+        solver._work.held[b] = false
         push!(solver.filter[b], (solver.theta_max[b], -T(Inf)))
     end
 
@@ -285,13 +289,15 @@ color_status(status::Status) =
 # One sweep of the solve loop takes each instance one iteration further: an iteration of the regular
 # phase, in five stages, of the soft or of the robust restoration phase, or a step of the
 # feasibility rescue of a phase that failed. An instance that ends its iteration (`ended`) skips the
-# later steps of the sweep, so that a phase entered in a sweep starts in the next one.
+# later steps of the sweep, so that a phase entered in a sweep starts in the next one. So does an
+# instance that the direction stage has `held`. It takes up this stage in the next sweep.
 function sweep!(solver::AbstractMadNLPSolver)
     fill!(solver.ended, false)
     # the stages of an iteration of the regular phase, for the instances `R` whose iteration goes on
     R = mask!(b -> solver.status[b] == REGULAR, solver._masks.regular, allcolumns(solver))
-    any(R) && evaluate_stage!(solver, R)
-    any(R) && setup_stage!(solver, R)
+    N = mask!(b -> !solver._work.held[b], solver._masks.starting, R)
+    any(N) && evaluate_stage!(solver, N)
+    any(N) && setup_stage!(solver, N)
     any(R) && direction_stage!(solver, R)
     any(R) && step_stage!(solver, R)
     any(R) && update_stage!(solver, R)
@@ -382,12 +388,20 @@ function setup_stage!(solver::AbstractMadNLPSolver, R)
     return
 end
 
-# The Newton step: the KKT system factorized with the inertia correction, and solved
+# The Newton step: the KKT system factorized with the inertia correction, and solved. On a GPU, a
+# solve for a few instances may take about as long as one for all. So the instances do not wait for the
+# further solves of fewer than a quarter of them: these are held until the next sweep, where their
+# solves are calls for the other instances too. (Up to four instances wait for one another.)
 function direction_stage!(solver::AbstractMadNLPSolver, R)
     @trace(get_logger(solver), "Computing the Newton step.")
-    corrected = @phase_region get_cnt(solver) :inertia_time inertia_correction!(get_inertia_corrector(solver), solver, R)
+    waiting = (length(R) - 1) ÷ 4
+    corrected = @phase_region get_cnt(solver) :inertia_time inertia_correction!(get_inertia_corrector(solver), solver, R, waiting)
     for b in R
-        b in corrected || end_regular!(solver, b, ROBUST)
+        if !(b in corrected)
+            end_regular!(solver, b, ROBUST)
+        elseif solver._work.held[b]
+            leave!(solver, b)
+        end
     end
     return
 end
@@ -1059,7 +1073,8 @@ function accurate_solve!(solver::AbstractMadNLPSolver{T}, A) where {T}
 end
 
 # The parts that the methods of inertia_correction! share. It returns the mask of the instances whose
-# correction succeeded.
+# correction succeeded. The method for InertiaBased stops when at most `waiting` instances have no
+# step yet. They are in the mask too, but `held`, and the next call for them goes on with theirs.
 
 # The start of the correction of the instances `N`, without regularization
 function _start_correction!(solver::AbstractMadNLPSolver{T}, N) where {T}
@@ -1111,7 +1126,7 @@ end
 
 function _end_correction!(solver::AbstractMadNLPSolver, IC)
     for b in IC
-        solver.del_w[b] != 0 && (solver.del_w_last[b] = solver.del_w[b])
+        solver.del_w[b] != 0 && !solver._work.held[b] && (solver.del_w_last[b] = solver.del_w[b])
     end
     return IC
 end
@@ -1179,15 +1194,17 @@ end
 function inertia_correction!(
         inertia_corrector::InertiaBased,
         solver::AbstractMadNLPSolver{T},
-        M,
+        M, waiting = 0,
     ) where {T}
 
     w = solver._work
     del_c, started_dw, solved = solver.del_c, w.started_dw, w.solved
+    iterator = get_iterator(solver)
 
     @trace(get_logger(solver), "Inertia-based regularization started.")
-    IC = _start_correction!(solver, copy!(solver._masks.ic, M))
-    for b in IC
+    # The instances that start. The held ones go on.
+    N = _start_correction!(solver, mask!(b -> !w.held[b], solver._masks.sub, M))
+    for b in N
         w.inertia_ok[b] = solved[b] = false
         w.shifting[b] = true
         w.max_iter_factor[b] = 1
@@ -1195,17 +1212,19 @@ function inertia_correction!(
 
     # Proactive dual regularization once the Jacobian is determined degenerate: apply delta_c from
     # the first factorization WITHOUT perturbing the Hessian (Ipopt IpPDPerturbationHandler).
-    D = mask!(b -> inertia_corrector.jac_degenerate[b], solver._masks.ic_round, IC)
+    D = mask!(b -> inertia_corrector.jac_degenerate[b], solver._masks.ic_round, N)
     for b in D
         del_c[b] = _dual_perturbation(solver, b)
     end
     _regularize_kkt!(solver, D)
 
+    IC = copy!(solver._masks.ic, M)
+    foreach(b -> w.held[b] = false, IC)
     # The instances to factorize. The Newton steps are solved together, once the inertia of every
     # instance is correct: on a GPU, the refinement of a few may take about as long as that of all. An
     # instance whose refinement fails is factorized again. Each has the sequence of a solve of its own.
-    P = copy!(solver._masks.ic_round, IC)
-    while any(P)
+    P = mask!(b -> !w.inertia_ok[b], solver._masks.ic_round, IC)
+    while true
         while any(P)
             factorize_wrapper!(solver, P)
             _check_inertia!(solver, P)
@@ -1213,16 +1232,21 @@ function inertia_correction!(
         end
         S = mask!(b -> !solved[b], solver._masks.sub, IC)
         # If a factorization has failed, solve_refine_wrapper returns false.
-        refined = solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver), S; w.max_iter_factor)
+        refined = solve_refine_wrapper!(
+            get_d(solver), solver, get_p(solver), get__w4(solver), S; w.max_iter_factor, waiting,
+        )
         for b in S
-            solved[b] = refined[b]
+            solved[b] = refined[b] && !is_unfinished(iterator, b)
             solved[b] && (w.shifting[b] = false)
         end
         # δ_c alone must give an accurate solve; otherwise the joint schedule takes over
         accurate_solve!(solver, filter!(b -> solved[b] && del_c[b] != zero(T) && !started_dw[b], S))
-        _perturb_kkt!(solver, mask!(b -> !solved[b], P, IC), IC)
+        _perturb_kkt!(solver, mask!(b -> !solved[b] && !is_unfinished(iterator, b), P, IC), IC)
+        count(b -> !solved[b], IC) <= waiting && break
     end
     for b in IC
+        w.held[b] = !solved[b]
+        w.held[b] && continue
         # The Jacobian counts as degenerate in this iteration when δ_c alone was enough.
         needed_dc = del_c[b] != zero(T) && !started_dw[b]
 
@@ -1240,7 +1264,7 @@ end
 function inertia_correction!(
         inertia_corrector::InertiaFree,
         solver::AbstractMadNLPSolver{T},
-        M,
+        M, waiting = 0,
     ) where T
     opt = get_opt(solver)
     w = solver._work
@@ -1304,7 +1328,7 @@ end
 function inertia_correction!(
         inertia_corrector::InertiaIgnore,
         solver::AbstractMadNLPSolver{T},
-        M,
+        M, waiting = 0,
     ) where T
 
     solved = solver._work.solved

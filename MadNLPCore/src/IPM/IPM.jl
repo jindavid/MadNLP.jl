@@ -141,7 +141,11 @@ const INSTANCE_FIELDS = (
 
 # The work values of each instance (`MadNLPSolver._work`): the numbers and the flags that several
 # functions of a step use, and `v1` to `v5` and `flag` for the locals of one function, which names
-# what they hold. The next function of the solver may overwrite those.
+# what they hold. The next function of the solver may overwrite those. The values of the inertia
+# correction, with `num_pos`, `num_zero`, `num_neg` and `max_iter_factor`, are more than scratch for an
+# instance that waits in it for the next sweep (`held`). Until then nothing may change these values,
+# its vectors `p` and `d`, its residual in `_w4`, its KKT system with the factorization, nor its
+# refinement in the iterator (`is_unfinished`).
 const WORK_VALUES = (
     :sc, :sd, :inf_pr_orig, # the termination tests
     :mu_prev, :mu_avg, :res_primal, :res_dual, :sigma, :phi, :phi_1, # the barrier update
@@ -153,6 +157,7 @@ const WORK_VALUES = (
 const WORK_FLAGS = (
     :progress, # the barrier update
     :inertia_ok, :solved, :started_dw, :shifting, # the inertia correction
+    :held, # whether it goes on in the next sweep
     :switching, :armijo, :small_search_norm, :unsuccessful, :soc_accepted, # the line search
     :flag,
 )
@@ -170,7 +175,7 @@ work_values(::Type{T}, B) where {T} = (;
 # the iteration of the sweep, or fails, leaves all of them (`leave!`, `fail!`).
 const MASKS = (
     :init, # initialization
-    :regular, # the stages of the regular iteration
+    :regular, :starting, # the stages of the regular iteration, and those that begin one
     :barrier, :monotone, :golden, # the barrier update
     :ic, :ic_round, # the inertia correction
     :line_search, :soc, :soc_round, :watchdog, # the line search, its second-order correction; the watchdog

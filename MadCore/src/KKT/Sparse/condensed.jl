@@ -512,6 +512,8 @@ function inertia_retry!(kkt::SparseCondensedKKTSystem{T}, k::Integer, inf_pr, to
     e.override = min(e.current * e.factor, e.max)
     return true
 end
+forget_inertia_retry!(kkt::SparseCondensedKKTSystem{T}) where {T} =
+    foreach(b -> column(kkt.eq_shift, b).override = zero(T), allcolumns(kkt))
 
 function build_kkt!(kkt::SparseCondensedKKTSystem{T}) where {T}
     n = size(kkt.hess_com, 1)

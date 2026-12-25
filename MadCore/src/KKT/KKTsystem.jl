@@ -202,6 +202,8 @@ change the matrix it factorizes (`SparseCondensedKKTSystem` raises its equality 
 returns `true`, and the caller rebuilds and refactorizes it. `false` here.
 """
 inertia_retry!(::AbstractKKTSystem, k, inf_pr, tol) = false
+# At the start of another solve: a retry whose factorization did not follow is off
+forget_inertia_retry!(::AbstractKKTSystem) = nothing
 
 """
     is_inertia_correct(kkt::AbstractKKTSystem, n::Int, m::Int, p::Int)
