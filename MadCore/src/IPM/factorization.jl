@@ -12,15 +12,37 @@ function solve_refine_wrapper!(d, solver, p, w; max_iter_factor::Integer = 1)
     return result
 end
 
-function factorize_wrapper!(solver::AbstractMadNLPSolver)
+# An instance of a batch whose linear solver threw an exception ends with it.
+function _check_linear_solver!(solver, M)
+    ls = get_kkt(solver).linear_solver
+    for b in M
+        e = member_error(ls, b)
+        e === nothing || fail!(solver, b, e)
+    end
+    return
+end
+
+"""
+    factorize_wrapper!(solver, M = allcolumns(solver))
+
+Build and factorize the KKT systems of the instances of the mask `M`.
+"""
+function factorize_wrapper!(solver::AbstractMadNLPSolver, M = allcolumns(solver))
+    isempty(M) && return
     @trace(get_logger(solver),"Factorization started.")
     cnt = get_cnt(solver)
+    ls = get_kkt(solver).linear_solver
     @timed_region cnt :linear_solver_time begin
-        @timed_region cnt :build_kkt_time build_kkt!(get_kkt(solver))
-        cnt.symbolic_cnt += @timed_region cnt :symbolic_time analyze!(get_kkt(solver).linear_solver)
-        @timed_region cnt :factorization_time factorize!(get_kkt(solver).linear_solver)
+        @timed_region cnt :build_kkt_time build_kkt!(get_kkt(solver), M)
+        @timed_region cnt :symbolic_time for b in M
+            get_cnt(solver, b).symbolic_cnt += analyze!(column(ls, b))
+        end
+        @timed_region cnt :factorization_time factorize!(ls, M)
     end
-    cnt.factorization_cnt += 1
+    _check_linear_solver!(solver, M)
+    for b in M
+        get_cnt(solver, b).factorization_cnt += 1
+    end
     return
 end
 
