@@ -123,8 +123,9 @@ end
     rhs = MadNLP.UnreducedKKTVector(batched, MC.batch(MadNLP.full(MadNLP.UnreducedKKTVector(singles[1])), B))
     randn!(Random.MersenneTwister(1), MadNLP.full(rhs).data)
     fill!(MadNLP.full(MC.column(rhs, 6)), 0.0)
-    icnt = counters(B)
+    icnt, icnt_stopped = counters(B), counters(B)
     iterator = Iterator(batched; opt, cnt = icnt[1], icnt)
+    stopped = Iterator(batched; opt, cnt = icnt_stopped[1], icnt = icnt_stopped)
     for max_iter_factor in (1, 3)
         x = copy(rhs)
         MadNLP.full(x).data .= 42.0
@@ -141,6 +142,24 @@ end
         @test solved[1] && !solved[5] && solved[6] && icnt[6].ir == 0
         @test !solved[7] && [MC.member_error(batched.linear_solver, b) for b in 1:B] == [b == 7 ? MC.SolveException() : nothing for b in 1:B]
         @test all(==(42.0), MadNLP.full(MC.column(x, 8))) && icnt[8].ir == 0
+
+        # Refinements that stop after each run of GMRES, and go on in the next call, end the same (those of Richardson
+        # do not stop), also after refinements that wait and are dropped.
+        y, w = copy(rhs), copy(rhs)
+        MC.solve_refine!(y, stopped, rhs, w, M; max_iter_factor, waiting = B)
+        MC.forget_unfinished!(stopped)
+        R, calls = copy!(MC.Mask(B), M), 0
+        while any(R)
+            calls += 1
+            solved_stopped = MC.solve_refine!(y, stopped, rhs, w, R; max_iter_factor, waiting = B)
+            filter!(R) do b
+                MC.is_unfinished(stopped, b) && return true
+                @test isequal(MadNLP.full(MC.column(y, b)), MadNLP.full(MC.column(x, b)))
+                @test icnt_stopped[b].ir == icnt[b].ir && solved_stopped[b] == solved[b]
+                return false
+            end
+        end
+        @test Iterator === MadNLP.KrylovIterator ? 1 < calls <= opt.krylov_max_cycles : calls == 1
     end
 end
 

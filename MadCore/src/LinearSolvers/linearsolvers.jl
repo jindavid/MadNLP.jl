@@ -261,9 +261,13 @@ is_async(ls::BatchLinearSolver) = is_async(first(ls.members))
 =#
 abstract type AbstractIterator{T} end
 
+# For an iterator whose refinements may stop early (`waiting` in solve_refine!)
+is_unfinished(::AbstractIterator, b) = false
+forget_unfinished!(::AbstractIterator) = nothing
+
 """
     solve_refine!(x::VT, ::AbstractIterator, b::VT, w::VT; max_iter_factor = 1) where {VT <: AbstractKKTVector}
-    solve_refine!(x::VT, ::AbstractIterator, b::VT, w::VT, M; max_iter_factor = 1) where {VT <: AbstractKKTVector}
+    solve_refine!(x::VT, ::AbstractIterator, b::VT, w::VT, M; max_iter_factor = 1, waiting = 0) where {VT <: AbstractKKTVector}
 
 Solve the linear system ``Ax = b`` using iterative
 refinement. The object `AbstractIterator` stores an instance
@@ -275,6 +279,10 @@ refinement steps by `max_iter_factor`, and sets the number of steps in the field
 The method with a mask `M` solves the systems of these instances of a batch and returns a vector with
 whether the solve of each instance succeeded; `max_iter_factor` is a number, or a `BatchVector` with a
 number per instance. An iterator that has only the first method refines the solves of one problem.
+
+The method with a mask takes the keyword `waiting`. It may ignore its value, or stop when at most `waiting`
+instances need more steps. Then `is_unfinished(iterator, b)` is true for these, the next call for them goes on
+from their `x` and `w`, and `forget_unfinished!(iterator)` ends all such refinements.
 
 ### Notes
 This function assumes the matrix stored in the linear solver
@@ -315,7 +323,7 @@ refinement_flags(iterator::BatchIterator, B) = (iterator.solved, iterator.retry)
 refinement_flags(::AbstractIterator, B) = (BatchVector(fill(false, B)), Mask(B))
 
 # An iterator with the method for one system only refines the solves of one instance.
-function solve_refine!(x::VT, iterator::AbstractIterator, b::VT, w::VT, M; max_iter_factor = 1) where {VT}
+function solve_refine!(x::VT, iterator::AbstractIterator, b::VT, w::VT, M; max_iter_factor = 1, waiting = 0) where {VT}
     nbatch(x) == 1 || throw(ArgumentError("$(nameof(typeof(iterator))) refines the solve of one instance. For a batch, it needs a method `solve_refine!(x, iterator, b, w, M)`"))
     return BatchVector([solve_refine!(column(x, 1), iterator, column(b, 1), column(w, 1); max_iter_factor = column(max_iter_factor, 1))])
 end

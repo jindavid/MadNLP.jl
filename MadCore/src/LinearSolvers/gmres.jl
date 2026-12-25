@@ -166,6 +166,7 @@ struct KrylovIterator{T, KKT <: AbstractKKTSystem{T}, KV <: AbstractKKTVector{T}
     norm_x::BatchVector{T}
     residual_ratio::BatchVector{T}
     solved::BatchVector{Bool}
+    cycles::BatchVector{Int} # the runs so far of a refinement that goes on in the next call, otherwise zero
     refining::MK # the instances whose refinement goes on
     started::MK # the instances whose run of the cycle takes steps
     running::MK # the instances whose run goes on
@@ -191,7 +192,7 @@ function KrylovIterator(
     return KrylovIterator{T, typeof(kkt), typeof(p), typeof(q), typeof(refining)}(
         kkt, convert(KrylovOptions{T}, opt), cnt, icnt, logger, V, typeof(p)[], q, p, y, runs,
         BatchVector{T}(B), BatchVector{T}(B), BatchVector{T}(B), BatchVector{T}(B), BatchVector{T}(B), BatchVector{Bool}(B),
-        refining, started, running, retry,
+        BatchVector(zeros(Int, B)), refining, started, running, retry,
     )
 end
 
@@ -203,23 +204,24 @@ default_options(::Type{KrylovIterator}, tol) =
 # fall far below the true residual when the factorization is inexact (a shifted or statically
 # pivoted LDLᵀ), and only a restart from the true residual corrects the solution beyond that
 # point. Returns whether the solve of each instance succeeded.
-function solve_refine!(x::VT, it::KrylovIterator{T}, b::VT, w::VT, M; max_iter_factor = 1) where {T, VT <: AbstractKKTVector{T}}
+# The cycles stop when at most `waiting` instances need another one. The next call for these
+# instances takes up their refinements, from the solution in `x` and its residual in `w`.
+function solve_refine!(x::VT, it::KrylovIterator{T}, b::VT, w::VT, M; max_iter_factor = 1, waiting = 0) where {T, VT <: AbstractKKTVector{T}}
     @debug(it.logger, "Iterative solver initiated")
-    norm_b, ratio = it.norm_b, it.residual_ratio
-    colmap!(norm_b, norm, M, full(b), Inf)
-    foreach_column(fill!, M, full(x), zero(T))
+    norm_b, ratio, cycles = it.norm_b, it.residual_ratio, it.cycles
+    # the refinements that start
+    N = mask!(i -> iszero(cycles[i]), it.started, M)
+    colmap!(norm_b, norm, N, full(b), Inf)
+    foreach_column(fill!, N, full(x), zero(T))
     # a zero right-hand side has the solution zero
-    refining = empty!(it.refining)
-    for i in M
+    for i in N
         ratio[i] = iszero(norm_b[i]) ? zero(T) : T(Inf)
         it.solved[i] = iszero(norm_b[i])
-        iszero(norm_b[i]) && continue
-        it.icnt[i].ir = 0
-        push!(refining, i)
+        iszero(norm_b[i]) ? drop!(N, i) : (it.icnt[i].ir = 0)
     end
-    foreach_column(copyto!, refining, full(w), full(b))
-    for _ in 1:it.opt.krylov_max_cycles
-        any(refining) || break
+    foreach_column(copyto!, N, full(w), full(b))
+    refining = mask!(i -> !iszero(norm_b[i]), it.refining, M)
+    while any(refining)
         _gmres_cycle!(x, it, w, refining, max_iter_factor)
         # the residual ratio of the refined solution, as in RichardsonIterator
         foreach_column(copyto!, refining, full(w), full(b))
@@ -229,10 +231,13 @@ function solve_refine!(x::VT, it::KrylovIterator{T}, b::VT, w::VT, M; max_iter_f
             r = it.norm_w[i] / (min(it.norm_x[i], 1.0e6 * norm_b[i]) + norm_b[i])
             ratio[i] = r
             it.solved[i] = r < it.opt.krylov_acceptable_tol
-            (r < it.opt.krylov_tol || !isfinite(r)) && drop!(refining, i)
+            cycles[i] += 1
+            (r < it.opt.krylov_tol || !isfinite(r) || cycles[i] >= it.opt.krylov_max_cycles) && drop!(refining, i)
         end
+        length(refining) <= waiting && break
     end
     for i in M
+        i in refining || (cycles[i] = 0)
         @debug(
             it.logger,
             @sprintf(
@@ -243,6 +248,9 @@ function solve_refine!(x::VT, it::KrylovIterator{T}, b::VT, w::VT, M; max_iter_f
     end
     return it.solved
 end
+
+is_unfinished(it::KrylovIterator, b) = !iszero(it.cycles[b])
+forget_unfinished!(it::KrylovIterator) = fill!(it.cycles, 0)
 
 # One GMRES run for each instance of `R`, from its residual in `w` and from zero (Krylov.jl's
 # `gmres!`, or `fgmres!`, with the KKT matrix K as the operator and its factorization N as the
