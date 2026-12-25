@@ -217,9 +217,11 @@ function solve!(solver::AbstractMadNLPSolver, stats::Union{MadNLPExecutionStats,
     end
 
     _reset_regions!(get_cnt(solver))
+    sweeps = 0
     try
         if all(==(INITIAL), solver.status)
             @notice(get_logger(solver),"This is $(introduce()), running with $(introduce(get_kkt(solver).linear_solver))\n")
+            nbatch(solver) > 1 && @notice(get_logger(solver), @sprintf("Number of instances in the batch.....................: %8i", nbatch(solver)))
             print_init(instance(solver))
             @phase_region get_cnt(solver) :initialize_time initialize!(solver)
         else # resolving the problem
@@ -228,7 +230,10 @@ function solve!(solver::AbstractMadNLPSolver, stats::Union{MadNLPExecutionStats,
         end
 
         while any(b -> is_running(solver, b), allcolumns(solver))
+            print_sweep(solver, sweeps; header = true)
             sweep!(solver)
+            print_sweep(solver, sweeps)
+            sweeps += 1
         end
     catch e
         # An exception that gets here ends every instance still running. (In a batch of several
@@ -241,11 +246,15 @@ function solve!(solver::AbstractMadNLPSolver, stats::Union{MadNLPExecutionStats,
     finally
         timer_flush!(get_cnt(solver).timer, get_cnt(solver))
         get_cnt(solver).total_time = _now() - get_cnt(solver).start_time
-        s = instance(solver)
-        if !(get_status(s) < SOLVE_SUCCEEDED)
-            print_summary(s)
+        if nbatch(solver) == 1
+            s = instance(solver)
+            if !(get_status(s) < SOLVE_SUCCEEDED)
+                print_summary(s)
+            end
+            @notice(get_logger(solver), "$(Base.text_colors[color_status(get_status(s))])EXIT: $(get_status_output(get_status(s), get_opt(solver)))$(Base.text_colors[:normal])")
+        else
+            print_batch_summary(solver, sweeps)
         end
-        @notice(get_logger(solver), "$(Base.text_colors[color_status(get_status(s))])EXIT: $(get_status_output(get_status(s), get_opt(solver)))$(Base.text_colors[:normal])")
         get_opt(solver).disable_garbage_collector &&
             (GC.enable(true); @warn(get_logger(solver),"Julia garbage collector is turned back on"))
         finalize(get_logger(solver))

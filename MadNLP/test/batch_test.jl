@@ -439,6 +439,14 @@ end
     end
 end
 
+# The lines of the log of the solve of `models` but the first one, which has the versions, with the
+# digits of the decimal numbers masked, since they depend on the platform and on the run
+function masked_log(models; options...)
+    path = tempname()
+    madnlp(models; print_level = MadNLP.ERROR, output_file = path, options...)
+    return [replace(line, r"\d+\.\d+(e[-+]\d+)?" => m -> replace(m, r"\d" => "#")) for line in readlines(path)[2:end]]
+end
+
 @testset "The interface for batches" begin
     models = MadNLPTests.disk_models()[1:3]
     singles = [madnlp(model; print_level = MadNLP.ERROR) for model in models]
@@ -465,5 +473,25 @@ end
         m = hs15.meta
         meta = NLPModels.NLPModelMeta(2; ncon = 2, nnzj = 4, nnzh = 3, x0 = m.x0, lvar = m.lvar, uvar = [Inf, Inf], lcon = m.lcon, ucon = m.ucon)
         @test_throws ArgumentError madnlp([hs15, typeof(hs15)(meta, NLPModels.Counters())]; print_level = MadNLP.ERROR)
+    end
+    @testset "log" begin
+        # a batch of one logs its iterations and its summary, as the solve of its model
+        hs15 = MadNLPTests.HS15Model(; x0 = [1.0, 1.0], dense = false)
+        log = masked_log(hs15)
+        @test masked_log([hs15]) == log
+        for line in ("iter    objective    inf_pr   inf_du", r"^   9  +#", "Number of Iterations....: 9", "EXIT: Optimal Solution Found")
+            @test any(contains(line), log)
+        end
+        # a batch of several instances: a line per sweep, the iteration lines of the instances
+        # at DEBUG level, a line per instance in the summary
+        log = masked_log(models)
+        sweeps = parse(Int, last(split(only(filter(startswith("Number of sweeps"), log)))))
+        @test count(startswith("sweep  regular"), log) == cld(sweeps, 10)
+        @test count(l -> occursin(r"^ {0,4}\d+  +\d+  +\d+  +\d+  ", l), log) == sweeps
+        @test !any(startswith("iter    objective"), log)
+        @test any(startswith("instance  iter"), log)
+        debug = masked_log(models; file_print_level = MadNLP.DEBUG)
+        @test any(startswith("inst iter    objective"), debug)
+        @test any(l -> occursin(r"^   2 +\d+r", l), debug)
     end
 end

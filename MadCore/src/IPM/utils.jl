@@ -211,12 +211,20 @@ function print_summary(solver::AbstractMadNLPSolver)
     @notice(logger, "Number of Lagrangian Hessian evaluations              = $(cnt.lag_hess_cnt)")
     @notice(logger, "Number of KKT factorizations                          = $(cnt.factorization_cnt)")
     @notice(logger, "Number of KKT backsolves                              = $(cnt.backsolve_cnt)\n")
+    print_times(solver)
+    print_profile(solver)
+    return
+end
+
+# The wall times of the solve, from the counters of the solver
+function print_times(solver::AbstractMadNLPSolver)
+    cnt = get_cnt(solver)
+    logger = get_logger(solver)
     @notice(logger, "Total wall secs in initialization                     = $(format_time(cnt.init_time))")
     @notice(logger, "Total wall secs in linear solver                      = $(format_time(cnt.linear_solver_time))")
     @notice(logger, "Total wall secs in NLP function evaluations           = $(format_time(cnt.eval_function_time))")
     @notice(logger, "Total wall secs in solver (w/o init./fun./lin. alg.)  = $(format_time(cnt.total_time - cnt.init_time - cnt.linear_solver_time - cnt.eval_function_time))")
     @notice(logger, "Total wall secs                                       = $(format_time(cnt.total_time))\n")
-    print_profile(solver)
     return
 end
 

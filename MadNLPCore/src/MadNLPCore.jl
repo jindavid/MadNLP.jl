@@ -18,7 +18,7 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
     has_constraints, is_dense_callback, is_valid, mul_hess_blk!, parse_option,
     set_blas_num_threads, timer_flush!, _now, _reset_regions!, _rows, attach_counters!,
     inertia_retry!, get_kkt, input_type, is_inertia, should_regularize_dual, get_iterator,
-    _check_linear_solver!, is_unfinished
+    _check_linear_solver!, is_unfinished, print_times
 # batches
 import MadCore: @masked, BatchCallback, BatchedModels, BatchVector, Mask,
     allcolumns, batch, colmap!, colmaps!, column, drop!, eval_f_wrapper!, fail!, foreach_column,

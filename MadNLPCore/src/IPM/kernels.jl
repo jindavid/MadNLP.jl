@@ -105,9 +105,10 @@ print_iter(solver::MadNLPSolver; is_resto = false) = print_iter(solver, allcolum
 MadNLPExecutionStats(solver::MadNLPSolver) = MadNLPExecutionStats(only_instance(solver))
 update!(stats::MadNLPExecutionStats, solver::MadNLPSolver) = update!(stats, only_instance(solver))
 
-# The iteration line of each instance of the mask `M`
+# The iteration line of each instance of the mask `M`. In a batch of several instances, where each
+# sweep has a line at INFO level (print_sweep), it is at DEBUG level, after the number of the instance.
 function print_iter(solver::MadNLPSolver, M; is_resto = false)
-    _logs(get_logger(solver), INFO) || return
+    _logs(get_logger(solver), nbatch(solver) == 1 ? INFO : DEBUG) || return
     is_resto || colmap!(solver._work.inf_pr_orig, norm, M, inf_pr_orig_entries!(solver, M), Inf)
     for b in M
         print_iter(instance(solver, b); is_resto)
@@ -116,11 +117,11 @@ function print_iter(solver::MadNLPSolver, M; is_resto = false)
 end
 # Whether the logger prints messages of level `level`, on the screen or to its file
 _logs(logger, level) = get_level(logger) <= level || (MadCore.get_file(logger) !== nothing && MadCore.get_file_level(logger) <= level)
+const ITER_HEADER = "iter    objective    inf_pr   inf_du inf_compl lg(mu) lg(rg) alpha_pr ir ls"
 function print_iter(solver::InstanceView; is_resto = false)
-    b = getfield(solver, :b)
+    single, b = nbatch(getfield(solver, :solver)) == 1, getfield(solver, :b)
     obj_scale = get_cb(solver).obj_scale[]
-    mod(get_cnt(solver).k,10)==0&& @info(get_logger(solver),@sprintf(
-        "iter    objective    inf_pr   inf_du inf_compl lg(mu) lg(rg) alpha_pr ir ls"))
+    single && mod(get_cnt(solver).k, 10) == 0 && @info(get_logger(solver), ITER_HEADER)
     if is_resto
         RR = get_RR(solver)::RobustRestorer
         inf_du = RR.inf_du_R[b]
@@ -133,7 +134,7 @@ function print_iter(solver::InstanceView; is_resto = false)
         inf_compl = get_inf_compl(solver)
         mu = log10(get_mu(solver))
     end
-    @info(get_logger(solver),@sprintf(
+    line = @sprintf(
         "%4i%s% 10.7e %6.2e %6.2e %7.2e %5.1f  %s  %6.2e %2i %2i%s",
         get_cnt(solver).k,is_resto ? "r" : " ",get_obj_val(solver)/obj_scale,
         inf_pr, inf_du, inf_compl, mu,
@@ -142,7 +143,61 @@ function print_iter(solver::InstanceView; is_resto = false)
         get_alpha(solver),
         get_cnt(solver).ir,
         get_cnt(solver).l,
-        get_ftype(solver),))
+        get_ftype(solver),
+    )
+    single ? @info(get_logger(solver), line) : @debug(get_logger(solver), @sprintf("%4i ", b) * line)
+    return
+end
+
+"""
+    print_sweep(solver::MadNLPSolver, sweep; header = false)
+
+The line of a sweep of a batch of several instances, at INFO level: the numbers of instances in the
+regular phase, in a restoration phase or a rescue, and finished, and the largest primal and dual
+infeasibility of those in the regular phase. With `header = true`, the header, every 10 sweeps, and
+that of the iteration lines at DEBUG level.
+"""
+function print_sweep(solver::MadNLPSolver{T}, sweep; header::Bool = false) where {T}
+    nbatch(solver) == 1 && return
+    logger = get_logger(solver)
+    if header
+        mod(sweep, 10) == 0 || return
+        @info(logger, "sweep  regular  restoration  finished    inf_pr    inf_du")
+        @debug(logger, "inst " * ITER_HEADER)
+        return
+    end
+    regular = restoration = 0
+    inf_pr = inf_du = zero(T)
+    for b in allcolumns(solver)
+        if solver.status[b] == REGULAR
+            regular += 1
+            inf_pr = max(inf_pr, solver._work.inf_pr_orig[b])
+            inf_du = max(inf_du, solver.inf_du[b])
+        elseif is_running(solver, b)
+            restoration += 1
+        end
+    end
+    finished = nbatch(solver) - regular - restoration
+    measures = regular == 0 ? "       -         -" : @sprintf("%8.2e  %8.2e", inf_pr, inf_du)
+    @info(logger, @sprintf("%5i  %7i  %11i  %8i  %s", sweep, regular, restoration, finished, measures))
+    return
+end
+
+# The summary of a solve of a batch of several instances: a line per instance, and the times
+function print_batch_summary(solver::MadNLPSolver, sweeps)
+    logger = get_logger(solver)
+    @notice(logger, "")
+    @notice(logger, "Number of sweeps........: $sweeps\n")
+    @notice(logger, "instance  iter       objective    inf_pr    inf_du  status")
+    for b in allcolumns(solver)
+        s = instance(solver, b)
+        status = get_status(s)
+        objective = get_obj_val(s) / get_cb(s).obj_scale[]
+        message = "$(Base.text_colors[color_status(status)])$(get_status_output(status, get_opt(solver)))$(Base.text_colors[:normal])"
+        @notice(logger, @sprintf("%8i  %4i  % 14.7e  %8.2e  %8.2e  %s", b, get_cnt(s).k, objective, get_inf_pr(s), get_inf_du(s), message))
+    end
+    @notice(logger, "")
+    print_times(solver)
     return
 end
 
