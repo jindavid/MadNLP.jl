@@ -190,7 +190,7 @@ MadCore.NLPModels.hess_structure!(m::ThrowingModel, I::AbstractVector{S}, J::Abs
 end
 
 # Two solvers at the same time, in two tasks of one process: each owns the arrays that its kernels
-# write. First the reductions alone, on long vectors; then solves, bit
+# write. First the reductions and the Gram-Schmidt process alone, on long vectors; then solves, bit
 # for bit those of the batches solved one after the other with the deterministic mode of cuDSS.
 # (With one Julia thread, the tasks take turns and hardly ever meet in a reduction: a shared array
 # shows in the results only with several threads.)
@@ -198,15 +198,21 @@ end
     function operations(seed; n = 1_000_000, B = 4)
         vectors(k) = MadCore.BatchMatrix(CuArray([sin(k * seed * (i + n * b)) for i in 1:n, b in 1:B]))
         M = MadCore.Mask(fill(true, B))
-        x, h = vectors(3), MadCore.BatchVector{Float64}(B)
-        f = () -> copy(MadCore.colmap!(h, norm, M, x, 2).values)
+        V, q0, q = [vectors(1), vectors(2)], vectors(3), vectors(3)
+        h, runs = MadCore.BatchVector{Float64}(B), MadCore.BatchVector([MadCore.GmresRun{Float64}(2) for _ in 1:B])
+        f = function ()
+            norms = copy(MadCore.colmap!(h, norm, M, q0, 2).values)
+            copyto!(q, q0)
+            MadCore._orthogonalize!(h, runs, M, V, q, 2)
+            return norms, copy(h.values), [copy(run.R) for run in runs]
+        end
         return f, M
     end
     (f1, M1), (f2, M2) = operations(1), operations(2)
     two = (f1, f2)
     alone = map(f -> f(), two)
     arrays(M) = Set(pointer(a) for a in values(M.buffers) if a isa CuArray)
-    @test !isempty(arrays(M1)) && isdisjoint(arrays(M1), arrays(M2))
+    @test length(arrays(M1)) == 2 && isdisjoint(arrays(M1), arrays(M2))
     together = map(fetch, map(f -> Threads.@spawn([f() for _ in 1:50]), two))
     for (results, reference) in zip(together, alone)
         @test all(isequal(reference), results)

@@ -42,6 +42,7 @@ include("KKT/gpu_qn.jl")
 include("IPM/utils.jl")
 include("IPM/kernels.jl")
 include("scaling.jl")
+include("gmres.jl")
 
 # Fallback that fires when a GPU array reaches sparse-matrix construction but no
 # backend extension is active. The real overrides (CuSparseMatrixCSC /
