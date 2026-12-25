@@ -2,6 +2,8 @@
 ##### GPU wrappers for SparseCondensedKKTSystem  #####
 ######################################################
 
+const GPUCondensedKKT{T} = MadCore.SparseCondensedKKTSystem{T, <:GPUValues{T}}
+
 # GPU sparse functions dispatching on AbstractGPUVector / AbstractGPUArray. The
 # sparse helpers of MadCore (transfer!, nzval, get_tril_to_full, _sym_length) are
 # generic over the GPU sparse matrices; the backends only build their sparse
@@ -17,7 +19,8 @@
 # scatter (`copyto!` into a view) would drop all but one of each group.
 #
 # Atomic-free and deterministic: the COO sources are grouped by destination CSC slot once
-# (sort + getptr) and one thread sums each group with `_transfer_to_csc_kernel!`.
+# (sort + getptr) and one thread sums each group with `_transfer_to_csc_kernel!`. Every slot has a
+# source, since the pattern of the CSC is that of the COO.
 # SparseKKTSystem has no `ext` to hold the grouping, so it is memoized for the lifetime of the
 # CSC map.
 #
@@ -66,14 +69,11 @@ function _csc_grouping(cscmap::AbstractVector)
     return grouping
 end
 
-function MadCore.coo_to_csc_values!(nzval::AbstractGPUVector, V, cscmap)
-    ptr, ptrptr = _csc_grouping(cscmap)
-    fill!(nzval, zero(eltype(nzval)))
-    if length(ptrptr) > 1
-        backend = get_backend(nzval)
-        _transfer_to_csc_kernel!(backend)(nzval, ptr, ptrptr, V; ndrange = length(ptrptr) - 1)
-        synchronize(backend)
-    end
+MadCore.coo_to_csc_values!(nzval::AbstractGPUVector, V, cscmap) = _transfer_to_csc!(nzval, V, _csc_grouping(cscmap)...)
+@noinline function _transfer_to_csc!(nzval, V, ptr, ptrptr, M = Base.OneTo(1))
+    (isempty(M) || length(ptrptr) <= 1) && return nzval
+    ndrange = (length(ptrptr) - 1, length(M))
+    _transfer_to_csc_kernel!(get_backend(nzval))(nzval, ptr, ptrptr, V, device_columns(M, nzval); ndrange)
     return nzval
 end
 
@@ -603,35 +603,42 @@ end
 =#
 
 # the condensed block into `aug` from the Jacobian columns `Jt` and the diagonal `D`
+MadCore.build_condensed_aug_coord!(kkt::GPUCondensedKKT, M) =
+    MadCore.build_condensed_aug_coord!(kkt, kkt.aug_com, kkt.jt_csc, kkt.diag_buffer, M)
 function MadCore.build_condensed_aug_coord!(
-        kkt::MadCore.AbstractCondensedKKTSystem{T, VT}, aug, Jt, D,
-    ) where {T, VT <: AbstractGPUVector{T}}
-    fill!(nonzeros(aug), zero(T))
-    backend = get_backend(kkt.pr_diag)
+        kkt::MadCore.AbstractCondensedKKTSystem{T, VT}, aug, Jt, D, M = Base.OneTo(1),
+    ) where {T, VT <: GPUValues{T}}
+    isempty(M) && return
+    nzval = nonzeros(aug)
+    @masked M nzval .= zero(T)
+    backend, columns = get_backend(nzval), device_columns(M, nzval)
     if length(kkt.hptr) > 0
         _transfer_hessian_kernel!(backend)(
-            nonzeros(aug),
+            nzval,
             kkt.hptr,
-            nonzeros(kkt.hess_com);
-            ndrange = length(kkt.hptr),
+            nonzeros(kkt.hess_com),
+            columns;
+            ndrange = (length(kkt.hptr), length(M)),
         )
     end
     if length(kkt.dptr) > 0
         _transfer_hessian_kernel!(backend)(
-            nonzeros(aug),
+            nzval,
             kkt.dptr,
-            kkt.pr_diag;
-            ndrange = length(kkt.dptr),
+            _data_of(kkt.pr_diag),
+            columns;
+            ndrange = (length(kkt.dptr), length(M)),
         )
     end
     if length(kkt.ext.jptrptr) > 1 # otherwise error is thrown
         _transfer_jtsj_kernel!(backend)(
-            nonzeros(aug),
+            nzval,
             kkt.jptr,
             kkt.ext.jptrptr,
             nonzeros(Jt),
-            D;
-            ndrange = length(kkt.ext.jptrptr) - 1,
+            _data_of(D),
+            columns;
+            ndrange = (length(kkt.ext.jptrptr) - 1, length(M)),
         )
     end
     return
@@ -641,20 +648,8 @@ end
     MadCore.compress_hessian!
 =#
 
-function MadCore.compress_hessian!(
-        kkt::MadCore.SparseCondensedKKTSystem{T, VT},
-    ) where {T, VT <: AbstractGPUVector{T}}
-    fill!(nonzeros(kkt.hess_com), zero(T))
-    backend = get_backend(kkt.pr_diag)
-    if length(kkt.ext.hess_com_ptrptr) > 1
-        _transfer_to_csc_kernel!(backend)(
-            nonzeros(kkt.hess_com),
-            kkt.ext.hess_com_ptr,
-            kkt.ext.hess_com_ptrptr,
-            kkt.hess_raw.V;
-            ndrange = length(kkt.ext.hess_com_ptrptr) - 1,
-        )
-    end
+function MadCore.compress_hessian!(kkt::GPUCondensedKKT, M = Base.OneTo(1))
+    _transfer_to_csc!(nonzeros(kkt.hess_com), _data_of(kkt.hess_raw.V), kkt.ext.hess_com_ptr, kkt.ext.hess_com_ptrptr, M)
     return
 end
 
@@ -662,20 +657,8 @@ end
     MadCore.compress_jacobian!
 =#
 
-function MadCore.compress_jacobian!(
-        kkt::MadCore.SparseCondensedKKTSystem{T, VT},
-    ) where {T, VT <: AbstractGPUVector{T}}
-    fill!(nonzeros(kkt.jt_csc), zero(T))
-    backend = get_backend(kkt.pr_diag)
-    if length(kkt.ext.jt_csc_ptrptr) > 1 # otherwise error is thrown
-        _transfer_to_csc_kernel!(backend)(
-            nonzeros(kkt.jt_csc),
-            kkt.ext.jt_csc_ptr,
-            kkt.ext.jt_csc_ptrptr,
-            kkt.jt_coo.V;
-            ndrange = length(kkt.ext.jt_csc_ptrptr) - 1,
-        )
-    end
+function MadCore.compress_jacobian!(kkt::GPUCondensedKKT, M = Base.OneTo(1))
+    _transfer_to_csc!(nonzeros(kkt.jt_csc), _data_of(kkt.jt_coo.V), kkt.ext.jt_csc_ptr, kkt.ext.jt_csc_ptrptr, M)
     return
 end
 

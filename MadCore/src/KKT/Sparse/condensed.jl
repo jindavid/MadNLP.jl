@@ -438,7 +438,7 @@ end
 
 # the condensed block H + Σx + Jtᵀ D Jt into aug, from the Jacobian columns Jt and the
 # diagonal D; the symbolic maps dptr/hptr/jptr were built for exactly these arguments
-function build_condensed_aug_coord!(kkt::AbstractCondensedKKTSystem{T,VT,MT}, aug::MT, Jt::MT, D::VT) where {T, VT, MT <: SparseMatrixCSC{T}}
+function build_condensed_aug_coord!(kkt::AbstractCondensedKKTSystem{T, VT, MT}, aug::MT, Jt::MT, D::VT) where {T, VT, MT <: SparseMatrixCSC{T}}
     build_condensed_aug_coord!(aug, kkt.pr_diag, kkt.hess_com, Jt, D, kkt.dptr, kkt.hptr, kkt.jptr)
 end
 
@@ -448,16 +448,19 @@ end
 Update the values of the condensed matrix of `kkt` from its Hessian, Jacobian and diagonals.
 """
 build_condensed_aug_coord!(kkt::AbstractCondensedKKTSystem) = build_condensed_aug_coord!(kkt, kkt.aug_com, kkt.jt_csc, kkt.diag_buffer)
-
+build_condensed_aug_coord!(kkt::AbstractCondensedKKTSystem, M) = foreach_column(build_condensed_aug_coord!, M, kkt)
 
 # The weights of the condensed equality rows: D_i = 1 / (δ - Σd_i), with δ the base shift or, once,
 # the override set by an inertia retry for the factorization being built.
-function _set_eq_weights!(kkt::SparseCondensedKKTSystem{T}, Σd) where {T}
-    e = kkt.eq_shift
-    δ = e.override > 0 ? e.override : e.base
-    e.override = zero(T)
-    e.current = δ
-    view(kkt.diag_buffer, kkt.ind_eq) .= one(T) ./ (δ .- view(Σd, kkt.ind_eq))
+function _set_eq_weights!(kkt::SparseCondensedKKTSystem{T}, Σd, M) where {T}
+    δ = BatchVector{T}(nbatch(kkt))
+    for b in M
+        e = column(kkt.eq_shift, b)
+        δ[b] = e.override > 0 ? e.override : e.base
+        e.override = zero(T)
+        e.current = δ[b]
+    end
+    @masked M _rows(kkt.diag_buffer, kkt.ind_eq) .= one(T) ./ (δ .- _rows(Σd, kkt.ind_eq))
     return
 end
 
@@ -517,23 +520,25 @@ end
 forget_inertia_retry!(kkt::SparseCondensedKKTSystem{T}) where {T} =
     foreach(b -> column(kkt.eq_shift, b).override = zero(T), allcolumns(kkt))
 
-function build_kkt!(kkt::SparseCondensedKKTSystem{T}) where {T}
+function build_kkt!(kkt::SparseCondensedKKTSystem{T}, M = allcolumns(kkt)) where {T}
     n = size(kkt.hess_com, 1)
     ns = length(kkt.ind_ineq)
 
-    Σs = view(kkt.pr_diag, (n + 1):(n + ns))
+    Σs = _rows(kkt.pr_diag, (n + 1):(n + ns))
     Σd = kkt.du_diag
 
     if isempty(kkt.ind_eq)
         # every row an inequality: the slacks are the rows
-        kkt.diag_buffer .= Σs ./ (1 .- Σd .* Σs)
+        @masked M kkt.diag_buffer .= Σs ./ (1 .- Σd .* Σs)
     else
         # D = Σs / (1 - Σd Σs) on the inequality rows and 1 / (δ - Σd) on the equality rows
-        fill!(kkt.diag_buffer, zero(T))
-        view(kkt.diag_buffer, kkt.ind_ineq) .= Σs ./ (1 .- view(Σd, kkt.ind_ineq) .* Σs)
-        _set_eq_weights!(kkt, Σd)
+        @masked M begin
+            kkt.diag_buffer .= zero(T)
+            _rows(kkt.diag_buffer, kkt.ind_ineq) .= Σs ./ (1 .- _rows(Σd, kkt.ind_ineq) .* Σs)
+        end
+        _set_eq_weights!(kkt, Σd, M)
     end
-    build_condensed_aug_coord!(kkt)
+    build_condensed_aug_coord!(kkt, M)
     return
 end
 

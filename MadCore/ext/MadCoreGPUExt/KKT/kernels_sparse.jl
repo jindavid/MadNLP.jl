@@ -2,6 +2,9 @@
 ##### GPU kernels for SparseCondensedKKTSystem #####
 ####################################################
 
+# The kernels on values of the instances of a batch run over the columns of a mask (`device_columns`);
+# the vectors of one instance are column 1.
+
 #=
     _copy_to_map_kernel!
 =#
@@ -124,17 +127,21 @@ end
     MadCore.build_condensed_aug_coord!
 =#
 
-@kernel function _transfer_hessian_kernel!(y, @Const(ptr), @Const(x))
-    index = @index(Global)
-    @inbounds i, j = ptr[index]
-    @inbounds y[i] += x[j]
+@kernel function _transfer_hessian_kernel!(y, @Const(ptr), @Const(x), @Const(columns))
+    index, c = @index(Global, NTuple)
+    @inbounds let b = columns[c]
+        i, j = ptr[index]
+        y[i, b] += x[j, b]
+    end
 end
 
-@kernel function _transfer_jtsj_kernel!(y, @Const(ptr), @Const(ptrptr), @Const(x), @Const(s))
-    index = @index(Global)
-    @inbounds for index2 in ptrptr[index]:(ptrptr[index + 1] - 1)
-        i, (j, k, l) = ptr[index2]
-        y[i] += s[j] * x[k] * x[l]
+@kernel function _transfer_jtsj_kernel!(y, @Const(ptr), @Const(ptrptr), @Const(x), @Const(s), @Const(columns))
+    index, c = @index(Global, NTuple)
+    @inbounds let b = columns[c]
+        for index2 in ptrptr[index]:(ptrptr[index + 1] - 1)
+            i, (j, k, l) = ptr[index2]
+            y[i, b] += s[j, b] * x[k, b] * x[l, b]
+        end
     end
 end
 
@@ -180,11 +187,16 @@ end
     MadCore.compress_hessian! / MadCore.compress_jacobian!
 =#
 
-@kernel function _transfer_to_csc_kernel!(y, @Const(ptr), @Const(ptrptr), @Const(x))
-    index = @index(Global)
-    @inbounds for index2 in ptrptr[index]:(ptrptr[index + 1] - 1)
-        i, j = ptr[index2]
-        y[i] += x[j]
+@kernel function _transfer_to_csc_kernel!(y, @Const(ptr), @Const(ptrptr), @Const(x), @Const(columns))
+    index, c = @index(Global, NTuple)
+    @inbounds let b = columns[c]
+        acc = zero(eltype(y))
+        i = 0
+        for index2 in ptrptr[index]:(ptrptr[index + 1] - 1)
+            i, j = ptr[index2]
+            acc += x[j, b]
+        end
+        y[i, b] = acc
     end
 end
 

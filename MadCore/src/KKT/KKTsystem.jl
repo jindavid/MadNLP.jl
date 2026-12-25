@@ -236,10 +236,14 @@ function factorize_kkt!(kkt::AbstractKKTSystem)
     return factorize!(kkt.linear_solver)
 end
 
-function regularize_diagonal!(kkt::AbstractKKTSystem, primal, dual)
-    kkt.reg .+= primal
-    kkt.pr_diag .+= primal
-    kkt.du_diag .-= dual
+regularize_diagonal!(kkt::AbstractKKTSystem, primal, dual) = _regularize_diagonal!(kkt, primal, dual, allcolumns(kkt))
+function _regularize_diagonal!(kkt::AbstractKKTSystem, primal, dual, M)
+    @masked M begin
+        kkt.reg .+= primal
+        kkt.pr_diag .+= primal
+        kkt.du_diag .-= dual
+    end
+    return
 end
 
 Base.size(kkt::AbstractKKTSystem) = size(kkt.aug_com)
