@@ -67,6 +67,18 @@ end
     return
 end
 
+"""
+    prepare_models!(f!, solver, M, args...)
+
+Prepare the models of the instances of the mask `M` for a solve: `f!(cb, args...)` for each instance,
+with its callback and its columns of `args`. `f!` is [`set_scaling!`](@ref) or the `initialize!` of a
+callback, which evaluate the model.
+"""
+function prepare_models!(f!::F, solver::AbstractMadNLPSolver, M, args::Vararg{Any, N}) where {F, N}
+    cb = get_cb(solver)
+    return foreach_instance!(b -> f!(column(cb, b), map(a -> column(a, b), args)...), solver, M)
+end
+
 # Count the evaluation of `callback` (`:obj`, ...), whose results are the columns of `out`, in the
 # counter `field` of each instance. The first evaluation of an instance must give valid numbers. If
 # it is the first one of all instances of `M`, as at the start, one `colmap!` tests all of them.

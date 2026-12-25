@@ -36,64 +36,70 @@ function initialize!(solver::AbstractMadNLPSolver{T}) where T
 
     nlp = get_nlp(solver)
     opt = get_opt(solver)
+    # (an instance whose first evaluation fails leaves the mask)
+    M = copy!(solver._masks.init, allcolumns(solver))
 
     # Initializing variables
     @trace(get_logger(solver),"Initializing variables.")
-    initialize!(
-        get_cb(solver),
+    prepare_models!(
+        solver,
+        M,
         get_x(solver),
         get_xl(solver),
         get_xu(solver),
         get_y(solver),
         get_rhs(solver),
-        get_ind_ineq(solver);
-        tol=opt.bound_relax_factor,
-        bound_push=opt.bound_push,
-        bound_fac=opt.bound_fac,
-    )
-    fill!(get_jacl(solver), zero(T))
-    fill!(get_zl_r(solver), T(opt.bound_mult_init_val))
-    fill!(get_zu_r(solver), T(opt.bound_mult_init_val))
+        get_ind_ineq(solver),
+    ) do args...
+        initialize!(args...; tol = opt.bound_relax_factor, bound_push = opt.bound_push, bound_fac = opt.bound_fac)
+    end
+    foreach_column(fill!, M, get_jacl(solver), zero(T))
+    foreach_column(fill!, M, get_zl_r(solver), T(opt.bound_mult_init_val))
+    foreach_column(fill!, M, get_zu_r(solver), T(opt.bound_mult_init_val))
 
     # Initializing scaling factors
     if opt.nlp_scaling
-        set_scaling!(
-            get_cb(solver),
+        prepare_models!(
+            set_scaling!,
+            solver,
+            M,
             get_x(solver),
             get_xl(solver),
             get_xu(solver),
             get_y(solver),
             get_rhs(solver),
             get_ind_ineq(solver),
-            opt.nlp_scaling_max_gradient
+            opt.nlp_scaling_max_gradient,
         )
     end
 
     # Initializing KKT system
-    initialize!(get_kkt(solver))
+    initialize!(get_kkt(solver), M)
 
     # Initializing jacobian and gradient
-    eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
-    eval_grad_f_wrapper!(solver, get_f(solver),get_x(solver))
+    eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver), M)
+    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver), M)
 
 
     @trace(get_logger(solver),"Initializing constraint duals.")
     if !get_opt(solver).dual_initialized
-        initialize_dual(solver, opt.dual_initialization_method)
+        initialize_dual(solver, opt.dual_initialization_method, M)
     end
 
     # Initializing
-    set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
-    eval_cons_wrapper!(solver, get_c(solver), get_x(solver))
-    eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
+    eval_f_wrapper!(solver, solver.obj_val, get_x(solver), M)
+    eval_cons_wrapper!(solver, get_c(solver), get_x(solver), M)
+    eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver), M)
 
-    theta = get_theta(get_c(solver))
-    set_theta_max!(solver, T(1e4)*max(one(T),theta))
-    set_theta_min!(solver, T(1e-4)*max(one(T),theta))
-    set_mu!(solver, get_opt(solver).barrier.mu_init)
-    set_tau!(solver, max(get_opt(solver).tau_min,one(T)-get_opt(solver).barrier.mu_init))
-    push!(get_filter(solver), (get_theta_max(solver),-T(Inf)))
-    set_status!(solver, REGULAR)
+    theta = colmap!(solver._work.theta, get_theta, M, get_c(solver))
+    for b in M
+        solver.theta_max[b] = T(1.0e4) * max(one(T), theta[b])
+        solver.theta_min[b] = T(1.0e-4) * max(one(T), theta[b])
+        solver.mu[b] = get_opt(solver).barrier.mu_init
+        solver.tau[b] = max(get_opt(solver).tau_min, one(T) - get_opt(solver).barrier.mu_init)
+        push!(solver.filter[b], (solver.theta_max[b], -T(Inf)))
+        solver.status[b] = REGULAR
+    end
     return
 end
 
@@ -101,47 +107,61 @@ abstract type DualInitializeOptions end
 struct DualInitializeSetZero <: DualInitializeOptions end
 struct DualInitializeLeastSquares <: DualInitializeOptions end
 
-function initialize_dual(solver::AbstractMadNLPSolver{T}, ::Type{DualInitializeSetZero}) where T
-    fill!(get_y(solver), zero(T))
+function initialize_dual(solver::AbstractMadNLPSolver{T}, ::Type{DualInitializeSetZero}, M) where {T}
+    return foreach_column(fill!, M, get_y(solver), zero(T))
 end
-function initialize_dual(solver::AbstractMadNLPSolver{T}, ::Type{DualInitializeLeastSquares}) where T
-    set_initial_rhs!(solver, get_kkt(solver))
-    factorize_wrapper!(solver)
+function initialize_dual(solver::AbstractMadNLPSolver{T}, ::Type{DualInitializeLeastSquares}, M) where {T}
+    set_initial_rhs!(solver, get_kkt(solver), M)
+    factorize_wrapper!(solver, M)
     is_solved = solve_refine_wrapper!(
-        get_d(solver), solver, get_p(solver), get__w4(solver)
+        get_d(solver), solver, get_p(solver), get__w4(solver), M
     )
-    ny = norm(dual(get_d(solver)), T(Inf))
-    return if !is_solved || !isfinite(ny) || ny > get_opt(solver).constr_mult_init_max
-        fill!(get_y(solver), zero(T))
-    else
-        copyto!(get_y(solver), dual(get_d(solver)))
+    return set_multipliers!(solver, is_solved, M)
+end
+
+# The multipliers of the equality constraints from the least-squares estimate in `d`, or zero
+# where the estimate is not finite, is too large, or its solve failed (`is_solved`).
+function set_multipliers!(solver::AbstractMadNLPSolver{T}, is_solved, M) where {T}
+    ny = colmap!(solver._work.v1, norm, M, dual(get_d(solver)), T(Inf))
+    zero_y = solver._work.flag
+    for b in M
+        zero_y[b] = !is_solved[b] || !isfinite(ny[b]) || ny[b] > get_opt(solver).constr_mult_init_max
     end
+    foreach_column(fill!, mask!(b -> zero_y[b], solver._masks.sub, M), get_y(solver), zero(T))
+    foreach_column(copyto!, mask!(b -> !zero_y[b], solver._masks.sub, M), get_y(solver), dual(get_d(solver)))
+    return
 end
 
 function reinitialize!(solver::AbstractMadNLPSolver{T}) where T
-    variable(get_x(solver)) .= get_x0(get_cb(solver))
-
-    set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
-    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
-    eval_cons_wrapper!(solver, get_c(solver), get_x(solver))
-    eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
-    eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
-
-    theta = get_theta(get_c(solver))
-    set_theta_max!(solver, T(1e4)*max(one(T),theta))
-    set_theta_min!(solver, T(1e-4)*max(one(T),theta))
-    set_mu!(solver, get_opt(solver).barrier.mu_init)
-    set_tau!(solver, max(get_opt(solver).tau_min,one(T)-get_opt(solver).barrier.mu_init))
-    empty!(get_filter(solver))
-    if get_RR(solver) !== nothing
-        get_RR(solver).n_feasible_returns = 0
-        get_RR(solver).n_rescues = 0
-        get_RR(solver).infeasible_seen = false
+    M = copy!(solver._masks.init, allcolumns(solver))
+    foreach_column(M, variable(get_x(solver)), get_cb(solver)) do x, cb
+        x .= get_x0(cb)
     end
-    get_cnt(solver).tiny_step = false
-    # an earlier solve may have stopped inside a restoration phase or a rescue
-    solver.resto_phase[1] = solver.rescue[1] = REGULAR
-    push!(get_filter(solver), (get_theta_max(solver),-T(Inf)))
+
+    eval_f_wrapper!(solver, solver.obj_val, get_x(solver), M)
+    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver), M)
+    eval_cons_wrapper!(solver, get_c(solver), get_x(solver), M)
+    eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver), M)
+    eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver), M)
+
+    theta = colmap!(solver._work.theta, get_theta, M, get_c(solver))
+    RR = get_RR(solver)
+    for b in M
+        solver.theta_max[b] = T(1.0e4) * max(one(T), theta[b])
+        solver.theta_min[b] = T(1.0e-4) * max(one(T), theta[b])
+        solver.mu[b] = get_opt(solver).barrier.mu_init
+        solver.tau[b] = max(get_opt(solver).tau_min, one(T) - get_opt(solver).barrier.mu_init)
+        empty!(solver.filter[b])
+        if RR !== nothing
+            RR.n_feasible_returns = 0
+            RR.n_rescues = 0
+            RR.infeasible_seen = false
+        end
+        solver.icnt[b].tiny_step = false
+        # an earlier solve may have stopped inside a restoration phase or a rescue
+        solver.resto_phase[b] = solver.rescue[b] = REGULAR
+        push!(solver.filter[b], (solver.theta_max[b], -T(Inf)))
+    end
 
     return
 end
@@ -700,24 +720,21 @@ end_phase!(solver::AbstractMadNLPSolver, status::Status) = end_phase!(solver, 1,
 # feasible point; after that, such a phase ends the solve as infeasible.
 const MAX_FEASIBLE_RETURNS = 5
 
-function return_to_regular!(solver::AbstractMadNLPSolver{T}) where {T}
+function return_to_regular!(solver::AbstractMadNLPSolver{T}, M = allcolumns(solver)) where {T}
     @trace(get_logger(solver), "Going back to the regular phase.")
-    set_initial_rhs!(solver, get_kkt(solver))
-    initialize!(get_kkt(solver))
+    set_initial_rhs!(solver, get_kkt(solver), M)
+    initialize!(get_kkt(solver), M)
 
-    factorize_wrapper!(solver)
+    factorize_wrapper!(solver, M)
     is_solved = solve_refine_wrapper!(
-        get_d(solver), solver, get_p(solver), get__w4(solver)
+        get_d(solver), solver, get_p(solver), get__w4(solver), M
     )
-    ny = norm(dual(get_d(solver)), Inf)
-    if !is_solved || !isfinite(ny) || ny > get_opt(solver).constr_mult_init_max
-        fill!(get_y(solver), zero(T))
-    else
-        copyto!(get_y(solver), dual(get_d(solver)))
-    end
+    set_multipliers!(solver, is_solved, M)
 
-    get_cnt(solver).k += 1
-    get_cnt(solver).t += 1
+    for b in M
+        solver.icnt[b].k += 1
+        solver.icnt[b].t += 1
+    end
     return
 end
 

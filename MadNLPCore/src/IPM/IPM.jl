@@ -165,6 +165,7 @@ work_values(::Type{T}, B) where {T} = (;
 # round of the loop of a step, runs on, and `sub` for those of one operation. An instance that leaves
 # the iteration of the sweep, or fails, leaves all of them (`leave!`, `fail!`).
 const MASKS = (
+    :init, # initialization
     :regular, # the stages of the regular iteration
     :barrier, :monotone, :golden, # the barrier update
     :ic, :ic_round, # the inertia correction
