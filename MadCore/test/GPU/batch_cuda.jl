@@ -188,3 +188,57 @@ MadCore.NLPModels.hess_structure!(m::ThrowingModel, I::AbstractVector{S}, J::Abs
         @test alone(models, whole; options...)[2:3] == [true, true]
     end
 end
+
+# Two solvers at the same time, in two tasks of one process: each owns the arrays that its kernels
+# write. First the reductions alone, on long vectors; then solves, bit
+# for bit those of the batches solved one after the other with the deterministic mode of cuDSS.
+# (With one Julia thread, the tasks take turns and hardly ever meet in a reduction: a shared array
+# shows in the results only with several threads.)
+@testset "Two batches on a GPU at the same time" begin
+    function operations(seed; n = 1_000_000, B = 4)
+        vectors(k) = MadCore.BatchMatrix(CuArray([sin(k * seed * (i + n * b)) for i in 1:n, b in 1:B]))
+        M = MadCore.Mask(fill(true, B))
+        x, h = vectors(3), MadCore.BatchVector{Float64}(B)
+        f = () -> copy(MadCore.colmap!(h, norm, M, x, 2).values)
+        return f, M
+    end
+    (f1, M1), (f2, M2) = operations(1), operations(2)
+    two = (f1, f2)
+    alone = map(f -> f(), two)
+    arrays(M) = Set(pointer(a) for a in values(M.buffers) if a isa CuArray)
+    @test !isempty(arrays(M1)) && isdisjoint(arrays(M1), arrays(M2))
+    together = map(fetch, map(f -> Threads.@spawn([f() for _ in 1:50]), two))
+    for (results, reference) in zip(together, alone)
+        @test all(isequal(reference), results)
+    end
+
+    batches = (
+        map(gpu_model ∘ batch_family_model, (0.0, 0.3, 0.7, 1.2, 2.0)),
+        map(gpu_model, MadNLPTests.maratos_models()),
+    )
+    @testset "$(nameof(preset)) $extra" for (preset, extra) in
+        ((MadNLP.ShiftedPreset, (;)), (MadNLP.CondensedPreset, (;)))
+        solve(models) = madnlp(collect(models); preset, print_level = MadNLP.ERROR, cudss_deterministic = true, extra...)
+        alone = map(solve, batches)
+        together = map(fetch, map(models -> Threads.@spawn([solve(models) for _ in 1:3]), batches))
+        for (runs, reference) in zip(together, alone), results in runs, (r, s) in zip(results, reference)
+            @test r.status == s.status == MadNLP.SOLVE_SUCCEEDED
+            @test r.iter == s.iter
+            @test isequal(Array(r.solution), Array(s.solution))
+        end
+    end
+end
+
+# A session that solves batches of alternating sizes: the work arrays belong to the solver, sized
+# for its batch, so that the memory of the device does not grow with the number of solves.
+@testset "Batches of alternating sizes in one session on a GPU" begin
+    models = map(gpu_model ∘ batch_family_model, range(0.0, 2.0; length = 64))
+    solve(B) = madnlp(models[1:B]; preset = MadNLP.ShiftedPreset, print_level = MadNLP.ERROR)
+    used_memory() = (GC.gc(); GC.gc(); CUDA.used_memory())
+    foreach(solve, (2, 64))
+    first_use = used_memory()
+    for _ in 1:30, B in (2, 64)
+        @test all(r -> r.status == MadNLP.SOLVE_SUCCEEDED, solve(B))
+    end
+    @test used_memory() <= first_use + 2^23
+end

@@ -33,8 +33,11 @@ end
     include("gpu_test.jl")
     include("timer_test.jl")
     include("augmented_transfer_test.jl")
+    include("measures_test.jl")
     if HAS_CUDA && CUDA.functional()
         test_augmented_transfer(CuArray, MadCore.LapackCUDASolver)
+        test_measures(CuArray)
+        test_measures(CuArray, Float32)
         include("densekkt_cuda.jl")
         include("lapack_cuda.jl")
         include("condensed_mul_cuda.jl")
@@ -46,11 +49,13 @@ end
     end
     if HAS_AMDGPU && AMDGPU.functional()
         test_augmented_transfer(ROCArray, MadCore.LapackROCmSolver)
+        test_measures(ROCArray)
         include("densekkt_rocm.jl")
         # Need to add support for CompactLBFGS in SparseCondensedKKTSystem (Issue #563)
         # include("sparsekkt_rocm.jl")
     end
     if HAS_METAL && Metal.functional()
         include("densekkt_metal.jl")
+        test_measures(MtlArray, Float32)
     end
 end

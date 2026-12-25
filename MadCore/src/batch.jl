@@ -12,8 +12,8 @@ columns of the others as they are. Three kinds of operations run on a mask:
 - broadcasts over the arrays, `@masked M y .+= a .* x`;
 - reductions, `colmap!(out, f, M, args...)`, whose `f` is the function of one instance;
 - calls of the functions of one instance, `foreach_column(f!, M, args...)`.
-They run column by column, so that an instance gets the results of the solve of its model alone, bit
-for bit.
+On the CPU they run column by column, so that an instance gets the results of the solve of its
+model alone, bit for bit. On a GPU, one kernel runs over the columns.
 =#
 
 """
@@ -161,8 +161,9 @@ mutable struct Mask{One}
     const active::Vector{Int} # the columns of the mask and the columns dropped since it was built
     count::Int
     const columns::BatchVector{Int32} # the columns of the mask, for the GPU kernels over them
+    const buffers::Dict{Symbol, Any} # the work arrays of these kernels
 end
-Mask(B::Integer) = Mask{B == 1}(fill(false, B), sizehint!(Int[], B), 0, BatchVector(zeros(Int32, B)))
+Mask(B::Integer) = Mask{B == 1}(fill(false, B), sizehint!(Int[], B), 0, BatchVector(zeros(Int32, B)), Dict{Symbol, Any}())
 function Mask(flags::AbstractVector{Bool})
     M = Mask(length(flags))
     for b in eachindex(flags)
@@ -262,24 +263,88 @@ end
 """
     colmap!(out, f, M, args...)
 
-For each column `b` of the mask `M`, `out[b] = f(column(args[1], b), column(args[2], b), ...)`.
+For each column `b` of the mask `M`, `out[b] = f(column(args[1], b), column(args[2], b), ...)`. On a
+GPU, one kernel computes the reductions of `f` for all columns ([`column_reductions`](@ref)).
 """
-@inline function colmap!(out::AbstractVector, f::F, M, args::Vararg{Any, N}) where {F, N}
+@inline colmap!(out::AbstractVector, f::F, M, args::Vararg{Any, N}) where {F, N} =
+    _colmap!(column_reductions(f, args...), out, f, M, args...)
+@inline function _colmap!(::Nothing, out::AbstractVector, f::F, M, args::Vararg{Any, N}) where {F, N}
     for b in M
         out[b] = f(map(a -> column(a, b), args)...)
     end
     return out
 end
 
+# The value `f(args...)`, of type `T`, for the arrays of one instance, computed as by `colmap!`
+colmap(::Type{T}, f::F, args::Vararg{Any, N}) where {T, F, N} = only(colmap!(Vector{T}(undef, 1), f, Base.OneTo(1), args...))
+
 """
     colmaps!(M, (out₁, f₁, args₁...), (out₂, f₂, args₂...), ...)
 
-`colmap!(outₖ, fₖ, M, argsₖ...)` for k = 1, 2, ..., in this order.
+`colmap!(outₖ, fₖ, M, argsₖ...)` for k = 1, 2, ..., in this order. On a GPU, one kernel computes
+their reductions and the host reads them in one copy: the device arguments of `fₖ` must not
+depend on an earlier `outⱼ`, but `fₖ` may use the number `outⱼ[b]` after its reductions.
 """
-@inline function colmaps!(M, maps::Vararg{Tuple, K}) where {K}
+@inline colmaps!(M, maps::Vararg{Tuple, K}) where {K} = _colmaps!(map(_column_reductions, maps), M, maps)
+@inline function _colmaps!(specs, M, maps::Tuple)
     map(m -> colmap!(m[1], m[2], M, Base.tail(Base.tail(m))...), maps)
     return
 end
+# the reductions of the map `(out, f, args...)`
+_column_reductions(m::Tuple) = column_reductions(m[2], Base.tail(Base.tail(m))...)
+
+"""
+    column_reductions(f, args...)
+
+The reductions of `colmap!(out, f, M, args...)` on arrays whose columns a kernel reduces (those of
+a GPU), a [`ColumnReductions`](@ref), or `nothing`: then `colmap!` calls `f` column by column.
+"""
+column_reductions(f, args...) = nothing
+
+"""
+    ColumnReductions(like, reductions, finish)
+
+The reductions of a measure on the device of the array `like`: the tuple `reductions` of
+`(op, init, f, args...)`, as [`reduce_columns!`](@ref) takes them, and the function `finish(r, b)`
+that gives the value of column `b` from the tuple `r` of its results.
+"""
+struct ColumnReductions{L, R <: Tuple, F}
+    like::L
+    reductions::R
+    finish::F
+end
+ColumnReductions(x::BatchMatrix, reductions::Tuple, finish) = ColumnReductions(x.data, reductions, finish)
+
+_colmap!(spec::ColumnReductions, out::AbstractVector, f, M, args...) = (_reduce_together!(M, ((spec, out),)); out)
+_colmaps!(specs::Tuple{Vararg{ColumnReductions}}, M, maps::Tuple) = _reduce_together!(M, map((spec, m) -> (spec, m[1]), specs, maps))
+
+# The reductions of the pairs `(spec, out)` in one call of `reduce_columns!`, then their values
+function _reduce_together!(M, pairs)
+    isempty(M) && return
+    R = reduce_columns!(first(first(pairs)).like, M, _all_reductions(pairs)...)
+    _finish!(pairs, R, M, 0)
+    return
+end
+_all_reductions(pairs::Tuple) = (first(pairs)[1].reductions..., _all_reductions(Base.tail(pairs))...)
+_all_reductions(::Tuple{}) = ()
+function _finish!(pairs::Tuple, R, M, offset)
+    spec, out = first(pairs)
+    K = length(spec.reductions)
+    for b in M
+        out[b] = spec.finish(ntuple(k -> R[b, offset + k], Val(K)), b)
+    end
+    return _finish!(Base.tail(pairs), R, M, offset + K)
+end
+_finish!(::Tuple{}, R, M, offset) = nothing
+
+"""
+    reduce_columns!(like, M, reductions...)
+
+For each column `b` of the mask `M` and each reduction `(op, init, f, args...)`, the reduction by
+`op` from `init` of column `b` of the broadcast `f.(args...)`: entry `(b, k)` of the matrix returned,
+on the host, for reduction `k`. `like` is an array of the device.
+"""
+function reduce_columns! end
 
 """
     foreach_column(f!, M, args...)
