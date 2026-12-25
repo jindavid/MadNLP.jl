@@ -73,6 +73,14 @@ unpack_cons!
 update_z!
 ```
 
+A model of the batch API of NLPModels with more instances than columns (see
+[Solving a batch of models](../tutorials/batch.md)):
+
+```@docs
+ninstances
+load_instances!
+```
+
 Other functions:
 
 ```@docs

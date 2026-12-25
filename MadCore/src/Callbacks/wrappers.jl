@@ -292,6 +292,8 @@ BatchModelBarrier(@nospecialize(nlp::NLPModels.AbstractBatchNLPModel)) =
     _batch_model_barrier(nlp, Base.invokelatest(getproperty, nlp, :meta)::NLPModels.BatchNLPModelMeta)
 _batch_model_barrier(@nospecialize(nlp), meta::NLPModels.BatchNLPModelMeta{T, MT}) where {T, MT} = BatchModelBarrier{T, MT}(nlp, meta)
 BatchModelBarrier(nlp::BatchModelBarrier) = nlp
+ninstances(m::BatchModelBarrier) = Base.invokelatest(ninstances, m.inner)::Int
+load_instances!(m::BatchModelBarrier, slots, instances) = (Base.invokelatest(load_instances!, m.inner, slots, instances); m)
 
 NLPModels.obj!(m::BatchModelBarrier, X::AbstractMatrix, F::AbstractVector) = (Base.invokelatest(NLPModels.obj!, m.inner, X, F); F)
 NLPModels.grad!(m::BatchModelBarrier, X::AbstractMatrix, G::AbstractMatrix) = (Base.invokelatest(NLPModels.grad!, m.inner, X, G); G)

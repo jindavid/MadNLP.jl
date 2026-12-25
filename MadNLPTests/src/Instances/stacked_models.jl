@@ -1,17 +1,29 @@
 """
-    StackedModels(models; meta_options...)
+    StackedModels(models, B = length(models); meta_options...)
 
 A model of the batch API of NLPModels whose instances are the models `models`, each evaluated in
-turn. The keywords are those of its `BatchNLPModelMeta`.
+turn. It has `min(B, length(models))` columns. The keywords are those of its `BatchNLPModelMeta`.
 """
 struct StackedModels{T, MT, M} <: NLPModels.AbstractBatchNLPModel{T, MT}
-    models::Vector{M}
+    models::Vector{M} # those of the columns
     meta::NLPModels.BatchNLPModelMeta{T, MT}
+    all_models::Vector{M}
 end
-function StackedModels(models; meta_options...)
-    m = MadNLP.BatchedModels(models).meta
+function StackedModels(models, B = length(models); meta_options...)
+    first_models = models[1:min(B, length(models))]
+    m = MadNLP.BatchedModels(first_models).meta
     data = (f => getfield(m, f) for f in (:x0, :lvar, :uvar, :ncon, :y0, :lcon, :ucon, :nnzj, :nnzh, :minimize))
-    return StackedModels(models, typeof(m)(m.nbatch, m.nvar; data..., meta_options...))
+    return StackedModels(first_models, typeof(m)(m.nbatch, m.nvar; data..., meta_options...), collect(models))
+end
+MadNLP.ninstances(s::StackedModels) = length(s.all_models)
+function MadNLP.load_instances!(s::StackedModels, slots, instances)
+    for (b, k) in zip(slots, instances)
+        m = s.models[b] = s.all_models[k]
+        for f in (:x0, :lvar, :uvar, :y0, :lcon, :ucon)
+            copyto!(view(getfield(s.meta, f), :, b), getfield(m.meta, f))
+        end
+    end
+    return s
 end
 
 function NLPModels.obj!(s::StackedModels, X::AbstractMatrix, F::AbstractVector)
