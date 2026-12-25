@@ -251,13 +251,19 @@ end
     colmap!(out, f, M, args...)
 
 For each column `b` of the mask `M`, `out[b] = f(column(args[1], b), column(args[2], b), ...)`.
+If the value of `f` is a `NamedTuple`, `out` is a `NamedTuple` with the same names, and each entry of
+the value goes into the vector of its name.
 """
-@inline function colmap!(out::AbstractVector, f::F, M, args::Vararg{Any, N}) where {F, N}
+@inline function colmap!(out::Union{AbstractVector, NamedTuple}, f::F, M, args::Vararg{Any, N}) where {F, N}
     for b in M
-        out[b] = f(map(a -> column(a, b), args)...)
+        _store!(out, b, f(map(a -> column(a, b), args)...))
     end
     return out
 end
+
+@inline _store!(out::AbstractVector, b, value) = (out[b] = value; nothing)
+@inline _store!(out::NamedTuple{names}, b, value) where {names} =
+    (map((o, v) -> o[b] = v, out, NamedTuple{names}(value)); nothing)
 
 """
     colmaps!(M, (out₁, f₁, args₁...), (out₂, f₂, args₂...), ...)

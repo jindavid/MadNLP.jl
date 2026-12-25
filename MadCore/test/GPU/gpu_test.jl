@@ -409,6 +409,7 @@ function test_phase_values(Arr)
             MC.get_trial_values(obj, a.C, a.x_lr, a.xl_r, a.xu_r, a.x_ur, mu),
             MC.get_quality_steps(a.X, a.XL, a.XU, a.DX, a.ZLR, a.ZUR, a.DZL, a.DZU, tau),
             MC.get_quality_compl(a.x_lr, a.xl_r, a.dx_lr, a.ZLR, a.DZL, a.x_ur, a.xu_r, a.dx_ur, a.ZUR, a.DZU, 0.5, 0.7),
+            MC._norms_inf(a.F, a.DX),
         )
         host, device = phases(args(Vector)), phases(args(Arr))
         for (h, d) in zip(host, device)

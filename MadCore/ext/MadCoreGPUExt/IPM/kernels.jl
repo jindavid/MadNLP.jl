@@ -239,3 +239,13 @@ function MadCore.get_quality_compl(x_lr::AbstractGPUVectorOrSubVector{T}, xl_r, 
     )
     return (; inf_compl_lb, inf_compl_ub)
 end
+
+# the norms of a refined solve
+function MadCore._norms_inf(w::AbstractGPUVectorOrSubVector{T}, x) where {T}
+    norm_w, norm_x = mapreduce(
+        identity, (a, b) -> (max(a[1], b[1]), max(a[2], b[2])),
+        Broadcast.broadcasted((w, x) -> (abs(w), abs(x)), w, x);
+        init = (zero(T), zero(T)),
+    )
+    return (; norm_w, norm_x)
+end

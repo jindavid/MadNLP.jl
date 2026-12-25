@@ -62,9 +62,3 @@ julia> using MadNLP, Pardiso
 `PardisoMKLSolver` uses the Pardiso solver of Intel MKL.
 `PanuaPardisoSolver` uses [Panua Pardiso](https://panua.ch/), which needs a license;
 see the documentation of Pardiso.jl for its installation.
-
-## Krylov iterative refinement
-MadNLP and the GPU packages load [Krylov.jl](https://github.com/JuliaSmoothOptimizers/Krylov.jl),
-so the option `iterator = KrylovIterator` is always available. It refines the solution of the
-KKT system with GMRES preconditioned by the factorized KKT system, and is the default under
-`ShiftedPreset`.

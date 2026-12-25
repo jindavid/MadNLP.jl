@@ -92,6 +92,14 @@ bits(x) = reinterpret(UInt64, vec(collect(Float64, x)))
         g(w, X, v)
         @test all(b -> w[b] === v[b] * norm(X[:, b], 1), 1:4)
         @test (@allocated g(w, X, v)) == 0
+        # several values of a column, each into the vector of its name
+        values(x, y) = (; s = sum(x), p = sum(y), n = norm(x, 1), m = norm(y, 1), d = dot(x, y), k = length(x))
+        outs = (; k = BatchVector{Int}(4), d = fill(-1.0, 4), n = fill(-1.0, 4), s = fill(-1.0, 4), p = fill(-1.0, 4), m = fill(-1.0, 4))
+        h(outs, M, X, Y) = colmap!(outs, values, M, X, Y)
+        @test @inferred(h(outs, M, X, Y)) === outs
+        @test all(b -> map(o -> o[b], outs) === NamedTuple{keys(outs)}(values(X[:, b], Y[:, b])), M)
+        @test outs.d[2] == -1.0
+        @test (@allocated h(outs, M, X, Y)) == 0
     end
 
     @testset "foreach_column calls on the active columns only" begin
