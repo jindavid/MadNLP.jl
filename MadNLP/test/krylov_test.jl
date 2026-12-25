@@ -37,8 +37,9 @@ using Krylov, LinearAlgebra, Random, SparseArrays
     @test residual_ratio < solver.iterator.opt.krylov_tol
 end
 
-# The GMRES refinement of one instance by Krylov.jl's `gmres!`, on its KKT system as an operator and its
-# factorized KKT system as a right preconditioner: the reference of KrylovIterator.
+# The GMRES refinement of one instance by Krylov.jl's `gmres!` (`fgmres!` with the option
+# `krylov_flexible`), on its KKT system as an operator and its factorized KKT system as a right
+# preconditioner: the reference of KrylovIterator.
 struct ReferenceGMRES{K, V, W}
     kkt::K
     x::V # the vectors of the operator and of the preconditioner
@@ -49,7 +50,7 @@ end
 function ReferenceGMRES(kkt, opt)
     n = length(MadNLP.full(MadNLP.MadCore.UnreducedKKTVector(kkt)))
     vectors = [MadNLP.MadCore.UnreducedKKTVector(kkt) for _ in 1:3]
-    workspace = Krylov.GmresWorkspace(n, n, Vector{Float64}; memory = opt.krylov_memory)
+    workspace = (opt.krylov_flexible ? Krylov.FgmresWorkspace : Krylov.GmresWorkspace)(n, n, Vector{Float64}; memory = opt.krylov_memory)
     return ReferenceGMRES(kkt, vectors..., workspace)
 end
 struct ReferenceOperator{R}
@@ -80,7 +81,7 @@ function refine(ref::ReferenceGMRES, b::Vector{Float64}, opt; max_iter_factor = 
     copyto!(MadNLP.full(w), b)
     steps, ratio = 0, Inf
     for _ in 1:opt.krylov_max_cycles
-        Krylov.gmres!(
+        (opt.krylov_flexible ? Krylov.fgmres! : Krylov.gmres!)(
             ref.workspace, ReferenceOperator(ref), MadNLP.full(w); N = ReferencePreconditioner(ref), ldiv = true,
             atol = 0.0, rtol = opt.krylov_tol, itmax = max_iter_factor * opt.krylov_max_iter,
         )
@@ -94,7 +95,7 @@ function refine(ref::ReferenceGMRES, b::Vector{Float64}, opt; max_iter_factor = 
     return (MadNLP.full(x), steps, ratio < opt.krylov_acceptable_tol)
 end
 
-@testset "The GMRES runs are those of Krylov.jl, bit for bit" begin
+@testset "The GMRES runs are those of Krylov.jl, bit for bit (krylov_flexible = $flexible)" for flexible in (false, true)
     MC = MadNLP.MadCore
     bits(v) = reinterpret(UInt64, v)
     # preconditioners, by the shape of the solutions of the linear solver: exact, inexact, singular (GMRES breaks down), not finite
@@ -110,7 +111,7 @@ end
         for shape in (identity, inexact(0.8), rank_one)
             solver = MadNLP.MadNLPSolver(
                 model; preset = MadNLP.ShiftedPreset, linear_solver = MadNLPTests.WrappedSolver,
-                dual_shift = 1.0e-3, max_iter = 3, print_level = MadNLP.ERROR,
+                dual_shift = 1.0e-3, max_iter = 3, print_level = MadNLP.ERROR, krylov_flexible = flexible,
             )
             MadNLP.solve!(solver)
             MadNLP.factorize_wrapper!(solver)
@@ -130,7 +131,7 @@ end
     @testset "after a solve that is not finite" begin
         solver = MadNLP.MadNLPSolver(
             models[1][2]; preset = MadNLP.ShiftedPreset, linear_solver = MadNLPTests.WrappedSolver,
-            max_iter = 3, print_level = MadNLP.ERROR,
+            max_iter = 3, print_level = MadNLP.ERROR, krylov_flexible = flexible,
         )
         MadNLP.solve!(solver)
         MadNLP.factorize_wrapper!(solver)
