@@ -14,7 +14,6 @@ using AMDGPU: ROCVector, ROCBackend
 import PrecompileTools
 # SparseDirectSolver loads MadCoreSDSExt, which implements SDSSolver.
 import SparseDirectSolver
-import Krylov   # GMRES refinement (KrylovIterator) of ShiftedPreset
 
 using MadNLPCore
 for name in names(MadNLPCore)

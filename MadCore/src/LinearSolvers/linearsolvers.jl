@@ -295,6 +295,11 @@ LinearSolverException=Union{SymbolicException,FactorizationException,SolveExcept
 
 # iterative solvers
 include("backsolve.jl")
+include("gmres.jl")
+
+# For a batch of one, the result of the refinement is whether its solve succeeded.
+solve_refine!(x::VT, iterator::KrylovIterator, b::VT, w::VT; max_iter_factor = 1) where {VT} =
+    only(solve_refine!(x, iterator, b, w, allcolumns(x); max_iter_factor))
 
 #=
     DEFAULT SOLVERS

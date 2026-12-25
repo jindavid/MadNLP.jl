@@ -29,6 +29,7 @@ function sparse_kkt(KKT, nlp, linear_solver; options...)
     cb = MadNLP.create_callback(MadNLP.SparseCallback, nlp)
     return MadNLP.create_kkt_system(KKT, cb, linear_solver; opt_linear_solver = MadNLP.default_options(linear_solver), options...)
 end
+counters(B) = MC.BatchVector([MadNLP.MadNLPCounters(start_time = 0.0) for _ in 1:B])
 same_bits(u, v) = reinterpret(UInt64, MadNLP.full(u)) == reinterpret(UInt64, MadNLP.full(v))
 
 @testset "KKT systems of a batch, $(nameof(KKT)), $name, $(nameof(typeof(kkt_scaler)))" for KKT in
@@ -77,6 +78,68 @@ same_bits(u, v) = reinterpret(UInt64, MadNLP.full(u)) == reinterpret(UInt64, Mad
     MC.solve_kkt!(batched, w, M)
     foreach(b -> MC.solve_kkt!(singles[b], ws[b]), M)
     @test all(b -> same_bits(MC.column(w, b), ws[b]), 1:B)
+
+    # the refined solves
+    for Iterator in (MadNLP.KrylovIterator,)
+        icnt = counters(B)
+        solved = MC.solve_refine!(w, Iterator(batched; cnt = icnt[1], icnt), p, copy(p), M)
+        for b in M
+            cnt = only(counters(1))
+            @test solved[b] == MC.solve_refine!(ws[b], Iterator(singles[b]; cnt), ps[b], copy(ps[b]))
+            @test same_bits(MC.column(w, b), ws[b]) && icnt[b].ir == cnt.ir
+        end
+        @test same_bits(MC.column(w, 2), ws[2]) && icnt[2].ir == 0
+    end
+end
+
+# The refinements of a batch whose instances behave differently: each runs as the refinement of its KKT system alone.
+@testset "Refinements of different lengths, $(nameof(Iterator)), $options" for (Iterator, options) in (
+        (MadNLP.KrylovIterator, (; krylov_memory = 2)), # runs of more than two steps allocate more vectors
+    )
+    # the preconditioners, by what the linear solver of each instance does to its solutions: exact, inexact,
+    # singular, not finite; the right-hand side of instance 6 is zero, instance 7 throws, instance 8 is not in the mask
+    inexact(a) = x -> (x .*= 1 .+ a .* sin.(1:length(x)))
+    rank_one(x) = (x .= sin.(1:length(x)) .* sum(x))
+    not_finite(x) = (x[1] = NaN)
+    throwing(x) = throw(MC.SolveException())
+    shapes = (identity, inexact(0.01), inexact(0.4), rank_one, not_finite, identity, throwing, identity)
+    B = length(shapes)
+    M = MC.Mask([b < B for b in 1:B])
+    nlp = MadNLP.PrecompileChainModel(100, Float64[])
+    batched = sparse_kkt(MadNLP.SparseKKTSystem, nlp, MadNLPTests.WrappedSolver; batch_size = B)
+    singles = [sparse_kkt(MadNLP.SparseKKTSystem, nlp, MadNLPTests.WrappedSolver) for _ in 1:B]
+    MC.initialize!(batched, MC.allcolumns(batched))
+    foreach(MC.initialize!, singles)
+    for b in 1:B, kkt in (MC.column(batched, b), singles[b])
+        fill_kkt!(kkt, Random.MersenneTwister(b))
+        MC.build_kkt!(kkt)
+        MC.factorize!(kkt.linear_solver)
+        kkt.linear_solver.wrapped.shape = shapes[b]
+    end
+    opt = MadNLP.default_options(Iterator, 1.0e-8)
+    foreach(name -> setproperty!(opt, name, options[name]), keys(options))
+    rhs = MadNLP.UnreducedKKTVector(batched, MC.batch(MadNLP.full(MadNLP.UnreducedKKTVector(singles[1])), B))
+    randn!(Random.MersenneTwister(1), MadNLP.full(rhs).data)
+    fill!(MadNLP.full(MC.column(rhs, 6)), 0.0)
+    icnt = counters(B)
+    iterator = Iterator(batched; opt, cnt = icnt[1], icnt)
+    for max_iter_factor in (1, 3)
+        x = copy(rhs)
+        MadNLP.full(x).data .= 42.0
+        solved = MC.solve_refine!(x, iterator, rhs, copy(rhs), M; max_iter_factor)
+        for b in 1:6
+            cnt = only(counters(1))
+            single = MadNLP.UnreducedKKTVector(singles[b])
+            b_rhs = copy(single)
+            copyto!(MadNLP.full(b_rhs), MadNLP.full(MC.column(rhs, b)))
+            @test solved[b] == MC.solve_refine!(single, Iterator(singles[b]; opt, cnt), b_rhs, copy(b_rhs); max_iter_factor)
+            @test isequal(MadNLP.full(MC.column(x, b)), MadNLP.full(single)) && icnt[b].ir == cnt.ir
+        end
+        @test length(unique(icnt[b].ir for b in 1:5)) > 2
+        @test solved[1] && !solved[5] && solved[6] && icnt[6].ir == 0
+        @test !solved[7] && [MC.member_error(batched.linear_solver, b) for b in 1:B] == [b == 7 ? MC.SolveException() : nothing for b in 1:B]
+        @test all(==(42.0), MadNLP.full(MC.column(x, 8))) && icnt[8].ir == 0
+    end
 end
 
 @testset "An exception of a linear solver is that of its instance" begin

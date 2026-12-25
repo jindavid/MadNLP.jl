@@ -13,7 +13,6 @@ import MadCore, MadNLPCore
 import CUDACore, CUDSS, cuBLAS, cuSOLVER, cuSPARSE
 using CUDACore: CuVector, CUDABackend
 import PrecompileTools
-import Krylov   # GMRES refinement (KrylovIterator) of the default options
 
 using MadNLPCore
 for name in names(MadNLPCore)
