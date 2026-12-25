@@ -69,8 +69,6 @@ in a restoration phase and finished, and the largest primal and dual infeasibili
 regular phase. The level `DEBUG` adds the iteration line of each instance, after its number. The
 summary has a line per instance.
 
-A batch of several instances runs on the CPU only; on a GPU, `madnlp` throws an `ArgumentError`.
-
 ## Using the solver of a batch
 
 [`MadNLPSolver`](@ref) takes a batch as it takes one model, and [`solve!`](@ref) returns the vector of

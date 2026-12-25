@@ -282,7 +282,6 @@ MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; kwargs...) = MadNLPSolv
 # (with the options of a solve of instance 1)
 function MadNLPSolver(nlp::BatchedModels; kwargs...)
     nlp1 = column(nlp, 1)
-    nbatch(nlp) == 1 || get_x0(nlp1) isa Vector || throw(ArgumentError("batches of several instances run on the CPU only"))
     options = load_options(nlp1; kwargs...)
     nbatch(nlp) == 1 || check_batch_options(options)
     # Through invokelatest, build_solver is compiled for the type of the options. Inferred here, their

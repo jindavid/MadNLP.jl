@@ -65,7 +65,7 @@ Base.view(A::BatchMatrix, rows::Union{AbstractVector, Colon}, ::Colon) =
     BatchMatrix(_rows(A.data, rows), [_rows(c, rows) for c in A.cols])
 
 # Some rows of the columns of `A`, a batch, a matrix or a vector, as the argument of a broadcast: a
-# view of its data.
+# view of its data. (The GPU extension has methods for its arrays.)
 _rows(A::BatchMatrix, rows) = _rows(A.data, rows)
 _rows(A::AbstractMatrix, rows) = view(A, rows, :)
 _rows(v::AbstractVector, rows) = view(v, rows)
@@ -89,7 +89,10 @@ throws for a batch of several instances.
 """
 struct BatchVector{T} <: AbstractVector{T}
     values::Vector{T}
+    mirror::Base.RefValue{Any} # the values as a row on a device, for the GPU kernels
 end
+BatchVector(values::Vector{T}) where {T} = BatchVector{T}(values)
+BatchVector{T}(values::AbstractVector) where {T} = BatchVector{T}(values, Ref{Any}(nothing))
 BatchVector{T}(B::Integer) where {T} = BatchVector(Vector{T}(undef, B))
 
 Base.size(v::BatchVector) = size(v.values)
@@ -157,8 +160,9 @@ mutable struct Mask{One}
     const flags::Vector{Bool}
     const active::Vector{Int} # the columns of the mask and the columns dropped since it was built
     count::Int
+    const columns::BatchVector{Int32} # the columns of the mask, for the GPU kernels over them
 end
-Mask(B::Integer) = Mask{B == 1}(fill(false, B), sizehint!(Int[], B), 0)
+Mask(B::Integer) = Mask{B == 1}(fill(false, B), sizehint!(Int[], B), 0, BatchVector(zeros(Int32, B)))
 function Mask(flags::AbstractVector{Bool})
     M = Mask(length(flags))
     for b in eachindex(flags)
@@ -299,7 +303,7 @@ end
 The broadcast assignments on the columns of the mask `M`; the other columns are neither read nor
 written. The arguments of a dotted expression are batches (matrices with a column per instance), a
 number per instance (a `BatchVector`) and values shared by the instances. Each instance gets the
-broadcast on its vectors and numbers.
+broadcast on its vectors and numbers; on a GPU, one kernel assigns the columns.
 """
 macro masked(M, ex)
     m = gensym(:mask)

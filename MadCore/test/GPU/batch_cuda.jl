@@ -1,0 +1,190 @@
+# Batches of several instances on a GPU: each instance against its single solve on the GPU (status
+# and iterations, solutions to 1e-8) and on the CPU, the batch against batches of other
+# compositions (to 1e-8, and bit for bit with the deterministic mode of cuDSS), under ShiftedPreset
+# and CondensedPreset.
+
+import MadNLPTests: NLPModelsJuMP, @variable, @constraint, @objective
+using LinearAlgebra: norm
+
+# A family of models of one structure with the data `p`
+function batch_family_model(p)
+    m = MadNLPTests.Model()
+    @variable(m, -2 <= x[i = 1:4] <= 3, start = 0.5)
+    @constraint(m, x[1]^2 + x[2]^2 + x[3]^2 <= 4 + p)
+    @constraint(m, x[1] + 2 * x[2] - x[4] == p)
+    @constraint(m, x[2] * x[3] >= -1 - p)
+    @objective(m, Min, (x[1] - p)^2 + (x[2] - 1)^2 + (1 + p) * (x[3] - x[4])^2 + exp(0.1 * x[4]))
+    return NLPModelsJuMP.MathOptNLPModel(m)
+end
+gpu_model(model) = MadCore.SparseWrapperModel(CuArray, model)
+
+@testset "Batches of several instances on a GPU" begin
+    ps = (0.0, 0.3, 0.7, 1.2, 2.0)
+    cpu_models = [batch_family_model(p) for p in ps]
+    models = map(gpu_model, cpu_models)
+    solution(r) = Array(r.solution)
+    variants = ((MadNLP.ShiftedPreset, (;)), (MadNLP.CondensedPreset, (;)))
+    for (preset, extra) in variants
+        @testset "$(nameof(preset)) $extra" begin
+            options = (; preset, print_level = MadNLP.ERROR, extra...)
+            singles = [madnlp(m; options...) for m in models]
+            hosts = [madnlp(m; preset, print_level = MadNLP.ERROR) for m in cpu_models]
+            results = madnlp(models; options...)
+            @test length(results) == length(models)
+            for (r, s, h) in zip(results, singles, hosts)
+                @test r.status == s.status == MadNLP.SOLVE_SUCCEEDED
+                @test r.iter == s.iter
+                @test norm(solution(r) - solution(s), Inf) <= 1.0e-8 * max(1, norm(solution(s), Inf))
+                @test h.status == MadNLP.SOLVE_SUCCEEDED
+                @test norm(solution(r) - solution(h), Inf) <= 1.0e-6 * max(1, norm(solution(h), Inf))
+            end
+            # an instance solves as in any other batch
+            others = madnlp(models[[4, 1, 3]]; options...)
+            for (b, r) in zip((4, 1, 3), others)
+                @test r.status == results[b].status
+                @test r.iter == results[b].iter
+                @test norm(solution(r) - solution(results[b]), Inf) <= 1.0e-8 * max(1, norm(solution(results[b]), Inf))
+            end
+            # and bit for bit with the deterministic mode of cuDSS (cuDSS is not reproducible bit
+            # for bit otherwise)
+            deterministic = (; options..., cudss_deterministic = true)
+            all_ = madnlp(models; deterministic...)
+            others = madnlp(models[[4, 1, 3]]; deterministic...)
+            for (b, r) in zip((4, 1, 3), others)
+                @test r.status == all_[b].status == MadNLP.SOLVE_SUCCEEDED
+                @test r.iter == all_[b].iter
+                @test isequal(solution(r), solution(all_[b]))
+                @test isequal(r.objective, all_[b].objective)
+            end
+        end
+    end
+end
+
+@testset "Restoration phases and second-order corrections of a batch on a GPU" begin
+    families = (
+        "restoration" => MadNLPTests.restoration_models(), "infeasible" => MadNLPTests.disk_models(),
+        "second-order correction" => MadNLPTests.maratos_models(),
+    )
+    solution(r) = Array(r.solution)
+    for (name, cpu_models) in families, preset in (MadNLP.ShiftedPreset, MadNLP.CondensedPreset)
+        @testset "$name, $(nameof(preset))" begin
+            models = map(gpu_model, cpu_models)
+            options = (; preset, print_level = MadNLP.ERROR)
+            singles = [madnlp(m; options...) for m in models]
+            results = madnlp(models; options...)
+            for (r, s) in zip(results, singles)
+                @test r.status == s.status
+                # the path of an infeasible instance to its detection depends on the last bits of
+                # its reductions, whose order differs between a batch and a single solve on a GPU
+                s.status == MadNLP.INFEASIBLE_PROBLEM_DETECTED && continue
+                @test r.iter == s.iter
+                @test r.counters.restoration_cnt == s.counters.restoration_cnt
+                @test norm(solution(r) - solution(s), Inf) <= 1.0e-8 * max(1, norm(solution(s), Inf))
+            end
+        end
+    end
+end
+
+# The instances of a batch go through the phases of a solve at their own pace. With the deterministic mode
+# of cuDSS, each of them solves as in a batch with a copy of itself, bit for bit at every iteration,
+# whatever the others do: restoration phases, feasibility rescues, second-order corrections, the
+# watchdog, failing evaluations, and in a second solve of the solver.
+struct PhaseCallback <: MadCore.AbstractUserCallback
+    traces::Vector{Vector{Any}}
+end
+function (cb::PhaseCallback)(s::MadCore.AbstractMadNLPSolver, mode)
+    c = s.cnt
+    push!(
+        cb.traces[getfield(s, :b)],
+        (nameof(typeof(mode)), c.k, c.l, s.obj_val, s.inf_pr, s.inf_du, s.mu, s.alpha, s.del_w, s.ftype, Array(MadCore.full(s.x)), Array(s.y)),
+    )
+    return true
+end
+# A model whose objective throws from its evaluation `throws` on
+struct ThrowingModel{T, VT, M <: MadCore.NLPModels.AbstractNLPModel{T, VT}} <: MadCore.NLPModels.AbstractNLPModel{T, VT}
+    inner::M
+    meta::MadCore.NLPModels.NLPModelMeta{T, VT}
+    counters::MadCore.NLPModels.Counters
+    throws::Int
+    evals::Base.RefValue{Int}
+end
+ThrowingModel(inner, throws) = ThrowingModel(inner, inner.meta, MadCore.NLPModels.Counters(), throws, Ref(0))
+MadCore.NLPModels.obj(m::ThrowingModel, x::AbstractVector) =
+    (m.evals[] += 1) >= m.throws ? error("no objective") : MadCore.NLPModels.obj(m.inner, x)
+for f in (:grad!, :cons!, :jac_coord!)
+    @eval MadCore.NLPModels.$f(m::ThrowingModel, x::AbstractVector, y::AbstractVector) = MadCore.NLPModels.$f(m.inner, x, y)
+end
+MadCore.NLPModels.hess_coord!(m::ThrowingModel{T}, x::AbstractVector, y::AbstractVector, H::AbstractVector; obj_weight = one(T)) where {T} =
+    MadCore.NLPModels.hess_coord!(m.inner, x, y, H; obj_weight)
+MadCore.NLPModels.jac_structure!(m::ThrowingModel, I::AbstractVector{S}, J::AbstractVector{S}) where {S} = MadCore.NLPModels.jac_structure!(m.inner, I, J)
+MadCore.NLPModels.hess_structure!(m::ThrowingModel, I::AbstractVector{S}, J::AbstractVector{S}) where {S} = MadCore.NLPModels.hess_structure!(m.inner, I, J)
+
+@testset "Batches in several phases on a GPU" begin
+    # the traces and the results of `solves` solves of one solver
+    function run(models, solves = 1; options...)
+        cb = PhaseCallback([Any[] for _ in 1:MadCore.nbatch(models)])
+        solver = MadNLP.MadNLPSolver(models; print_level = MadNLP.ERROR, cudss_deterministic = true, intermediate_callback = cb, options...)
+        results = [
+            [(r.status, r.iter, r.objective, map(Array, MadCore._vectors(r))...) for r in MadNLP.solve!(solver)]
+                for _ in 1:solves
+        ]
+        return [(cb.traces[b], [r[b] for r in results]) for b in eachindex(cb.traces)]
+    end
+    statuses(runs) = [last(r)[end][1] for r in runs]
+    # whether each instance of a batch solves as next to a copy of itself
+    function alone(models, whole, args...; options...)
+        return map(eachindex(models)) do b
+            pair = run(MadNLP.BatchedModels([models[b], models[b]]), args...; options...)
+            isequal(pair[1], whole[b]) && isequal(pair[2], whole[b])
+        end
+    end
+    families = map(
+        f -> map(gpu_model, f()), (
+            restoration = MadNLPTests.restoration_models, infeasible = MadNLPTests.disk_models,
+            second_order = MadNLPTests.maratos_models, fixed = MadNLPTests.fixed_max_models,
+        )
+    )
+    shifted, condensed = (; preset = MadNLP.ShiftedPreset), (; preset = MadNLP.CondensedPreset)
+    cudss = (; linear_solver = MadCore.CUDSSSolver)
+    variants = (
+        "ShiftedPreset" => shifted,
+        "CondensedPreset" => condensed, "Jacobi scaling" => (; shifted..., kkt_scaler = MadNLP.JacobiScaler()),
+        "watchdog at every line search" => (; condensed..., watchdog_shortened_iter_trigger = 0),
+        "Gauss-Newton rescue" => (; condensed..., feasibility_fallback_method = :gauss_newton),
+        "LOQO barrier rule" => (; condensed..., barrier = MadNLP.LOQOUpdate()),
+        "monotone barrier rule" => (; condensed..., barrier = MadNLP.MonotoneUpdate()),
+        "inertia-free correction" => (; shifted..., inertia_correction_method = MadNLP.InertiaFree),
+        "no inertia" => (; shifted..., inertia_correction_method = MadNLP.InertiaIgnore),
+        "RichardsonIterator" => (; kkt_system = MadNLP.SparseKKTSystem, cudss...),
+        "SparseUnreducedKKTSystem" => (; kkt_system = MadNLP.SparseUnreducedKKTSystem, cudss...),
+        "ScaledSparseKKTSystem" => (; kkt_system = MadNLP.ScaledSparseKKTSystem, cudss...),
+    )
+    phases = Set{Any}()
+    @testset "$name, $family" for (name, options) in variants, (family, models) in pairs(families)
+        whole = run(MadNLP.BatchedModels(models); max_iter = 300, options...)
+        @test all(alone(models, whole; max_iter = 300, options...))
+        foreach(r -> union!(phases, first.(first(r))), whole)
+    end
+    @test phases == Set((:UserCallbackRegular, :UserCallbackRestore, :UserCallbackRobust))
+    # runs of GMRES of one step: the refinements of some of 8 instances go on in the next sweep
+    @testset "instances held for further solves, krylov_flexible = $krylov_flexible" for krylov_flexible in (true, false)
+        models = [gpu_model(MadNLPTests.disk_model(c, x0)) for c in (0.9, 1.0, 1.2, 3.0) for x0 in ([0.5, 0.5], [0.2, -0.3])]
+        options = (; shifted..., krylov_flexible, krylov_max_iter = 1, max_iter = 100)
+        whole = run(MadNLP.BatchedModels(models); options...)
+        @test all(alone(models, whole; options...))
+        solver = MadNLP.MadNLPSolver(models; print_level = MadNLP.ERROR, cudss_deterministic = true, options...)
+        MadNLP.initialize!(solver)
+        @test any([(MadNLP.sweep!(solver); any(solver._work.held)) for _ in 1:20])
+    end
+    @testset "a second solve, $family $options" for options in (shifted, condensed), (family, models) in pairs(families)
+        whole = run(MadNLP.BatchedModels(models), 2; options...)
+        @test all(s -> s in (MadNLP.SOLVE_SUCCEEDED, MadNLP.INFEASIBLE_PROBLEM_DETECTED), statuses(whole))
+        @test all(alone(models, whole, 2; options...))
+    end
+    @testset "an objective that throws at evaluation $k $options" for options in (shifted, condensed), k in (1, 6)
+        models = families.infeasible[1:3]
+        whole = run(MadNLP.BatchedModels([ThrowingModel(m, b == 1 ? k : typemax(Int)) for (b, m) in enumerate(models)]); options...)
+        @test statuses(whole) == [MadNLP.INTERNAL_ERROR, MadNLP.INFEASIBLE_PROBLEM_DETECTED, MadNLP.SOLVE_SUCCEEDED]
+        @test alone(models, whole; options...)[2:3] == [true, true]
+    end
+end

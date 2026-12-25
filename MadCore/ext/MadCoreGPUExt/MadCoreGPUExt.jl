@@ -26,7 +26,7 @@ import MadCore:
     solve_cholesky!, solve_lu!, solve_qr!, solve_evd!, solve_bunchkaufman!
 import MadCore:
     get_inf_du, get_inf_compl, get_min_complementarity, get_average_complementarity,
-    get_alpha_max, get_alpha_z, SubVector, count_lu_bounds
+    get_alpha_max, get_alpha_z, SubVector, count_lu_bounds, foreach_column, @masked
 
 const AbstractGPUVectorOrSubVector{T, VT <: AbstractGPUVector{T}} = Union{AbstractGPUVector{T}, SubVector{T, VT}}
 
@@ -34,6 +34,7 @@ include("KKT/kernels_dense.jl")
 include("KKT/kernels_sparse.jl")
 include("KKT/kernels_qn.jl")
 include("utils.jl")
+include("batch.jl")
 include("KKT/gpu_dense.jl")
 include("KKT/gpu_sparse.jl")
 include("KKT/gpu_qn.jl")

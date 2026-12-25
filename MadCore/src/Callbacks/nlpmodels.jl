@@ -748,9 +748,11 @@ function get_uvar(cb::SparseCallback{T, VT, VI, NLP, FH}) where {T, VT, VI, NLP,
     xu = get_uvar(cb.nlp)
     return xu[free]
 end
-function unpack_x!(x_full, cb::SparseCallback{T, VT, VI, NLP, FH}, x) where {T, VT, VI, NLP, FH<:MakeParameter}
-    update_x!(cb.fixed_handler, x)
+# (without update_x!, whose test whether `x` has changed waits for the device on a GPU)
+function unpack_x!(x_full, cb::SparseCallback{T, VT, VI, NLP, FH}, x) where {T, VT, VI, NLP, FH <: MakeParameter}
     x_full .= cb.fixed_handler.x_full
+    _rows(x_full, cb.fixed_handler.free) .= x
+    return x_full
 end
 function unpack_z!(z_full, cb::SparseCallback{T, VT, VI, NLP, FH}, z) where {T, VT, VI, NLP, FH<:MakeParameter}
     free = cb.fixed_handler.free
@@ -1042,7 +1044,7 @@ function update_x!(fixed_handler::MakeParameter, x::AbstractVector)
     fixed_handler.hash_x[] = idx
     # Update x_full
     free = fixed_handler.free
-    fixed_handler.x_full[free] .= x
+    _rows(fixed_handler.x_full, free) .= x
     return
 end
 
