@@ -23,7 +23,26 @@ function madnlp(@nospecialize(model::AbstractNLPModel); specialize_model::Bool =
     return Base.invokelatest(_madnlp, ModelBarrier(model); kwargs...)
 end
 
-function _madnlp(nlp::AbstractNLPModel; kwargs...)
+"""
+    madnlp(models::AbstractVector{<:AbstractNLPModel}; options...)
+
+Solve the models `models` together, in one [`MadNLPSolver`](@ref) with the options `options`. Return
+a vector of [`MadNLPExecutionStats`](@ref), the result of each model. On the CPU it is the result of
+`madnlp(models[b]; options...)`, but for the times, which its counters do not keep.
+
+The models must have one structure: the same numbers of variables and constraints, the same
+sparsity patterns of the Jacobian and of the Hessian, the same sense of optimization, and bounds
+of the same classes (the same variables and constraints have finite lower and upper bounds, and
+the same ones are fixed or equalities). Their data (starting points, bounds, the values of their
+functions) may differ. Each model is wrapped in a `MadNLP.ModelBarrier`, unless
+`specialize_model = true`.
+"""
+function madnlp(@nospecialize(models::AbstractVector{<:AbstractNLPModel}); specialize_model::Bool = false, kwargs...)
+    batch = BatchedModels(specialize_model ? models : map(ModelBarrier, models))
+    return Base.invokelatest(_madnlp, batch; kwargs...)
+end
+
+function _madnlp(nlp::Union{AbstractNLPModel, NLPModels.AbstractBatchNLPModel}; kwargs...)
     solver = MadNLPSolver(nlp; kwargs...)
     # The solver type depends on runtime options, so it is not inferred here. A direct
     # call would make inference compile solve! for the abstract MadNLPSolver type, and
@@ -182,13 +201,10 @@ end
 Solve the problem formulated inside `solver`. Return the solution
 in `stats` by modifying inplace the values. The options are specified in `kwargs`.
 
+The solver of a batch of models returns, and takes as `stats`, a vector of `MadNLPExecutionStats`.
 """
-solve!(solver::AbstractMadNLPSolver; kwargs...) = solve!(solver, MadNLPExecutionStats(instance(solver)); kwargs...)
-function solve!(
-    solver::AbstractMadNLPSolver,
-    stats::MadNLPExecutionStats;
-    kwargs...
-)
+solve!(solver::AbstractMadNLPSolver; kwargs...) = solve!(solver, execution_stats(solver, get_nlp(solver)); kwargs...)
+function solve!(solver::AbstractMadNLPSolver, stats::Union{MadNLPExecutionStats, AbstractVector{<:MadNLPExecutionStats}}; kwargs...)
     if !isempty(kwargs)
         @warn(get_logger(solver),"The options set during resolve may not have an effect")
         set_options!(get_opt(solver), kwargs)
@@ -196,7 +212,7 @@ function solve!(
 
     # If the problem has no free variable, do nothing
     if get_n(solver) == 0
-        update!(stats, instance(solver))
+        update_stats!(stats, solver)
         return stats
     end
 
@@ -234,11 +250,33 @@ function solve!(
             (GC.enable(true); @warn(get_logger(solver),"Julia garbage collector is turned back on"))
         finalize(get_logger(solver))
 
-        update!(stats, instance(solver))
+        update_stats!(stats, solver)
     end
 
 
     return stats
+end
+
+# The results of the solver of one model, or of a batch of models
+execution_stats(solver, nlp) = MadNLPExecutionStats(instance(solver))
+execution_stats(solver, nlp::NLPModels.AbstractBatchNLPModel) =
+    [MadNLPExecutionStats(undef, instance(solver, b), get_nvar(nlp), get_ncon(nlp)) for b in allcolumns(solver)]
+update_stats!(stats::MadNLPExecutionStats, solver) = update!(stats, instance(solver))
+function update_stats!(stats::AbstractVector{<:MadNLPExecutionStats}, solver)
+    foreach(b -> _unpack_solution!(MadCore._vectors(stats[b]), instance(solver, b)), allcolumns(solver))
+    foreach(b -> MadCore.update_values!(stats[b], instance(solver, b)), allcolumns(solver))
+    return stats
+end
+# In a batch, a model that throws at the evaluations for the multipliers of its fixed variables
+# (`update_z!`, the last step) keeps its other results, and those of the other instances.
+function _unpack_solution!(vectors, solver)
+    try
+        MadCore.unpack_solution!(vectors..., solver)
+    catch e
+        e isa InterruptException && rethrow()
+        @warn(get_logger(solver), "The multipliers of the fixed variables are reported as zero: $(sprint(showerror, e))")
+    end
+    return
 end
 
 function exception_status(e)

@@ -22,6 +22,7 @@ nonlinear program with MadNLP's interior-point algorithm.
 MadNLPSolver
 solve!
 instance
+instance_index
 
 ```
 

@@ -6,8 +6,8 @@ mutable struct MadNLPSolver{
         VT <: AbstractVector{T},
         VI <: AbstractVector{Int},
         KKTSystem <: AbstractKKTSystem{T},
-        Model <: AbstractNLPModel{T, VT},
-        CB <: AbstractCallback{T},
+        Model, # an AbstractNLPModel{T, VT}, or the batch of the models of the instances
+        CB <: AbstractCallback{T, VT},
         Iterator <: AbstractIterator{T},
         IC <: AbstractInertiaCorrector,
         KKTVec <: AbstractKKTVector{T},
@@ -214,6 +214,14 @@ Base.propertynames(v::InstanceView) = fieldnames(typeof(getfield(v, :solver)))
     return values[getfield(v, :b)] = x
 end
 
+
+"""
+    instance_index(s)
+
+The number `b` of the instance `s = instance(solver, b)`, for example in the intermediate callback of a batch.
+"""
+instance_index(v::InstanceView) = getfield(v, :b)
+
 get_cnt(solver::MadNLPSolver, b) = solver.icnt[b]
 
 include("kernels.jl")
@@ -254,13 +262,52 @@ MadCore, with the getters, and brings its own iterations.
 
 """
 function MadNLPSolver(nlp::AbstractNLPModel; kwargs...)
-    return build_solver(nlp, load_options(nlp; kwargs...))
+    return build_solver(nlp, nlp, load_options(nlp; kwargs...))
+end
+
+"""
+    MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; options...)
+
+Instantiate a `MadNLPSolver` of a batch of models of one structure (see [`madnlp`](@ref)).
+[`solve!`](@ref) returns a vector of [`MadNLPExecutionStats`](@ref), the result of each model, and
+[`instance`](@ref)`(solver, b)` is the solver of model `b`.
+
+The instances run their iterations together: each sweep of the solve takes every instance one
+iteration further, in its own phase, until it ends. (An instance whose step needs more solves than
+those of the others takes several sweeps for an iteration.) An exception of the model or of the
+linear solver of an instance ends that instance only, whatever `rethrow_error`. The batch needs a
+sparse KKT system with the exact Hessian.
+"""
+MadNLPSolver(models::AbstractVector{<:AbstractNLPModel}; kwargs...) = MadNLPSolver(BatchedModels(models); kwargs...)
+# (with the options of a solve of instance 1)
+function MadNLPSolver(nlp::BatchedModels; kwargs...)
+    nlp1 = column(nlp, 1)
+    nbatch(nlp) == 1 || get_x0(nlp1) isa Vector || throw(ArgumentError("batches of several instances run on the CPU only"))
+    options = load_options(nlp1; kwargs...)
+    nbatch(nlp) == 1 || check_batch_options(options)
+    # Through invokelatest, build_solver is compiled for the type of the options. Inferred here, their
+    # type is less precise, and its inference goes through all KKT systems and linear solvers.
+    return Base.invokelatest(build_solver, nlp, nlp1, options)
+end
+
+# A batch of several instances needs a sparse KKT system with the exact Hessian.
+function check_batch_options(options)
+    opt = options.interior_point
+    message = if !(opt.kkt_system <: MadCore.SparseBatchKKTSystem)
+        "kkt_system = $(opt.kkt_system); it needs SparseKKTSystem, SparseCondensedKKTSystem, SparseUnreducedKKTSystem or ScaledSparseKKTSystem"
+    elseif !(opt.hessian_approximation <: ExactHessian)
+        "hessian_approximation = $(opt.hessian_approximation); it needs ExactHessian"
+    end
+    message === nothing && return
+    finalize(options.logger)
+    throw(ArgumentError("[options] a batch does not support $message"))
 end
 
 # The solver for loaded options. Separate from the keyword constructor so that it is
 # compiled once per model and option types, not again for every set of keyword names and
-# value types a caller passes.
-function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T, VT}
+# value types a caller passes. `nlp` is one model, or the batch of models of the instances, and
+# `nlp1` the model of instance 1.
+function build_solver(nlp, nlp1::AbstractNLPModel{T, VT}, options::NamedTuple) where {T, VT}
 
     ipm_opt = options.interior_point
     logger = options.logger
@@ -280,8 +327,9 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
     set_blas_num_threads(ipm_opt.blas_num_threads; permanent=true)
     @trace(logger,"Initializing variables.")
 
+    # (the sizes and the index sets of a batch are those of instance 1)
     B = nbatch(cb)
-    batch_of_instances(x) = batch(x)
+    batch_of_instances(x) = cb isa BatchCallback ? batch(x, B) : batch(x)
     ind_lb = cb.ind_lb
     ind_ub = cb.ind_ub
 
@@ -294,15 +342,16 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
     nub = length(ind_ub)
 
     @trace(logger,"Initializing KKT system.")
+    # the top-level kkt_scaler, primal_shift, dual_shift and kkt_ordering take precedence over kkt_options
+    kkt_options = (; ipm_opt.kkt_options..., factorization_options(ipm_opt)..., (B == 1 ? (;) : (; batch_size = B))...)
     kkt = create_kkt_system(
         ipm_opt.kkt_system,
-        cb,
+        column(cb, 1),
         ipm_opt.linear_solver;
         hessian_approximation=ipm_opt.hessian_approximation,
         opt_linear_solver=options.linear_solver,
         qn_options=ipm_opt.quasi_newton_options,
-        # the top-level kkt_scaler, primal_shift, dual_shift and kkt_ordering take precedence over kkt_options
-        (; ipm_opt.kkt_options..., factorization_options(ipm_opt)...)...,
+        kkt_options...,
     )
 
     icnt = BatchVector(B == 1 ? [cnt] : [MadNLPCounters(start_time = cnt.start_time) for _ in 1:B])
@@ -313,7 +362,9 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
     end
 
     @trace(logger,"Initializing iterative solver.")
-    iterator = ipm_opt.iterator(kkt; cnt = cnt, logger = logger, opt = options.iterative_refinement)
+    # (the iterator of a batch of one, which may be that of another package, has no use for `icnt`)
+    counters = B == 1 ? (; cnt) : (; cnt, icnt)
+    iterator = ipm_opt.iterator(kkt; counters..., logger, opt = options.iterative_refinement)
 
     # (not inlined: compiled once for the vectors of a kind)
     zeros_of_instances(len) = batch_of_instances(fill!(VT(undef, len), zero(T)))
