@@ -1,3 +1,9 @@
+function MadCore.free_memory(::CuArray)
+    GC.gc()
+    CUDACore.reclaim()
+    return Int(CUDACore.free_memory())
+end
+
 #=
     MadCore._ger!
 =#

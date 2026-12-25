@@ -882,6 +882,11 @@ end
         results = madnlp(Columns(MadNLPTests.StackedModels(models[1:3]), 5); options...)
         @test all(same_stats.(results[1:3], singles[1:3])) && all(r -> r.status == MadNLP.INTERNAL_ERROR, results[4:5])
     end
+    # (the memory of the device is estimated in the tests on a GPU)
+    @testset "all instances fit on the CPU" begin
+        @test MadNLP.running_capacity(models; options...) == 8
+        @test MadNLP.running_capacity(b -> MadNLPTests.StackedModels(models, b); options...) == 8
+    end
     @testset "log" begin
         log = masked_log(models; max_running = 3)
         @test any(l -> contains(l, "Number of instances in the batch") && endswith(l, " 8"), log)

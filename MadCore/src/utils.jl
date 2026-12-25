@@ -51,6 +51,10 @@ for (name,level,color) in [(:trace,TRACE,7),(:debug,DEBUG,6),(:info,INFO,256),(:
     end
 end
 
+# The free memory, in bytes, of the device of the array `x`, without the garbage of Julia
+free_memory(::Array) = typemax(Int)
+free_memory(x::AbstractArray) = throw(ArgumentError("the free memory of the device of a $(typeof(x)) is not known"))
+
 # BLAS
 # _ger! wraps ger! to dispatch on the data type.
 _ger!(alpha::T, x::AbstractVector{T}, y::AbstractVector{T}, A::AbstractMatrix{T}) where T = BLAS.ger!(alpha, x, y, A)

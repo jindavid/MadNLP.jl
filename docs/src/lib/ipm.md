@@ -23,6 +23,7 @@ MadNLPSolver
 solve!
 instance
 instance_index
+running_capacity
 
 ```
 

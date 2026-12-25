@@ -179,6 +179,11 @@ The function `b -> model` gets the value of `max_running` and builds a model wit
 more than there are instances. If the starting points or the bounds differ, `load_instances!` also sets the columns
 `slots` of `nlp.meta.x0`, `nlp.meta.lvar`, and so on.
 
+[`running_capacity`](@ref) estimates how many instances fit on a GPU, an upper limit for `max_running`:
+```@example batch
+MadNLP.running_capacity(b -> BatchHS15Model(many_p1, b)) # on the CPU, all of them
+```
+
 More instances at a time use a GPU better, until it is busy. The following times are those of a batch model that
 evaluates all instances in one call, with cuDSS on an NVIDIA H200: 1024 instances of a power network of 118 buses,
 with loads that differ by up to 5%, take 4.8 s with 64 at a time, 3.3 s with 256 and 3.0 s all at once. For a

@@ -373,6 +373,15 @@ Base.getindex(models::ChainModels, k::Int) = MadNLP.PrecompileChainModel(models.
         used_memory(8)
         @test used_memory(100) <= used_memory(8) + 2^23
     end
+    @testset "an estimate of the number of instances that fit" begin
+        options = (; preset = MadNLP.ShiftedPreset, print_level = MadNLP.ERROR)
+        model = ChainModels(20_000, 1)[1]
+        estimates = [MadNLP.running_capacity(b -> MadNLPTests.StackedModels(fill(model, 10^5), b); options...) for _ in 1:2]
+        @test all(64 .< estimates .< 10^5) && maximum(estimates) < 1.2 * minimum(estimates)
+        # all instances fit
+        @test MadNLP.running_capacity(ChainModels(20_000, 5); options...) == 5
+        @test MadNLP.running_capacity(ChainModels(100, 40); options...) == 40
+    end
 end
 
 # The options that the uniform batch does not have give each instance a solver of its own.

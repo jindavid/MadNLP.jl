@@ -39,7 +39,7 @@ functions) may differ. Each model is wrapped in a `MadNLP.ModelBarrier`, unless
 
 With `max_running`, the instances start from a queue. At most `max_running` of them run at a time, and the
 solver has the memory for as many: when instances end, the next ones start in their place, beside those that
-still run. With a queue,
+still run. See [`running_capacity`](@ref) for the number that fits on a GPU. With a queue,
 - `models[k]` is read when instance `k` starts, so a vector may build its models. (`models[1]` gives the
   structure and is read once more before.) An instance other than the first one that cannot be read, or has
   another structure, ends alone with the status `INTERNAL_ERROR`;
@@ -404,6 +404,44 @@ function load!(solver::AbstractMadNLPSolver, stats, slots, instances)
         @warn(get_logger(solver), "Instance $(only(instances)) of the batch cannot be loaded: $(sprint(showerror, e))")
     end
     return
+end
+
+"""
+    running_capacity(models; options...)
+
+An estimate of how many instances of the batch `models` fit in the free memory of the GPU at a time, for the option
+`max_running`. The arguments are those of [`madnlp`](@ref): a vector of models or a function `b -> model`, and the
+options of the solve. The result is at most the number of instances, which it is for models on the CPU.
+
+It builds the solver of the batch with 2, 4, 8, ... columns, and runs an iteration of each, until the memory of the
+columns that it adds is a twentieth of what is free, enough to be measured. The estimate is the number of
+instances that fill three quarters of the free memory at this rate. The rest is for the temporary arrays of the
+evaluations and for what the solver allocates later. More instances at a time are not always faster.
+"""
+function running_capacity(models; options...)
+    nlp = batch_model(models, 1)
+    N = ninstances(nlp)
+    get_x0(column(nlp, 1)) isa Array && return N
+    b, free = _probe_memory(models, 2; options...)
+    while b < N
+        b2, free2 = _probe_memory(models, 2b; options...)
+        used = free - free2
+        used >= free ÷ 20 && return min(N, b2 + 3 * free2 * (b2 - b) ÷ (4 * used))
+        b, free = b2, free2
+    end
+    return N
+end
+# The number of columns of the solver of the batch with at most `max_running`, and the free memory beside it. (Not
+# inlined, so that the solver is garbage when it returns.)
+@noinline function _probe_memory(models, max_running; options...)
+    solver = MadNLPSolver(models; max_running, options..., print_level = ERROR)
+    slots = allcolumns(solver)
+    start!(solver, execution_stats(solver, get_nlp(solver), length(slots)), slots, slots)
+    sweep!(solver)
+    # what the solver allocates when an instance needs it
+    set_RR!(solver, RobustRestorer(solver))
+    set_watchdog!(solver, WatchdogState(solver))
+    return length(slots), GC.@preserve solver MadCore.free_memory(column(full(get_x(solver)), 1))
 end
 
 # The results of the solver of one model, or of the first `N` instances of a batch. With a queue they are on the
