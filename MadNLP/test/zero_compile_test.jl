@@ -1,5 +1,6 @@
-# The precompile workload covers solving a problem with the default options: in a fresh
-# Julia process, that compiles nothing of MadNLP, MadNLPCore or MadCore at run time.
+# The precompile workload covers solving a problem, or a batch of problems, with the default
+# options: in a fresh Julia process, that compiles nothing of MadNLP, MadNLPCore or MadCore at
+# run time.
 
 # Run `code` in a fresh process with this test environment and Julia's default flags, and
 # return the traced precompile statements that mention a module matching `pattern`
@@ -22,14 +23,17 @@ function compiled_at_run_time(code, pattern; warm = true)
 end
 
 @testset "No compilation at run time" begin
-    compiled, probe = compiled_at_run_time("""
-        using MadNLP
-        madnlp(MadNLP.HS15Model(); print_level = MadNLP.ERROR)
-        madnlp(MadNLP.PrecompileChainModel(100, Float64[]); print_level = MadNLP.ERROR)
-        madnlp(MadNLP.PrecompileChainModel(100, Float64[]; fixed = true); print_level = MadNLP.ERROR)
-        """, r"\bMad(NLP|NLPCore|Core)\.")
-    # The test problems' constructors, called from the script's top level, are not part
-    # of what the workload is for.
+    code = """
+    using MadNLP
+    madnlp(MadNLP.HS15Model(); print_level = MadNLP.ERROR)
+    for fixed in (false, true)
+        madnlp(MadNLP.PrecompileChainModel(100, Float64[]; fixed); print_level = MadNLP.ERROR)
+        madnlp([MadNLP.PrecompileChainModel(100, Float64[]; fixed) for _ in 1:3]; print_level = MadNLP.ERROR)
+    end
+    """
+    compiled, probe = compiled_at_run_time(code, r"\bMad(NLP|NLPCore|Core)\.")
+    # The test problems' constructors, called from the script's top level, and the vector of
+    # them are not part of what the workload is for.
     filter!(l -> !occursin("MadNLPCore.PrecompileChainModel{", l), compiled)
     @test probe
     isempty(compiled) || foreach(l -> println(first(l, 300)), compiled)
