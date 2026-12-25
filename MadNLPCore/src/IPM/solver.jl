@@ -322,7 +322,7 @@ function direction_stage!(solver::AbstractMadNLPSolver)
         set_aug_rhs!(solver, get_kkt(solver), get_c(solver), get_mu(solver))
         dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), get_mu(solver), get_opt(solver).kappa_d)
     end
-    corrected = @phase_region cnt :inertia_time inertia_correction!(get_inertia_corrector(solver), solver)
+    corrected = any(@phase_region cnt :inertia_time inertia_correction!(get_inertia_corrector(solver), solver, allcolumns(solver)))
     corrected || end_regular!(solver, ROBUST)
     return
 end
@@ -733,7 +733,7 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     @trace(get_logger(solver), "Solving restoration phase primal-dual system.")
     set_aug_RR!(get_kkt(solver), solver, RR, allcolumns(solver))
     set_aug_rhs_RR!(solver, get_kkt(solver), RR, get_opt(solver).rho, allcolumns(solver))
-    inertia_correction!(get_inertia_corrector(solver), solver) || return end_robust!(solver, RESTORATION_FAILED)
+    any(inertia_correction!(get_inertia_corrector(solver), solver, allcolumns(solver))) || return end_robust!(solver, RESTORATION_FAILED)
     finish_aug_solve_RR!(
         RR.dpp, RR.dnn, RR.dzp, RR.dzn, get_y(solver), dual(get_d(solver)),
         RR.pp, RR.nn, RR.zp, RR.zn, RR.mu_R, get_opt(solver).rho, allcolumns(solver),
@@ -875,148 +875,216 @@ end
 const DEGEN_ITERS_MAX = 3
 
 # A solve with δ_c alone is kept only if iterative refinement reached its target accuracy
-# (richardson_tol). The weaker acceptable level is left to the joint δ_w + δ_c schedule.
-function accurate_solve(solver::AbstractMadNLPSolver{T}) where {T}
+# (richardson_tol). The weaker acceptable level is left to the joint δ_w + δ_c schedule. For the
+# instances `A`, whose solve succeeded, `solved` is then whether it is accurate.
+function accurate_solve!(solver::AbstractMadNLPSolver{T}, A) where {T}
+    any(A) || return
     iterator = get_iterator(solver)
-    iterator isa RichardsonIterator || return true
-    d, p, w = get_d(solver), get_p(solver), get__w3(solver)
-    copyto!(full(w), full(p))
-    mul!(w, get_kkt(solver), d, -one(T), one(T))
-    norm_p = norm(full(p), Inf)
-    norm_p == zero(T) && return true
-    ratio = norm(full(w), Inf) / (min(norm(full(d), Inf), T(1.0e6) * norm_p) + norm_p)
-    return ratio < iterator.opt.richardson_tol
+    iterator isa RichardsonIterator || return
+    w = solver._work
+    d, p, w3 = get_d(solver), get_p(solver), get__w3(solver)
+    foreach_column(copyto!, A, full(w3), full(p))
+    mul!(w3, get_kkt(solver), d, -one(T), one(T), A)
+    norm_p, norm_w, norm_d = w.v1, w.v2, w.v3
+    colmaps!(A, (norm_p, norm, full(p), Inf), (norm_w, norm, full(w3), Inf), (norm_d, norm, full(d), Inf))
+    for b in A
+        norm_p[b] == zero(T) && continue
+        ratio = norm_w[b] / (min(norm_d[b], T(1.0e6) * norm_p[b]) + norm_p[b])
+        w.solved[b] = ratio < iterator.opt.richardson_tol
+    end
+    return
 end
 
-function inertia_correction!(
-    inertia_corrector::InertiaBased,
-    solver::AbstractMadNLPSolver{T}
-) where {T}
+# The parts that the methods of inertia_correction! share. It returns the mask of the instances whose
+# correction succeeded.
 
-    del_w_prev = zero(T)
-    del_c_prev = zero(T)
-    set_del_w!(solver, zero(T))
-    set_del_c!(solver, zero(T))
-    dc = get_opt(solver).jacobian_regularization_value * get_mu(solver)^(get_opt(solver).jacobian_regularization_exponent)
-    started_dw = false
-
-    @trace(get_logger(solver),"Inertia-based regularization started.")
-
-    # Proactive dual regularization once the Jacobian is determined degenerate: apply delta_c from
-    # the first factorization WITHOUT perturbing the Hessian (Ipopt IpPDPerturbationHandler).
-    if inertia_corrector.jac_degenerate
-        set_del_c!(solver, dc)
-        regularize_diagonal!(get_kkt(solver), zero(T), get_del_c(solver) - del_c_prev)
-        del_c_prev = get_del_c(solver)
+# The start of the correction of the instances `N`, without regularization
+function _start_correction!(solver::AbstractMadNLPSolver{T}, N) where {T}
+    w = solver._work
+    for b in N
+        w.del_w_prev[b] = zero(T)
+        w.del_c_prev[b] = zero(T)
+        solver.del_w[b] = zero(T)
+        solver.del_c[b] = zero(T)
+        w.started_dw[b] = false
     end
+    return N
+end
 
-    factorize_wrapper!(solver)
-    num_pos,num_zero,num_neg = inertia(get_kkt(solver).linear_solver)
+_dual_perturbation(solver::AbstractMadNLPSolver, b) =
+    get_opt(solver).jacobian_regularization_value * solver.mu[b]^(get_opt(solver).jacobian_regularization_exponent)
 
-    inertia_ok = is_inertia_correct(get_kkt(solver), num_pos, num_zero, num_neg)
-    solve_status = if inertia_ok
-        # Try a backsolve. If the factorization has failed, solve_refine_wrapper returns false.
-        solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver))
+# The next δ_w of instance `b`. Returns false if it is too big: the correction failed.
+function _increase_perturbation!(solver::AbstractMadNLPSolver{T}, b) where {T}
+    opt = get_opt(solver)
+    del_w, del_w_last, started_dw = solver.del_w, solver.del_w_last, solver._work.started_dw
+    if !started_dw[b]
+        del_w[b] = del_w_last[b] == zero(T) ? opt.first_hessian_perturbation :
+            max(opt.min_hessian_perturbation, opt.perturb_dec_fact * del_w_last[b])
+        started_dw[b] = true
     else
-        false
+        del_w[b] *= del_w_last[b] == zero(T) ? opt.perturb_inc_fact_first : opt.perturb_inc_fact
+        if del_w[b] > opt.max_hessian_perturbation
+            solver.icnt[b].k += 1
+            @debug(get_logger(solver), "Primal regularization is too big. Switching to restoration phase.")
+            return false
+        end
     end
+    return true
+end
+
+# The regularization (`del_w`, `del_c`) into the KKT systems
+function _regularize_kkt!(solver::AbstractMadNLPSolver, P)
+    w = solver._work
+    primal, dual = w.v1, w.v2
+    for b in P
+        primal[b], dual[b] = solver.del_w[b] - w.del_w_prev[b], solver.del_c[b] - w.del_c_prev[b]
+        w.del_w_prev[b] = solver.del_w[b]
+        w.del_c_prev[b] = solver.del_c[b]
+    end
+    regularize_diagonal!(get_kkt(solver), primal, dual, P)
+    return
+end
+
+function _end_correction!(solver::AbstractMadNLPSolver, IC)
+    for b in IC
+        solver.del_w[b] != 0 && (solver.del_w_last[b] = solver.del_w[b])
+    end
+    return IC
+end
+
+# The inertia `(num_pos, num_zero, num_neg)` of a factorization, as integers. (A function barrier:
+# the linear solver, behind its barrier, is not inferred. Only the inertia passes through the
+# dynamic call, not the work arrays of the solver, which it would copy to the heap.)
+_inertia_ints((num_pos, num_zero, num_neg)) = (Int(num_pos), Int(num_zero), Int(num_neg))
+
+# The inertia of the factorizations of the instances `P`, and whether it is correct (`inertia_ok`)
+function _check_inertia!(solver::AbstractMadNLPSolver, P)
+    ls = get_kkt(solver).linear_solver
+    w = solver._work
+    for b in P
+        w.num_pos[b], w.num_zero[b], w.num_neg[b] = _inertia_ints(inertia(ls, b))::NTuple{3, Int}
+        w.inertia_ok[b] = is_inertia_correct(column(get_kkt(solver), b), w.num_pos[b], w.num_zero[b], w.num_neg[b])
+    end
+    return
+end
+
+# The next matrix of the instances `P`, whose factorization has the wrong inertia or whose refinement
+# failed. An instance that has none leaves `P` and `IC`: its correction failed.
+function _perturb_kkt!(solver::AbstractMadNLPSolver{T}, P, IC) where {T}
+    opt = get_opt(solver)
+    w = solver._work
+    del_c = solver.del_c
     # Before the Hessian is perturbed, the KKT system may refactorize its matrix with a larger shift
     # (SparseCondensedKKTSystem: a larger equality shift), which makes the condensed matrix better
     # conditioned. This follows a factorization of the wrong inertia, and with
     # equality_shift_retry_on_refinement also one of the right inertia on which the refinement failed.
     # The retried factorization is further from the unshifted system the refinement targets, so the
     # refinement contracts more slowly and gets equality_shift_retry_refinement times the steps.
-    while !solve_status && (!inertia_ok || get_opt(solver).equality_shift_retry_on_refinement) &&
-            inertia_retry!(get_kkt(solver), get_cnt(solver).k, get_inf_pr(solver), get_opt(solver).tol)
-        factorize_wrapper!(solver)
-        num_pos,num_zero,num_neg = inertia(get_kkt(solver).linear_solver)
-        inertia_ok = is_inertia_correct(get_kkt(solver), num_pos, num_zero, num_neg)
-        solve_status = if inertia_ok
-            solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver); max_iter_factor = get_opt(solver).equality_shift_retry_refinement)
-        else
-            false
-        end
+    for b in P
+        w.shifting[b] = w.shifting[b] && (!w.inertia_ok[b] || opt.equality_shift_retry_on_refinement) &&
+            inertia_retry!(column(get_kkt(solver), b), solver.icnt[b].k, solver.inf_pr[b], opt.tol)
+        w.max_iter_factor[b] = w.shifting[b] ? opt.equality_shift_retry_refinement : 1
+        w.inertia_ok[b] = false
     end
-    # δ_c alone must give an accurate solve; otherwise the joint schedule takes over
-    if solve_status && get_del_c(solver) != zero(T) && !started_dw
-        solve_status = accurate_solve(solver)
-    end
-
-    while !solve_status
-        @debug(get_logger(solver),"Primal-dual perturbed.")
-
-        regularize_dual = should_regularize_dual(get_kkt(solver), num_pos, num_zero, num_neg)
+    H = mask!(b -> !w.shifting[b], solver._masks.sub, P)
+    any(H) && @debug(get_logger(solver), "Primal-dual perturbed.")
+    for b in H
+        kkt = column(get_kkt(solver), b)
+        num_pos, num_zero, num_neg = w.num_pos[b], w.num_zero[b], w.num_neg[b]
+        regularize_dual = should_regularize_dual(kkt, num_pos, num_zero, num_neg)
         # The dual block alone is singular when the primal block has its full positive inertia
         # and zero eigenvalues remain. A failed Cholesky-type factorization also reports zero
         # eigenvalues, but not with the primal inertia intact, so it takes the joint schedule.
-        n_primal, n_dual = block_structure(get_kkt(solver))
+        n_primal, n_dual = block_structure(kkt)
         dual_singular = num_zero != 0 && n_dual > 0 && num_pos == n_primal
-        if dual_singular && regularize_dual && get_del_c(solver) == zero(T)
+        if dual_singular && regularize_dual && del_c[b] == zero(T)
             # Singular system (rank-deficient Jacobian): regularize the dual block only; do NOT
             # perturb the Hessian (matches Ipopt's separate delta_c path).
-            set_del_c!(solver, dc)
+            del_c[b] = _dual_perturbation(solver, b)
         else
             # KKT systems that always want δ_c with a perturbation (condensed, Schur) keep it.
-            regularize_dual && set_del_c!(solver, dc)
+            regularize_dual && (del_c[b] = _dual_perturbation(solver, b))
             # Wrong inertia (Hessian), or delta_c alone was insufficient: advance the delta_w schedule.
-            if !started_dw
-                set_del_w!(
-                    solver, get_del_w_last(solver) == zero(T) ? get_opt(solver).first_hessian_perturbation :
-                        max(get_opt(solver).min_hessian_perturbation, get_opt(solver).perturb_dec_fact * get_del_w_last(solver))
-                )
-                started_dw = true
-            else
-                set_del_w!(solver, get_del_w(solver) * (get_del_w_last(solver) == zero(T) ? get_opt(solver).perturb_inc_fact_first : get_opt(solver).perturb_inc_fact))
-                if get_del_w(solver) > get_opt(solver).max_hessian_perturbation
-                    get_cnt(solver).k += 1
-                    @debug(get_logger(solver), "Primal regularization is too big. Switching to restoration phase.")
-                    return false
-                end
-            end
-        end
-        regularize_diagonal!(get_kkt(solver), get_del_w(solver) - del_w_prev, get_del_c(solver) - del_c_prev)
-        del_w_prev = get_del_w(solver)
-        del_c_prev = get_del_c(solver)
-
-        factorize_wrapper!(solver)
-        num_pos,num_zero,num_neg = inertia(get_kkt(solver).linear_solver)
-
-        solve_status = if is_inertia_correct(get_kkt(solver), num_pos, num_zero, num_neg)
-            solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver))
-        else
-            false
-        end
-        if solve_status && get_del_c(solver) != zero(T) && !started_dw
-            solve_status = accurate_solve(solver)
+            _increase_perturbation!(solver, b) || (drop!(H, b); drop!(P, b); drop!(IC, b))
         end
     end
-    # The Jacobian counts as degenerate in this iteration when δ_c alone was enough.
-    needed_dc = get_del_c(solver) != zero(T) && !started_dw
-
-    # Update the Jacobian-degeneracy determination (Ipopt degen_iters_max = 3).
-    if needed_dc
-        inertia_corrector.degen_iters += 1
-        inertia_corrector.degen_iters >= DEGEN_ITERS_MAX && (inertia_corrector.jac_degenerate = true)
-    else
-        inertia_corrector.degen_iters = 0
-    end
-
-    get_del_w(solver) != 0 && (set_del_w_last!(solver, get_del_w(solver)))
-    return true
+    _regularize_kkt!(solver, H)
+    return
 end
 
 function inertia_correction!(
-    inertia_corrector::InertiaFree,
-    solver::AbstractMadNLPSolver{T}
-    ) where T
-    n_trial = 0
-    del_w_prev = zero(T)
-    del_c_prev = zero(T)
-    set_del_w!(solver, zero(T))
-    set_del_c!(solver, zero(T))
+        inertia_corrector::InertiaBased,
+        solver::AbstractMadNLPSolver{T},
+        M,
+    ) where {T}
 
-    @trace(get_logger(solver),"Inertia-free regularization started.")
-    dx = primal(get_d(solver))
+    w = solver._work
+    del_c, started_dw, solved = solver.del_c, w.started_dw, w.solved
+
+    @trace(get_logger(solver), "Inertia-based regularization started.")
+    IC = _start_correction!(solver, copy!(solver._masks.ic, M))
+    for b in IC
+        w.inertia_ok[b] = solved[b] = false
+        w.shifting[b] = true
+        w.max_iter_factor[b] = 1
+    end
+
+    # Proactive dual regularization once the Jacobian is determined degenerate: apply delta_c from
+    # the first factorization WITHOUT perturbing the Hessian (Ipopt IpPDPerturbationHandler).
+    D = mask!(b -> inertia_corrector.jac_degenerate[b], solver._masks.ic_round, IC)
+    for b in D
+        del_c[b] = _dual_perturbation(solver, b)
+    end
+    _regularize_kkt!(solver, D)
+
+    # The instances to factorize. The Newton steps are solved together, once the inertia of every
+    # instance is correct: on a GPU, the refinement of a few may take about as long as that of all. An
+    # instance whose refinement fails is factorized again. Each has the sequence of a solve of its own.
+    P = copy!(solver._masks.ic_round, IC)
+    while any(P)
+        while any(P)
+            factorize_wrapper!(solver, P)
+            _check_inertia!(solver, P)
+            _perturb_kkt!(solver, filter!(b -> !w.inertia_ok[b], P), IC)
+        end
+        S = mask!(b -> !solved[b], solver._masks.sub, IC)
+        # If a factorization has failed, solve_refine_wrapper returns false.
+        refined = solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver), S; w.max_iter_factor)
+        for b in S
+            solved[b] = refined[b]
+            solved[b] && (w.shifting[b] = false)
+        end
+        # δ_c alone must give an accurate solve; otherwise the joint schedule takes over
+        accurate_solve!(solver, filter!(b -> solved[b] && del_c[b] != zero(T) && !started_dw[b], S))
+        _perturb_kkt!(solver, mask!(b -> !solved[b], P, IC), IC)
+    end
+    for b in IC
+        # The Jacobian counts as degenerate in this iteration when δ_c alone was enough.
+        needed_dc = del_c[b] != zero(T) && !started_dw[b]
+
+        # Update the Jacobian-degeneracy determination (Ipopt degen_iters_max = 3).
+        if needed_dc
+            inertia_corrector.degen_iters[b] += 1
+            inertia_corrector.degen_iters[b] >= DEGEN_ITERS_MAX && (inertia_corrector.jac_degenerate[b] = true)
+        else
+            inertia_corrector.degen_iters[b] = 0
+        end
+    end
+    return _end_correction!(solver, IC)
+end
+
+function inertia_correction!(
+        inertia_corrector::InertiaFree,
+        solver::AbstractMadNLPSolver{T},
+        M,
+    ) where T
+    opt = get_opt(solver)
+    w = solver._work
+    solved, curved = w.solved, w.flag
+    IC = _start_correction!(solver, copy!(solver._masks.ic, M))
+
+    @trace(get_logger(solver), "Inertia-free regularization started.")
     p0 = inertia_corrector.p0
     d0 = inertia_corrector.d0
     t = inertia_corrector.t
@@ -1024,101 +1092,97 @@ function inertia_correction!(
     wx= inertia_corrector.wx
     g = inertia_corrector.g
 
-    set_g_ifr!(solver, g, allcolumns(solver))
-    set_aug_rhs_ifr!(solver, get_kkt(solver), p0, allcolumns(solver))
+    set_g_ifr!(solver, g, IC)
+    set_aug_rhs_ifr!(solver, get_kkt(solver), p0, IC)
 
-    factorize_wrapper!(solver)
+    factorize_wrapper!(solver, IC)
+    _inertia_free_solve!(solver, IC)
 
-    solve_status = solve_refine_wrapper!(
-        d0, solver, p0, get__w3(solver),
-    ) && solve_refine_wrapper!(
-        get_d(solver), solver, get_p(solver), get__w4(solver),
-    )
-    copyto!(t,dx)
-    axpy!(-one(eltype(t)), n, t)
-
-    while !curv_test(t,n,g,get_kkt(solver),wx,get_opt(solver).inertia_free_tol) || !solve_status
+    curv_test!(curved, w, IC, t, n, g, get_kkt(solver), wx, opt.inertia_free_tol)
+    P = mask!(b -> !curved[b] || !solved[b], solver._masks.ic_round, IC)
+    while any(P)
         @debug(get_logger(solver),"Primal-dual perturbed.")
-        if n_trial == 0
-            set_del_w!(solver, get_del_w_last(solver)==.0 ? get_opt(solver).first_hessian_perturbation :
-                max(get_opt(solver).min_hessian_perturbation,get_opt(solver).perturb_dec_fact*get_del_w_last(solver))
-                    )
-        else
-            set_del_w!(solver, get_del_w(solver) * (get_del_w_last(solver)==.0 ? get_opt(solver).perturb_inc_fact_first : get_opt(solver).perturb_inc_fact))
-            if get_del_w(solver)>get_opt(solver).max_hessian_perturbation
-                get_cnt(solver).k+=1
-                @debug(get_logger(solver),"Primal regularization is too big. Switching to restoration phase.")
-                return false
-            end
+        for b in P
+            _increase_perturbation!(solver, b) || (drop!(P, b); drop!(IC, b); continue)
+            solver.del_c[b] = _dual_perturbation(solver, b)
         end
-        set_del_c!(solver, get_opt(solver).jacobian_regularization_value * get_mu(solver)^(get_opt(solver).jacobian_regularization_exponent))
-        regularize_diagonal!(get_kkt(solver), get_del_w(solver) - del_w_prev, get_del_c(solver) - del_c_prev)
-        del_w_prev = get_del_w(solver)
-        del_c_prev = get_del_c(solver)
+        _regularize_kkt!(solver, P)
 
-        factorize_wrapper!(solver)
-        solve_status = solve_refine_wrapper!(
-            d0, solver, p0, get__w3(solver)
-        ) && solve_refine_wrapper!(
-            get_d(solver), solver, get_p(solver), get__w4(solver)
-        )
-        copyto!(t,dx)
-        axpy!(-one(eltype(t)), n, t)
+        factorize_wrapper!(solver, P)
+        _inertia_free_solve!(solver, P)
 
-        n_trial += 1
+        curv_test!(curved, w, P, t, n, g, get_kkt(solver), wx, opt.inertia_free_tol)
+        filter!(b -> !curved[b] || !solved[b], P)
     end
 
-    get_del_w(solver) != 0 && (set_del_w_last!(solver, get_del_w(solver)))
-    return true
+    return _end_correction!(solver, IC)
+end
+
+# The solves of the inertia-free correction: the direction `d0` of the constraints, then, where it
+# succeeded, the Newton step (`solved`); and `t = dx - n` with `n` the primal part of `d0`
+function _inertia_free_solve!(solver::AbstractMadNLPSolver{T}, N) where {T}
+    inertia_corrector = get_inertia_corrector(solver)
+    w = solver._work
+    d0, p0, t = inertia_corrector.d0, inertia_corrector.p0, inertia_corrector.t
+    solved0 = solve_refine_wrapper!(d0, solver, p0, get__w3(solver), N)
+    for b in N
+        w.solved[b] = solved0[b]
+    end
+    S = mask!(b -> w.solved[b], solver._masks.sub, N)
+    solved = solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver), S)
+    for b in S
+        w.solved[b] = solved[b]
+    end
+    foreach_column(copyto!, N, t, primal(get_d(solver)))
+    foreach_column(axpy!, N, -one(T), primal(d0), t)
+    return
 end
 
 function inertia_correction!(
-    inertia_corrector::InertiaIgnore,
-    solver::AbstractMadNLPSolver{T}
+        inertia_corrector::InertiaIgnore,
+        solver::AbstractMadNLPSolver{T},
+        M,
     ) where T
 
-    n_trial = 0
-    del_w_prev = zero(T)
-    del_c_prev = zero(T)
-    set_del_w!(solver, zero(T))
-    set_del_c!(solver, zero(T))
+    solved = solver._work.solved
+    IC = _start_correction!(solver, copy!(solver._masks.ic, M))
 
     @trace(get_logger(solver),"Inertia-based regularization started.")
 
-    factorize_wrapper!(solver)
+    factorize_wrapper!(solver, IC)
 
-    solve_status = solve_refine_wrapper!(
-        get_d(solver), solver, get_p(solver), get__w4(solver),
-    )
-    while !solve_status
+    _solve_step!(solver, IC)
+    P = mask!(b -> !solved[b], solver._masks.ic_round, IC)
+    while any(P)
         @debug(get_logger(solver),"Primal-dual perturbed.")
-        if n_trial == 0
-            set_del_w!(solver, get_del_w_last(solver)==zero(T) ? get_opt(solver).first_hessian_perturbation :
-                max(get_opt(solver).min_hessian_perturbation,get_opt(solver).perturb_dec_fact*get_del_w_last(solver)))
-        else
-            set_del_w!(solver, get_del_w(solver) * (get_del_w_last(solver)==zero(T) ? get_opt(solver).perturb_inc_fact_first : get_opt(solver).perturb_inc_fact))
-            if get_del_w(solver)>get_opt(solver).max_hessian_perturbation
-                get_cnt(solver).k+=1
-                @debug(get_logger(solver),"Primal regularization is too big. Switching to restoration phase.")
-                return false
-            end
+        for b in P
+            _increase_perturbation!(solver, b) || (drop!(P, b); drop!(IC, b); continue)
+            solver.del_c[b] = _dual_perturbation(solver, b)
         end
-        set_del_c!(solver, get_opt(solver).jacobian_regularization_value * get_mu(solver)^(get_opt(solver).jacobian_regularization_exponent))
-        regularize_diagonal!(get_kkt(solver), get_del_w(solver) - del_w_prev, get_del_c(solver) - del_c_prev)
-        del_w_prev = get_del_w(solver)
-        del_c_prev = get_del_c(solver)
+        _regularize_kkt!(solver, P)
 
-        factorize_wrapper!(solver)
-        solve_status = solve_refine_wrapper!(
-            get_d(solver), solver, get_p(solver), get__w4(solver)
-        )
-        n_trial += 1
+        factorize_wrapper!(solver, P)
+        _solve_step!(solver, P)
+        filter!(b -> !solved[b], P)
     end
-    get_del_w(solver) != 0 && (set_del_w_last!(solver, get_del_w(solver)))
-    return true
+    return _end_correction!(solver, IC)
 end
 
-function curv_test(t,n,g,kkt,wx,inertia_free_tol)
-    mul_hess_blk!(wx, kkt, t)
-    dot(wx,t) + max(dot(wx,n)-dot(g,n),0) - inertia_free_tol*dot(t,t) >=0
+function _solve_step!(solver::AbstractMadNLPSolver, N)
+    solved = solve_refine_wrapper!(get_d(solver), solver, get_p(solver), get__w4(solver), N)
+    for b in N
+        solver._work.solved[b] = solved[b]
+    end
+    return
+end
+
+# The curvature tests, into `curved`, with the scratch values `w`
+function curv_test!(curved, w, M, t, n, g, kkt, wx, inertia_free_tol)
+    mul_hess_blk!(wx, kkt, t, M)
+    wx_t, wx_n, g_n, t_t = w.v1, w.v2, w.v3, w.v4
+    colmaps!(M, (wx_t, dot, wx, t), (wx_n, dot, wx, n), (g_n, dot, g, n), (t_t, dot, t, t))
+    for b in M
+        curved[b] = wx_t[b] + max(wx_n[b] - g_n[b], 0) - inertia_free_tol * t_t[b] >= 0
+    end
+    return curved
 end

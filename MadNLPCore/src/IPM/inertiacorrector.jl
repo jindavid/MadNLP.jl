@@ -1,17 +1,11 @@
-function build_inertia_corrector(::Type{InertiaBased}, ::Type{VT}, n, m, nlb, nub, ind_lb, ind_ub) where VT
-    return InertiaBased()
+# `d` and `y`: the search direction (zero) and the multipliers of the solver
+function build_inertia_corrector(::Type{InertiaBased}, d, y)
+    return InertiaBased(nbatch(y))
 end
-function build_inertia_corrector(::Type{InertiaIgnore}, ::Type{VT}, n, m, nlb, nub, ind_lb, ind_ub) where VT
+function build_inertia_corrector(::Type{InertiaIgnore}, d, y)
     return InertiaIgnore()
 end
-function build_inertia_corrector(::Type{InertiaFree}, ::Type{VT}, n, m, nlb, nub, ind_lb, ind_ub) where VT
-    p0 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    d0 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    t = VT(undef, n)
-    wx= VT(undef, n)
-    g = VT(undef, n)
-    
-    return InertiaFree(
-        p0, d0, t, wx, g
-    )
+function build_inertia_corrector(::Type{InertiaFree}, d, y)
+    n = size(primal(d), 1)
+    return InertiaFree(copy(d), copy(d), similar_batch(y, n), similar_batch(y, n), similar_batch(y, n))
 end
