@@ -52,6 +52,10 @@ the presets, `SparseKKTSystem` and `SparseCondensedKKTSystem`. With `SparseUnred
 `ScaledSparseKKTSystem`, the operations on the KKT systems run one instance after the other. Each
 instance has a linear solver of its own.
 
+GMRES refines the solves of `ShiftedPreset`. A batch of several instances on a GPU uses its flexible
+form, which takes fewer solves and more memory; `krylov_flexible = false` selects the form of a
+single solve (see [`KrylovIterator`](@ref)).
+
 ## How a batch runs
 
 The instances run their iterations together. Each sweep of the solve takes every instance one

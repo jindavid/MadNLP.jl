@@ -16,7 +16,7 @@ estimate and tests, the scalars on the host (`GmresRun`).
     krylov_memory::Int = 20
     krylov_max_iter::Int = 10
     krylov_max_cycles::Int = 5
-    krylov_flexible::Bool = false
+    krylov_flexible::Union{Nothing, Bool} = nothing
     krylov_tol::T
     krylov_acceptable_tol::T
 end
@@ -133,7 +133,7 @@ The options of the refinement, passed to the solver, with `tol` its tolerance:
 | `krylov_tol` | `tol^(5/4)` | residual ratio at which the refinement stops |
 | `krylov_acceptable_tol` | `tol^(5/8)` | largest residual ratio of a solve that succeeds |
 | `krylov_memory` | `20` | basis vectors allocated in advance; a run allocates more if needed |
-| `krylov_flexible` | `false` | whether the runs are flexible GMRES |
+| `krylov_flexible` | `nothing` | whether the runs are flexible GMRES; `nothing` selects it for a batch of several instances on a GPU |
 
 A run of flexible GMRES (Krylov.jl's `fgmres!`) keeps the preconditioned basis vectors and forms
 its solution from them, without the solve that GMRES takes at the end of a run. With one
@@ -199,6 +199,10 @@ end
 default_options(::Type{KrylovIterator}, tol) =
     KrylovOptions(krylov_tol = tol^(5 / 4), krylov_acceptable_tol = tol^(5 / 8))
 
+# Whether the runs on vectors like `q` are flexible, if `krylov_flexible` does not say it. (The GPU
+# extension: for a batch of several instances, whose solves cost more than their vectors.)
+_flexible_by_default(q) = false
+
 # The refinements of the instances of the mask `M`: GMRES cycles of at most `krylov_max_iter`
 # steps, each on the true residual of the solution so far. GMRES's own residual estimate can
 # fall far below the true residual when the factorization is inexact (a shifted or statically
@@ -257,7 +261,7 @@ forget_unfinished!(it::KrylovIterator) = fill!(it.cycles, 0)
 # right preconditioner), the runs in lockstep; the solution of the run added to `x`.
 function _gmres_cycle!(x, it::KrylovIterator{T}, w, R, max_iter_factor) where {T}
     V, q, p, y, runs, h = it.V, it.q, it.p, it.y, it.runs, it.h
-    flexible = it.opt.krylov_flexible
+    flexible = something(it.opt.krylov_flexible, _flexible_by_default(q))
     itmax = it.opt.krylov_max_iter == 0 ? 2 * size(q, 1) : it.opt.krylov_max_iter
     # β = ‖r₀‖ and v₁ = r₀ / β, for the runs that start: not with r₀ = 0, nor with β ≤ ε
     colmap!(h, _knorm, R, full(w))

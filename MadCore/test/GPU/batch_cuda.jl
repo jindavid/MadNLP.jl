@@ -23,7 +23,8 @@ gpu_model(model) = MadCore.SparseWrapperModel(CuArray, model)
     cpu_models = [batch_family_model(p) for p in ps]
     models = map(gpu_model, cpu_models)
     solution(r) = Array(r.solution)
-    variants = ((MadNLP.ShiftedPreset, (;)), (MadNLP.CondensedPreset, (;)))
+    # (ShiftedPreset with the flexible GMRES of a batch, its default, and with the GMRES of a single solve)
+    variants = ((MadNLP.ShiftedPreset, (;)), (MadNLP.ShiftedPreset, (; krylov_flexible = false)), (MadNLP.CondensedPreset, (;)))
     for (preset, extra) in variants
         @testset "$(nameof(preset)) $extra" begin
             options = (; preset, print_level = MadNLP.ERROR, extra...)
@@ -58,6 +59,18 @@ gpu_model(model) = MadCore.SparseWrapperModel(CuArray, model)
             end
         end
     end
+end
+
+@testset "The flexible GMRES is the default of batches on a GPU" begin
+    # whether a solve keeps the preconditioned vectors
+    function flexible(nlp; options...)
+        solver = MadNLP.MadNLPSolver(nlp; preset = MadNLP.ShiftedPreset, print_level = MadNLP.ERROR, options...)
+        MadNLP.solve!(solver)
+        return !isempty(solver.iterator.Z)
+    end
+    models = [gpu_model(batch_family_model(p)) for p in (0.0, 0.3)]
+    @test flexible(models) && !flexible(models; krylov_flexible = false)
+    @test !flexible(models[1:1]) && !flexible(models[1]) && flexible(models[1]; krylov_flexible = true)
 end
 
 @testset "Restoration phases and second-order corrections of a batch on a GPU" begin
@@ -147,7 +160,7 @@ MadCore.NLPModels.hess_structure!(m::ThrowingModel, I::AbstractVector{S}, J::Abs
     shifted, condensed = (; preset = MadNLP.ShiftedPreset), (; preset = MadNLP.CondensedPreset)
     cudss = (; linear_solver = MadCore.CUDSSSolver)
     variants = (
-        "ShiftedPreset" => shifted,
+        "ShiftedPreset" => shifted, "ShiftedPreset, GMRES of a single solve" => (; shifted..., krylov_flexible = false),
         "CondensedPreset" => condensed, "Jacobi scaling" => (; shifted..., kkt_scaler = MadNLP.JacobiScaler()),
         "watchdog at every line search" => (; condensed..., watchdog_shortened_iter_trigger = 0),
         "Gauss-Newton rescue" => (; condensed..., feasibility_fallback_method = :gauss_newton),
@@ -223,7 +236,7 @@ end
         map(gpu_model, MadNLPTests.maratos_models()),
     )
     @testset "$(nameof(preset)) $extra" for (preset, extra) in
-        ((MadNLP.ShiftedPreset, (;)), (MadNLP.CondensedPreset, (;)))
+        ((MadNLP.ShiftedPreset, (;)), (MadNLP.ShiftedPreset, (; krylov_flexible = false)), (MadNLP.CondensedPreset, (;)))
         solve(models) = madnlp(collect(models); preset, print_level = MadNLP.ERROR, cudss_deterministic = true, extra...)
         alone = map(solve, batches)
         together = map(fetch, map(models -> Threads.@spawn([solve(models) for _ in 1:3]), batches))
