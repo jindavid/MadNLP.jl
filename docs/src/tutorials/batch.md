@@ -1,0 +1,97 @@
+# Solving a batch of models
+
+```@meta
+CurrentModule = MadNLP
+```
+```@setup batch
+using NLPModels
+using MadNLP
+include("hs15.jl")
+
+```
+
+MadNLP can solve several models of one structure together, as one batch. The models must have:
+- the same numbers of variables and constraints;
+- the same sparsity patterns of the Jacobian and of the Hessian;
+- the same sense of optimization;
+- the same variables and constraints with finite lower and upper bounds, the same fixed variables and
+  the same equality constraints.
+The starting points, the values of the bounds and the values of the functions may differ. The
+instances of a parameterized model are such a batch.
+
+## Solving a vector of models
+
+We use the parameterized version of HS15 of the [warm-start tutorial](warmstart.md), whose
+objective is ``p_1 (x_2 - x_1^2)^2 + (p_2 - x_1)^2``, with four values of ``p_1``:
+```@example batch
+p1 = [100.0, 30.0, 10.0, 1.0]
+models = map(p1) do p
+    nlp = HS15Model()
+    nlp.params[1] = p
+    nlp
+end
+results = madnlp(models)
+nothing
+```
+`madnlp` returns a vector of [`MadNLPExecutionStats`](@ref), the result of each model:
+```@example batch
+[(r.status, r.iter, r.objective) for r in results]
+```
+On the CPU, the result of each model is the one that `madnlp` returns for that model alone.
+
+The models share the options of the solve. A batch takes any of the presets `AugmentedPreset`,
+`ShiftedPreset` and `CondensedPreset`. It needs a sparse KKT system (`SparseKKTSystem`,
+`SparseCondensedKKTSystem`, `SparseUnreducedKKTSystem` or `ScaledSparseKKTSystem`) and the exact
+Hessian; `madnlp` throws an `ArgumentError` for other options.
+
+## How a batch runs
+
+The instances run their iterations together. Each sweep of the solve takes every instance one
+iteration further, in its own phase (regular, or restoration), until the instance ends.
+
+Two kinds of long work are divided, so that the other instances do not wait for them:
+- In the regular phase, the refinement of the Newton step of a few instances may need more runs of
+  GMRES, or fail and need another factorization. If they are fewer than a quarter of the instances in
+  this phase (never with four or fewer), their refinement goes on in the next sweep, and their
+  iteration takes several sweeps.
+- The feasibility rescue of an instance, which follows a failed phase, can take thousands of
+  iterations. It advances by a few trial points per sweep. (An iteration with
+  `feasibility_fallback_method = :gauss_newton` is not divided.)
+The other repeated steps of an iteration run within the sweep: the factorizations after a wrong
+inertia, the trial steps and second-order corrections of the line search, and the refinements in
+the restoration phases.
+
+An instance that fails, by an invalid number at its first point or by an exception of its model or
+of its linear solver, ends with its status, and the others run on.
+
+At the print level `INFO`, the log has a line per sweep: the numbers of instances in the regular phase,
+in a restoration phase and finished, and the largest primal and dual infeasibility of those in the
+regular phase. The level `DEBUG` adds the iteration line of each instance, after its number. The
+summary has a line per instance.
+
+A batch of several instances runs on the CPU only; on a GPU, `madnlp` throws an `ArgumentError`.
+
+## Using the solver of a batch
+
+[`MadNLPSolver`](@ref) takes a batch as it takes one model, and [`solve!`](@ref) returns the vector of
+results. [`instance`](@ref)`(solver, b)` gives instance `b`, with the fields and the getters of the
+solver of one model:
+```@example batch
+solver = MadNLPSolver(models; print_level = MadNLP.ERROR)
+results = MadNLP.solve!(solver)
+MadNLP.get_obj_val(MadNLP.instance(solver, 2))
+```
+
+The solver calls the option `intermediate_callback` for each instance in turn, at each of its
+iterations, with this instance; [`instance_index`](@ref) gives its number. If the callback returns
+`false`, the instance ends with the status `USER_REQUESTED_STOP`, and the others run on. The time limit
+`max_wall_time` counts from the start of the batch: when it is reached, all instances still running end.
+The other limits, such as `max_iter`, hold for each instance.
+```@example batch
+struct StopInstance <: MadNLP.AbstractUserCallback
+    b::Int # the instance to stop, after three iterations
+end
+(cb::StopInstance)(s, mode) = MadNLP.instance_index(s) != cb.b || MadNLP.get_cnt(s).k < 3
+results = madnlp(models; intermediate_callback = StopInstance(2), print_level = MadNLP.ERROR)
+[r.status for r in results]
+```
