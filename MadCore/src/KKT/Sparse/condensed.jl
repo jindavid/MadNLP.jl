@@ -167,7 +167,7 @@ function create_kkt_system(
     aug_com, dptr, hptr, jptr = build_condensed_aug_symbolic(hess_com, jt_csc)
 
     # tell the linear solver the saddle-point partition before it analyzes
-    _linear_solver = kkt_linear_solver(linear_solver, aug_com, n; opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering)
+    _linear_solver = kkt_linear_solver(linear_solver, aug_com, n; together = true, opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering)
     ext = get_sparse_condensed_ext(VT, hess_com, jptr, jt_csc_map, hess_csc_map)
     eq_shift() = EqualityShift{T}(;
         base = equality_shift, retry = equality_shift_retry, factor = equality_shift_retry_factor,

@@ -3,7 +3,7 @@
     AbstractKKTSystem{T, VT, MT, QN<:AbstractHessian{T}}
 
 Abstract type for KKT system, with vectors of type `VT` and matrices of type `MT`. For a batch of
-several instances, these are a `BatchMatrix` and a `BatchCSC`, which is not an `AbstractMatrix`.
+several instances, these are a `BatchMatrix` and a [`BatchCSC`](@ref), which is not an `AbstractMatrix`.
 """
 abstract type AbstractKKTSystem{T, VT, MT, QN <: AbstractHessian{T}} end
 
@@ -332,11 +332,13 @@ end
 column(kkt::SparseBatchKKTSystem, b) = kkt.cols === nothing ? kkt : kkt.cols[b]
 nbatch(kkt::SparseBatchKKTSystem) = kkt.cols === nothing ? 1 : length(kkt.cols)
 
-# The linear solver of a KKT system for its matrix `A`. In a batch, each instance has one.
-kkt_linear_solver(linear_solver, A, n_primal; options...) =
+# The linear solver of a KKT system for its matrix `A`. In a batch, each instance has one, or all have
+# one if the KKT system solves them `together` and the linear solver factorizes batches.
+kkt_linear_solver(linear_solver, A, n_primal; together = false, options...) =
     LinearSolverBarrier(create_kkt_linear_solver(linear_solver, A, n_primal; options...))
-function kkt_linear_solver(linear_solver, A::BatchCSC, n_primal; options...)
-    solver(A) = create_kkt_linear_solver(linear_solver, A, n_primal; options...)
+function kkt_linear_solver(linear_solver, A::BatchCSC, n_primal; opt, together = false, options...)
+    solver(A) = create_kkt_linear_solver(linear_solver, A, n_primal; opt, options...)
+    together && factorizes_batches(linear_solver, opt) && return BatchLinearSolver(solver(A))
     return BatchLinearSolver([LinearSolverBarrier(solver(column(A, b))) for b in 1:nbatch(A)])
 end
 
@@ -353,6 +355,7 @@ kernel_rows(like, ind_lb, ind_ub, hess, jac) = nothing
 function solve_kkt!(kkt::AbstractKKTSystem, w::AbstractKKTVector, M)
     nbatch(w) == 1 && return (foreach_column(solve_kkt!, M, kkt, w); w)
     ls = kkt.linear_solver
+    ls.together === nothing || return solve_kkt_together!(kkt, w, M)
     foreach(b -> keep_error!(() -> solve_kkt!(column(kkt, b), column(w, b)), ls, b), M)
     return w
 end
@@ -370,3 +373,23 @@ finish_aug_solve!(kkt::AbstractKKTSystem, w::AbstractKKTVector, M) = foreach_col
 set_aug_diagonal!(kkt::AbstractKKTSystem, M) = foreach_column(set_aug_diagonal!, M, kkt)
 set_aug_diagonal!(kkt::AbstractKKTSystem, reg, du, x_lr, xl_r, x_ur, xu_r, zl_r, zu_r, M) =
     foreach_column(set_aug_diagonal!, M, kkt, reg, du, x_lr, xl_r, x_ur, xu_r, zl_r, zu_r)
+
+"""
+    solve_kkt_together!(kkt, w, M)
+
+Solve the KKT systems of the batch `kkt` with the linear solver of all instances: reduce the
+right-hand sides, solve the linear systems together, and complete the solutions. The result of
+an instance whose solve fails (its `member_error`) is not a solution.
+"""
+function solve_kkt_together!(kkt::AbstractReducedKKTSystem, w::AbstractKKTVector, M)
+    reduce_rhs!(kkt, w, M)
+    solve!(kkt.linear_solver, _rows(full(w), 1:size(primal_dual(w), 1)), M)
+    finish_aug_solve!(kkt, w, M)
+    return w
+end
+function solve_kkt_together!(kkt::SparseCondensedKKTSystem, w::AbstractKKTVector, M)
+    condense_rhs!(kkt, w, M)
+    solve!(kkt.linear_solver, _rows(full(w), 1:size(kkt.hess_com, 1)), M)
+    expand_solution!(kkt, w, M)
+    return w
+end

@@ -447,6 +447,47 @@ function masked_log(models; options...)
     return [replace(line, r"\d+\.\d+(e[-+]\d+)?" => m -> replace(m, r"\d" => "#")) for line in readlines(path)[2:end]]
 end
 
+# A linear solver of all instances, as a package may bring it (`factorizes_batches`), with public names
+# only: here an LDLᵀ factorization of each matrix behind the methods of the interface, which are counted.
+struct TogetherSolver{T} <: MadNLP.AbstractLinearSolver{T}
+    A::MadNLP.BatchCSC{T}
+    matrices::Vector{SparseArrays.SparseMatrixCSC{T, Int32}} # the matrix of each instance, with a copy of its values
+    members::Vector{MadNLP.AbstractLinearSolver{T}}
+    calls::Vector{Tuple{Symbol, Int}} # the instances of each factorization and of each solve
+end
+MadNLP.default_options(::Type{TogetherSolver}) = MadNLP.default_options(LDLSolver)
+MadNLP.input_type(::Type{TogetherSolver}) = :csc
+MadNLP.is_supported(::Type{TogetherSolver}, ::Type{Float64}) = true
+MadNLP.factorizes_batches(::Type{TogetherSolver}, opt) = true
+function MadNLP.create_linear_solver(::Type{TogetherSolver}, A::MadNLP.BatchCSC{T}; kwargs...) where {T}
+    matrices = [
+        SparseArrays.SparseMatrixCSC{T, Int32}(size(A)..., SparseArrays.getcolptr(A), SparseArrays.rowvals(A), zeros(T, SparseArrays.nnz(A)))
+            for _ in 1:MadNLP.nbatch(A)
+    ]
+    return TogetherSolver{T}(A, matrices, [MadNLP.create_linear_solver(LDLSolver, matrix; kwargs...) for matrix in matrices], Tuple{Symbol, Int}[])
+end
+MadNLP.nbatch(ls::TogetherSolver) = length(ls.members)
+function MadNLP.factorize!(ls::TogetherSolver, M)
+    push!(ls.calls, (:factorize, length(M)))
+    for b in M
+        copyto!(SparseArrays.nonzeros(ls.matrices[b]), view(SparseArrays.nonzeros(ls.A), :, b))
+        MadNLP.factorize!(ls.members[b])
+    end
+    return ls
+end
+function MadNLP.solve!(ls::TogetherSolver, X, M)
+    push!(ls.calls, (:solve, length(M)))
+    for b in M
+        X[:, b] = MadNLP.solve_linear_system!(ls.members[b], X[:, b])
+    end
+    return X
+end
+MadNLP.is_factorized(ls::TogetherSolver, b) = MadNLP.is_factorized(ls.members[b])
+MadNLP.inertia(ls::TogetherSolver, b) = MadNLP.inertia(ls.members[b])
+MadNLP.improve!(::TogetherSolver, b) = false
+MadNLP.is_inertia(ls::TogetherSolver) = MadNLP.is_inertia(ls.members[1])
+MadNLP.introduce(::TogetherSolver) = "LDL, all instances together"
+
 @testset "The interface for batches" begin
     models = MadNLPTests.disk_models()[1:3]
     singles = [madnlp(model; print_level = MadNLP.ERROR) for model in models]
@@ -461,6 +502,29 @@ end
         @test all(same_stats.(MadNLP.solve!(solver), results))
         @test MadNLP.get_obj_val(MadNLP.instance(solver, n)) == MadNLP.instance(solver, n).obj_val == solver.obj_val[n]
     end
+    @testset "a linear solver of all instances, $options" for options in (
+            (;), (; primal_shift = 1.0e-9, dual_shift = 1.0e-9), (; preset = MadNLP.ShiftedPreset),
+            ((; kkt_scaler) for kkt_scaler in (MadNLP.JacobiScaler(), MadNLP.MaxNormScaler(), MadNLP.RuizScaler()))...,
+        )
+        # each instance as with a linear solver of its own, bit for bit
+        options = (; print_level = MadNLP.ERROR, kkt_system = MadNLP.SparseKKTSystem, options...)
+        nonconvex = [nonconvex_model(x0) for x0 in ([0.5, 0.5], [-1.0, 0.3], [1.2, -0.4])]
+        solver = MadNLPSolver(nonconvex; linear_solver = TogetherSolver, options...)
+        results = MadNLP.solve!(solver)
+        @test all(r -> r.status == MadNLP.SOLVE_SUCCEEDED, results)
+        @test all(same_stats.(results, madnlp(nonconvex; linear_solver = LDLSolver, options...)))
+        ls = solver.kkt.linear_solver.together
+        ls = ls isa TogetherSolver ? ls : ls.inner # (behind the scaling and the shifts)
+        @test ls isa TogetherSolver && maximum(last, ls.calls) == 3
+        # the factorizations of an inertia correction follow one another, the retries for fewer
+        # instances, and then one solve serves all instances of the correction
+        names = first.(ls.calls)
+        starts = filter(k -> names[k] == :factorize && (k == 1 || names[k - 1] == :solve), eachindex(names))
+        solves = [findnext(==(:solve), names, k) for k in starts]
+        @test any(solves .> starts .+ 1)
+        @test last.(ls.calls[solves]) == last.(ls.calls[starts])
+    end
+
     @testset "options and models that a batch does not take" begin
         @test_throws ArgumentError madnlp(models; kkt_system = MadNLP.DenseKKTSystem, linear_solver = MadNLP.LapackCPUSolver, print_level = MadNLP.ERROR)
         @test_throws ArgumentError madnlp(models; hessian_approximation = MadNLP.CompactLBFGS, print_level = MadNLP.ERROR)

@@ -145,7 +145,8 @@ end
     BatchCSC(A, nzval)
 
 The sparse matrices of the instances of a batch, of one sparsity pattern: that of the CSC matrix
-`A`, with the values of instance `b` in column `b` of the matrix `nzval` (`nonzeros`).
+`A`, with the values of instance `b` in column `b` of the matrix `nzval` (`nonzeros`). A linear
+solver that factorizes the matrices of a batch together is built on it.
 """
 struct BatchCSC{T, MT <: AbstractSparseMatrix{T}, VM <: AbstractMatrix{T}}
     pattern::MT
@@ -154,6 +155,7 @@ end
 Base.size(A::BatchCSC) = size(A.pattern)
 Base.size(A::BatchCSC, i) = size(A.pattern, i)
 Base.eltype(::BatchCSC{T}) where {T} = T
+Base.copy(A::BatchCSC) = BatchCSC(A.pattern, copy(A.nzval))
 SparseArrays.nnz(A::BatchCSC) = nnz(A.pattern)
 SparseArrays.nonzeros(A::BatchCSC) = A.nzval
 SparseArrays.getcolptr(A::BatchCSC) = getcolptr(A.pattern)
@@ -161,6 +163,7 @@ SparseArrays.rowvals(A::BatchCSC) = rowvals(A.pattern)
 nbatch(A::BatchCSC) = size(A.nzval, 2)
 # `B` matrices with the pattern of `A`, of zeros
 BatchCSC(A::AbstractSparseMatrix, B::Integer) = BatchCSC(A, fill!(similar(nonzeros(A), nnz(A), B), zero(eltype(A))))
+device_array(A::BatchCSC, v::Vector) = device_array(A.pattern, v)
 column(A::BatchCSC, b) = _get_sparse_csc(size(A), getcolptr(A), rowvals(A), _column_object(A.nzval, b))
 
 # The matrices of a batch from their values in the columns of the COO matrix

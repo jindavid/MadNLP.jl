@@ -97,7 +97,12 @@ with
 """
 function inertia end
 
+"""
+    improve!(::AbstractLinearSolver)::Bool
 
+Improve the factorization after a refined solve with it has failed. Return whether it changed: the
+solve is then tried again.
+"""
 function improve! end
 
 """
@@ -213,6 +218,7 @@ function factorize!(ls::AbstractLinearSolver, M)
     end
     return ls
 end
+is_factorized(ls::AbstractLinearSolver, b) = is_factorized(column(ls, b))
 inertia(ls::AbstractLinearSolver, b) = inertia(column(ls, b))
 improve!(ls::AbstractLinearSolver, b) = improve!(column(ls, b))
 member_error(::AbstractLinearSolver, b) = nothing
@@ -222,17 +228,40 @@ forget_errors!(::AbstractLinearSolver) = nothing
     BatchLinearSolver{T} <: AbstractLinearSolver{T}
 
 The linear solver of a batch of several instances. Each instance has a linear solver of its own,
-`column(ls, b)`.
+`column(ls, b)`, or all have one, `ls.together`, that factorizes and solves their matrices in one
+call ([`factorizes_batches`](@ref)); the members are then barriers of that solver, with the counters
+of their instances.
 
 An exception of a linear solver ends only the instances of its call: `member_error(ls, b)` is that
 of the last factorization or solve of instance `b`, or `nothing`.
 """
 struct BatchLinearSolver{T} <: AbstractLinearSolver{T}
     members::Vector{LinearSolverBarrier{T}}
+    together::Union{Nothing, AbstractLinearSolver{T}}
     errors::Vector{Any}
 end
-BatchLinearSolver(members::Vector{LinearSolverBarrier{T}}) where {T} =
-    BatchLinearSolver{T}(members, Vector{Any}(nothing, length(members)))
+BatchLinearSolver(members::Vector{LinearSolverBarrier{T}}, together = nothing) where {T} =
+    BatchLinearSolver{T}(members, together, Vector{Any}(nothing, length(members)))
+BatchLinearSolver(ls::AbstractLinearSolver) = BatchLinearSolver([LinearSolverBarrier(ls) for _ in 1:nbatch(ls)], ls)
+
+"""
+    factorizes_batches(linear_solver::Type, opt)
+
+Whether the linear solver `linear_solver` with the options `opt` factorizes the matrices of the
+instances of a batch together. By default (`false`), each instance has a linear solver of its own.
+A linear solver for which it is `true` implements, besides the methods for one matrix:
+
+- `create_linear_solver(linear_solver, A::BatchCSC; opt, logger)`, the solver `ls` of the matrices
+  of the instances ([`BatchCSC`](@ref)), whose values a factorization reads in `nonzeros(A)`, and
+  its number of instances `nbatch(ls)`;
+- `factorize!(ls, M)`, for the instances `b` in `M`, and `solve!(ls, X, M)`, which overwrites the
+  columns `b` of the matrix `X` with the solutions of their systems; the factors and the columns of
+  the other instances do not change;
+- `is_factorized(ls, b)`, `inertia(ls, b)` and `improve!(ls, b)`, for instance `b`;
+- `introduce(ls)` and `is_inertia(ls)`, and if it runs asynchronously `is_async(ls)`;
+- optionally [`solve_scaled!`](@ref).
+"""
+factorizes_batches(linear_solver, opt) = false
 
 nbatch(ls::BatchLinearSolver) = length(ls.members)
 column(ls::BatchLinearSolver, b) = ls.members[b]
@@ -252,9 +281,26 @@ function keep_error!(f, ls::BatchLinearSolver, M)
 end
 function factorize!(ls::BatchLinearSolver, M)
     foreach(b -> ls.errors[b] = nothing, M)
-    foreach(b -> keep_error!(() -> factorize!(ls.members[b]), ls, b), M)
+    if ls.together === nothing
+        foreach(b -> keep_error!(() -> factorize!(ls.members[b]), ls, b), M)
+    else
+        keep_error!(() -> Base.invokelatest(factorize!, ls.together, M), ls, M)
+    end
     return ls
 end
+# with the linear solver of all instances
+function solve!(ls::BatchLinearSolver, X, M)
+    for b in M
+        cnt = getfield(ls.members[b], :counters)[]
+        cnt === nothing || (cnt.triangular_solve_cnt += 1)
+    end
+    keep_error!(() -> Base.invokelatest(solve!, ls.together, X, M), ls, M)
+    return X
+end
+_of_instance(f, ls::BatchLinearSolver, b) = ls.together === nothing ? f(ls.members[b]) : Base.invokelatest(f, ls.together, b)
+is_factorized(ls::BatchLinearSolver, b) = _of_instance(is_factorized, ls, b)::Bool
+inertia(ls::BatchLinearSolver, b) = _of_instance(inertia, ls, b)
+improve!(ls::BatchLinearSolver, b) = _of_instance(improve!, ls, b)::Bool
 introduce(ls::BatchLinearSolver) = introduce(first(ls.members))
 is_inertia(ls::BatchLinearSolver) = is_inertia(first(ls.members))
 is_async(ls::BatchLinearSolver) = is_async(first(ls.members))

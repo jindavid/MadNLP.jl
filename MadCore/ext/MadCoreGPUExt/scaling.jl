@@ -81,3 +81,23 @@ function MadCore.scaling_sweep!(dnew::AbstractGPUVector, d, colptr, rowval, absn
     )
     return dnew
 end
+
+# The sweep of the matrices of the instances `M` of a batch: a work item for each column of each matrix.
+# (Also for a long column: its work item takes longer than the others, and the sweep as long as this one.)
+function MadCore.scaling_sweep!(dnew::AbstractGPUMatrix, d, colptr, rowval, absnz, long_cols, M)
+    (isempty(dnew) || isempty(M)) && return dnew
+    _batch_scaling_sweep_kernel!(get_backend(dnew))(dnew, d, colptr, rowval, absnz, device_columns(M, dnew); ndrange = (size(dnew, 1), length(M)))
+    return dnew
+end
+
+@kernel function _batch_scaling_sweep_kernel!(dnew, @Const(d), @Const(colptr), @Const(rowval), @Const(absnz), @Const(columns))
+    j, c = @index(Global, NTuple)
+    b = @inbounds columns[c]
+    r = zero(eltype(d))
+    @inbounds for k in colptr[j]:(colptr[j + 1] - 1)
+        r = max(r, absnz[k, b] * d[rowval[k], b])
+    end
+    @inbounds dj = d[j, b]
+    r *= dj
+    @inbounds dnew[j, b] = r > 0 ? dj / sqrt(r) : dj
+end

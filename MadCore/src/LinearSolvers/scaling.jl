@@ -76,11 +76,13 @@ function ScaledShiftedSolver(
     S = sparse(vcat(rows, cols[off]), vcat(cols, rows[off]), vcat(1:length(rows), findall(off)), n, n)
     Ti = eltype(rowvals(A))
     dv(v) = device_array(A, v)
+    # for the matrices of a batch, a column per instance
+    di(v) = _per_instance(A, dv(v))
     fac = copy(A)
     inner = _create_ordered_solver(linear_solver, fac, kkt_ordering; opt, logger)
     return ScaledShiftedSolver(
         A, fac, inner, kkt_scaler, T(primal_shift), T(dual_shift), n_primal,
-        dv(ones(T, n)), dv(ones(T, n)), dv(zeros(T, nnz(S))), dv(Ti.(nonzeros(S))), dv(Ti.(S.colptr)),
+        di(ones(T, n)), di(ones(T, n)), di(zeros(T, nnz(S))), dv(Ti.(nonzeros(S))), dv(Ti.(S.colptr)),
         dv(Ti.(S.rowval)), dv(Ti.(findall(>(SCALING_LONG_COLUMN), diff(S.colptr)))), dv(Ti.(rows)), dv(Ti.(cols)), dv(Ti.(adiag)), logger,
     )
 end
@@ -102,31 +104,48 @@ function scaling_sweep!(dnew::Vector, d, colptr, rowval, absnz, long_cols)
     end
     return dnew
 end
+scaling_sweep!(dnew::AbstractVector, d, colptr, rowval, absnz, long_cols, mask) = scaling_sweep!(dnew, d, colptr, rowval, absnz, long_cols)
+# The sweep of the matrices of the instances `mask` of a batch, a column per instance
+function scaling_sweep!(dnew::Matrix, d, colptr, rowval, absnz, long_cols, mask)
+    for b in mask
+        scaling_sweep!(_column_object(dnew, b), _column_object(d, b), colptr, rowval, _column_object(absnz, b), long_cols)
+    end
+    return dnew
+end
 
-function update_scaling!(M::ScaledShiftedSolver{T}, ::JacobiScaler) where {T}
-    a = view(nonzeros(M.A), M.adiag)
-    M.d .= ifelse.(a .== 0, one(T), one(T) ./ sqrt.(abs.(a)))
+# The scaling of the matrices of the instances `mask`
+function update_scaling!(M::ScaledShiftedSolver{T}, ::JacobiScaler, mask) where {T}
+    a = _rows(nonzeros(M.A), M.adiag)
+    @masked mask M.d .= ifelse.(a .== 0, one(T), one(T) ./ sqrt.(abs.(a)))
     return
 end
 
-function update_scaling!(M::ScaledShiftedSolver{T}, scaler::AbstractScaler) where {T}
-    fill!(M.d, one(T))
+function update_scaling!(M::ScaledShiftedSolver{T}, scaler::AbstractScaler, mask) where {T}
+    @masked mask M.d .= one(T)
     sweeps = scaler_sweeps(scaler)
     sweeps > 0 || return
-    M.absnz .= abs.(view(nonzeros(M.A), M.fmap))
+    @masked mask M.absnz .= abs.(_rows(nonzeros(M.A), M.fmap))
+    d, dnew = M.d, M.dnew
     for _ in 1:sweeps
-        scaling_sweep!(M.dnew, M.d, M.fcolptr, M.frow, M.absnz, M.long_cols)
-        M.d, M.dnew = M.dnew, M.d
+        scaling_sweep!(dnew, d, M.fcolptr, M.frow, M.absnz, M.long_cols, mask)
+        d, dnew = dnew, d
     end
+    isodd(sweeps) && @masked mask M.d .= M.dnew
     return
 end
 
-function factorize!(M::ScaledShiftedSolver{T}) where {T}
-    update_scaling!(M, M.scaler)
-    nonzeros(M.fac) .= nonzeros(M.A) .* view(M.d, M.arow) .* view(M.d, M.acol)
+# The scaled and shifted matrices `fac` of the instances `mask`, from `A` and the new scaling.
+function scale_and_shift!(M::ScaledShiftedSolver, mask = allcolumns(M))
+    update_scaling!(M, M.scaler, mask)
+    @masked mask nonzeros(M.fac) .= nonzeros(M.A) .* _rows(M.d, M.arow) .* _rows(M.d, M.acol)
     np = M.n_primal
-    iszero(M.primal_shift) || (view(nonzeros(M.fac), view(M.adiag, 1:np)) .+= M.primal_shift)
-    iszero(M.dual_shift) || (view(nonzeros(M.fac), view(M.adiag, (np + 1):length(M.adiag))) .-= M.dual_shift)
+    iszero(M.primal_shift) || @masked mask _rows(nonzeros(M.fac), view(M.adiag, 1:np)) .+= M.primal_shift
+    iszero(M.dual_shift) || @masked mask _rows(nonzeros(M.fac), view(M.adiag, (np + 1):length(M.adiag))) .-= M.dual_shift
+    return
+end
+
+function factorize!(M::ScaledShiftedSolver)
+    scale_and_shift!(M)
     factorize!(M.inner)
     return M
 end
@@ -138,6 +157,38 @@ function solve_linear_system!(M::ScaledShiftedSolver, b::AbstractVector)
     b .*= M.d
     return b
 end
+
+#=
+    The matrices of a batch (`A` a `BatchCSC`), with the scaling of each instance in a column of
+    `d`; the batch solver `inner` factorizes the scaled and shifted matrices `fac`.
+=#
+_per_instance(A, v) = v
+_per_instance(A::BatchCSC, v) = repeat(v, 1, nbatch(A))
+
+nbatch(M::ScaledShiftedSolver) = nbatch(M.A)
+function factorize!(M::ScaledShiftedSolver{T, <:BatchCSC}, mask) where {T}
+    scale_and_shift!(M, mask)
+    factorize!(M.inner, mask)
+    return M
+end
+solve!(M::ScaledShiftedSolver{T, <:BatchCSC}, X::AbstractMatrix, mask) where {T} = solve_scaled!(M.inner, X, mask, M.d)
+
+"""
+    solve_scaled!(ls, X, M, d)
+
+The solve of a batch linear solver between two scalings: for `b` in `M`, column `b` of `X` becomes
+`d[:, b] .* (A_b \\ (d[:, b] .* X[:, b]))`. By default, `solve!(ls, X, M)` between two broadcasts. A
+linear solver may have a method that scales the columns as it copies them.
+"""
+function solve_scaled!(ls, X, M, d)
+    @masked M X .*= d
+    solve!(ls, X, M)
+    @masked M X .*= d
+    return X
+end
+inertia(M::ScaledShiftedSolver{T, <:BatchCSC}, b) where {T} = inertia(M.inner, b)
+is_factorized(M::ScaledShiftedSolver{T, <:BatchCSC}, b) where {T} = is_factorized(M.inner, b)
+improve!(M::ScaledShiftedSolver{T, <:BatchCSC}, b) where {T} = improve!(M.inner, b)
 
 is_inertia(M::ScaledShiftedSolver) = is_inertia(M.inner)
 inertia(M::ScaledShiftedSolver) = inertia(M.inner)

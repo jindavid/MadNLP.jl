@@ -16,6 +16,8 @@ solve_linear_system!
 is_factorized
 is_inertia
 inertia
+improve!
+is_async
 ```
 
 A new linear solver also implements [`create_linear_solver`](@ref), `default_options`,
@@ -46,6 +48,20 @@ Ma86Solver
 Ma97Solver
 PardisoMKLSolver
 PanuaPardisoSolver
+```
+
+## Linear solvers of a batch
+In a [batch of models](../tutorials/batch.md), each instance has a linear solver of its own, unless the
+linear solver factorizes the matrices of all instances in one call. A
+package may bring such a solver: it implements the methods listed by `factorizes_batches`. Their
+argument `M` is the set of instances to factorize or to solve: a loop over it gives their numbers, and
+`MadCore.@masked` assigns their columns.
+
+```@docs
+factorizes_batches
+BatchCSC
+solve_scaled!
+MadCore.@masked
 ```
 
 ## Dense linear solvers

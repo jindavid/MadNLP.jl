@@ -50,6 +50,7 @@ function _sparse_augmented_data(
     dual_shift=0.0,
         kkt_ordering::AbstractOrdering = DefaultOrdering(),
         batch_size = nothing,
+        together = false,
 ) where {T,VT}
 
     n_slack = length(cb.ind_ineq)
@@ -135,7 +136,7 @@ function _sparse_augmented_data(
     # tell the linear solver the saddle-point partition before it analyzes
     _linear_solver = kkt_linear_solver(
         linear_solver,
-        aug_com, n_tot; opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering
+        aug_com, n_tot; together, opt = opt_linear_solver, kkt_scaler, primal_shift, dual_shift, kkt_ordering
     )
 
     return (;
@@ -151,7 +152,7 @@ end
 
 # Build KKT system directly from SparseCallback
 function create_kkt_system(::Type{SparseKKTSystem}, cb::SparseCallback, linear_solver::Type; batch_size = nothing, kwargs...)
-    d = _sparse_augmented_data(cb, linear_solver; batch_size, kwargs...)
+    d = _sparse_augmented_data(cb, linear_solver; batch_size, together = true, kwargs...)
     return kkt_system(
         SparseKKTSystem, batch_size,
         d.hess, d.jac_callback, d.jac, d.quasi_newton, d.reg, d.pr_diag, d.du_diag,
