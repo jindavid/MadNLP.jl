@@ -119,7 +119,7 @@ function initialize_dual(solver::AbstractMadNLPSolver{T}, ::Type{DualInitializeL
 end
 
 function reinitialize!(solver::AbstractMadNLPSolver{T}) where T
-    variable(get_x(solver)) .= get_x0(get_nlp(solver))
+    variable(get_x(solver)) .= get_x0(get_cb(solver))
 
     set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))

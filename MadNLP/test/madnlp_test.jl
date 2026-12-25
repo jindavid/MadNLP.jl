@@ -289,6 +289,18 @@ end
     @test solver.status == MadNLP.SOLVE_SUCCEEDED
 end
 
+@testset "A second solve with fixed variables" begin
+    # SparseCallback takes the fixed variables out of the problem that the solver sees
+    nlp = MadNLPTests.DenseDummyQP(zeros(10); m = 5, fixed_variables = [1, 2])
+    solver = MadNLPSolver(nlp; callback = MadNLP.SparseCallback, print_level = MadNLP.ERROR)
+    first_solve = MadNLP.solve!(solver)
+    x, objective = copy(first_solve.solution), first_solve.objective
+    second_solve = MadNLP.solve!(solver)
+    @test first_solve.status == second_solve.status == MadNLP.SOLVE_SUCCEEDED
+    @test second_solve.objective ≈ objective atol = 1.0e-6
+    @test second_solve.solution ≈ x atol = 1.0e-6
+end
+
 
 @testset "NLS problem" begin
     nlp = MadNLPTests.NLSModel()
