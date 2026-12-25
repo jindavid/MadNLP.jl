@@ -54,9 +54,9 @@ end
 # State of the watchdog line search: the reference iterate and search direction it rolls back
 # to, the reference values of the acceptance tests, and the step counters.
 mutable struct WatchdogState{T, VT}
-    in_watchdog::Bool
-    shortened_iter::Int
-    trial_iter::Int
+    in_watchdog::BatchVector{Bool}
+    shortened_iter::BatchVector{Int}
+    trial_iter::BatchVector{Int}
     x_ref::VT
     y_ref::VT
     zl_ref::VT
@@ -64,13 +64,13 @@ mutable struct WatchdogState{T, VT}
     xl_ref::VT
     xu_ref::VT
     c_ref::VT
-    obj_val_ref::T
-    theta_ref::T
-    varphi_ref::T
-    varphi_d_ref::T
+    obj_val_ref::BatchVector{T}
+    theta_ref::BatchVector{T}
+    varphi_ref::BatchVector{T}
+    varphi_d_ref::BatchVector{T}
     # barrier objective and directional derivative at the reference, as a + μ b
-    varphi_ref_affine::Tuple{T, T}
-    varphi_d_ref_affine::Tuple{T, T}
+    varphi_ref_affine::BatchVector{Tuple{T, T}}
+    varphi_d_ref_affine::BatchVector{Tuple{T, T}}
     d_ref::VT
 end
 

@@ -591,6 +591,14 @@ end
     cs[1] = -1.0 - s0[1] - 1.0e-3
     MadNLP.reset_slacks!(solver)
     @test xs == s0
+
+    # a row that is not a number violates no tolerance: the slacks of the other rows move
+    cs[1] = NaN
+    cs[2] = 1.0e-3
+    MadNLP.reset_slacks!(solver)
+    @test xs[1] == s0[1]
+    @test xs[2] ≈ s0[2] + 1.0e-3
+    @test cs[2] == 0
 end
 
 @testset "Barrier decrease after a tiny step" begin
@@ -720,10 +728,10 @@ end
     wd = MadNLP.WatchdogState(solver)
     MadNLP.save_watchdog_iterate!(solver, wd)
     # the reference values follow μ: at the saved μ they are unchanged
-    varphi_ref, varphi_d_ref = wd.varphi_ref, wd.varphi_d_ref
-    MadNLP.update_watchdog_reference!(wd, MadNLP.get_mu(solver))
-    @test wd.varphi_ref ≈ varphi_ref
-    @test wd.varphi_d_ref ≈ varphi_d_ref
+    varphi_ref, varphi_d_ref = wd.varphi_ref[1], wd.varphi_d_ref[1]
+    MadNLP.update_watchdog_reference!(wd, 1, MadNLP.get_mu(solver))
+    @test wd.varphi_ref[1] ≈ varphi_ref
+    @test wd.varphi_d_ref[1] ≈ varphi_d_ref
     x = copy(MadNLP.full(MadNLP.get_x(solver)))
     y = copy(MadNLP.get_y(solver))
     MadNLP.full(MadNLP.get_x(solver)) .+= 1.0

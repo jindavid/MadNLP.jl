@@ -143,12 +143,13 @@ const INSTANCE_FIELDS = (
 const WORK_VALUES = (
     :mu_prev, :mu_avg, :res_primal, :res_dual, :sigma, :phi, :phi_1, # the barrier update
     :del_w_prev, :del_c_prev, # the inertia correction
-    :theta, :varphi, # the tests with the filter
+    :theta, :varphi, :varphi_d, :theta_trial, :varphi_trial, :alpha_max, :alpha_min, # the line search
     :v1, :v2, :v3, :v4, :v5,
 )
 const WORK_FLAGS = (
     :progress, # the barrier update
     :inertia_ok, :solved, :started_dw, :shifting, # the inertia correction
+    :switching, :armijo, :small_search_norm, :unsuccessful, :soc_accepted, # the line search
     :flag,
 )
 work_values(::Type{T}, B) where {T} = (;
@@ -156,6 +157,7 @@ work_values(::Type{T}, B) where {T} = (;
     NamedTuple{WORK_FLAGS}(ntuple(_ -> BatchVector{Bool}(B), Val(length(WORK_FLAGS))))...,
     # the inertia of the last factorization, and the limit of its refinement
     NamedTuple{(:num_pos, :num_zero, :num_neg, :max_iter_factor)}(ntuple(_ -> BatchVector{Int}(B), Val(4)))...,
+    status = BatchVector{Status}(B), # the status of the line search, or with which a phase ends
     golden = BatchVector([GoldenSearch{T}() for _ in 1:B]), # the golden-section search of the barrier update
 )
 
@@ -165,6 +167,7 @@ work_values(::Type{T}, B) where {T} = (;
 const MASKS = (
     :barrier, :monotone, :golden, # the barrier update
     :ic, :ic_round, # the inertia correction
+    :line_search, :soc, :soc_round, :watchdog, # the line search, its second-order correction; the watchdog
     :sub,
 )
 batch_masks(B) = NamedTuple{MASKS}(ntuple(_ -> Mask(B), Val(length(MASKS))))

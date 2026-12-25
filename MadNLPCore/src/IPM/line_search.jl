@@ -6,175 +6,220 @@
 # Moves the slacks of the trial point onto the constraints, if every original row already holds
 # to `slack_reset_tol`. A one-sided row whose g(x) lies inside its bound then has no slack
 # residual, so that θ measures infeasibility and not how far the slack lags g(x).
-function reset_slacks!(solver::AbstractMadNLPSolver{T}) where {T}
+function reset_slacks!(solver::AbstractMadNLPSolver{T}, M = copy!(solver._masks.sub, allcolumns(solver))) where {T}
     tol = get_opt(solver).slack_reset_tol
     xs = slack(get_x_trial(solver))
     xl = slack(get_xl(solver))
     xu = slack(get_xu(solver))
     c = get_c_trial(solver)
-    cs = view(c, get_ind_ineq(solver))
+    cs = _rows(c, get_ind_ineq(solver))
     w = dual(get__w1(solver))
-    ws = view(w, get_ind_ineq(solver))
+    ws = view(w, get_ind_ineq(solver), :)
+    nrm = solver._work.v1
 
     # equality rows
-    w .= c
-    ws .= zero(T)
-    norm(w, Inf) > tol && return
+    @masked M begin
+        w .= c
+        ws .= zero(T)
+    end
+    colmap!(nrm, norm, M, w, Inf)
+    filter!(b -> !(nrm[b] > tol), M)
 
     # inequality rows, at g(x) = c + s
-    ws .= bound_violation.(cs .+ xs, xl, xu)
-    norm(ws, Inf) > tol && return
+    @masked M ws .= bound_violation.(cs .+ xs, xl, xu)
+    colmap!(nrm, norm, M, ws, Inf)
+    filter!(b -> !(nrm[b] > tol), M)
 
-    ws .= ifelse.(((cs .> 0) .& isinf.(xu)) .| ((cs .< 0) .& isinf.(xl)), cs, zero(T))
-    xs .+= ws
-    cs .-= ws
+    @masked M begin
+        ws .= ifelse.(((cs .> 0) .& isinf.(xu)) .| ((cs .< 0) .& isinf.(xl)), cs, zero(T))
+        xs .+= ws
+        cs .-= ws
+    end
     return
 end
 
-function filter_line_search!(solver::AbstractMadNLPSolver{T}) where T
-    theta = get_theta(get_c(solver))
-    varphi= get_varphi(get_obj_val(solver),get_x_lr(solver),get_xl_r(solver),get_xu_r(solver),get_x_ur(solver),get_mu(solver))
-    varphi_d = get_varphi_d(
-        primal(get_f(solver)),
-        primal(get_x(solver)),
-        primal(get_xl(solver)),
-        primal(get_xu(solver)),
-        primal(get_d(solver)),
-        get_mu(solver),
+function filter_line_search!(solver::AbstractMadNLPSolver{T}, L) where {T}
+    w = solver._work
+    opt = get_opt(solver)
+    theta, varphi, varphi_d, alpha_max, search_norm = w.theta, w.varphi, w.varphi_d, w.alpha_max, w.v1
+    colmaps!(
+        L,
+        (theta, get_theta, get_c(solver)),
+        (varphi, get_varphi, solver.obj_val, get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), solver.mu),
+        (varphi_d, get_varphi_d, primal(get_f(solver)), primal(get_x(solver)), primal(get_xl(solver)), primal(get_xu(solver)), primal(get_d(solver)), solver.mu),
+        (alpha_max, get_alpha_max, primal(get_x(solver)), primal(get_xl(solver)), primal(get_xu(solver)), primal(get_d(solver)), solver.tau),
+        (solver.alpha_z, get_alpha_z, get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), solver.tau),
+        (search_norm, get_rel_search_norm, primal(get_x(solver)), primal(get_d(solver))),
     )
-    # During a watchdog, steps are accepted relative to the saved reference, as in Ipopt.
-    if watchdog_active(solver)
-        wd = watchdog_state(solver)
-        theta, varphi, varphi_d = wd.theta_ref, wd.varphi_ref, wd.varphi_d_ref
+    theta_trial, varphi_trial = w.theta_trial, w.varphi_trial
+    for b in L
+        # During a watchdog, steps are accepted relative to the saved reference, as in Ipopt.
+        if watchdog_active(solver, b)
+            wd = watchdog_state(solver)
+            theta[b], varphi[b], varphi_d[b] = wd.theta_ref[b], wd.varphi_ref[b], wd.varphi_d_ref[b]
+        end
+        w.alpha_min[b] = get_alpha_min(
+            theta[b], varphi_d[b], solver.theta_min[b], opt.gamma_theta, opt.gamma_phi,
+            opt.alpha_min_frac, opt.delta, opt.s_theta, opt.s_phi,
+        )
+        solver.icnt[b].l = 1
+        solver.alpha[b] = alpha_max[b]
+        theta_trial[b] = varphi_trial[b] = zero(T)
+        w.small_search_norm[b] = search_norm[b] < 10 * eps(T)
+        w.switching[b] = is_switching(varphi_d[b], solver.alpha[b], opt.s_phi, opt.delta, theta[b], opt.s_theta)
+        w.armijo[b] = false
+        w.unsuccessful[b] = false
     end
 
-    alpha_max = get_alpha_max(
-        primal(get_x(solver)),
-        primal(get_xl(solver)),
-        primal(get_xu(solver)),
-        primal(get_d(solver)),
-        get_tau(solver),
-    )
-    set_alpha_z!(solver, get_alpha_z(get_zl_r(solver),get_zu_r(solver),dual_lb(get_d(solver)),dual_ub(get_d(solver)),get_tau(solver)))
-    alpha_min = get_alpha_min(theta,varphi_d,get_theta_min(solver),get_opt(solver).gamma_theta,get_opt(solver).gamma_phi,
-                                get_opt(solver).alpha_min_frac,get_opt(solver).delta,get_opt(solver).s_theta,get_opt(solver).s_phi)
-    get_cnt(solver).l = 1
-    set_alpha!(solver, alpha_max)
-    varphi_trial= zero(T)
-    theta_trial = zero(T)
-    small_search_norm = get_rel_search_norm(primal(get_x(solver)), primal(get_d(solver))) < 10*eps(T)
-    switching_condition = is_switching(varphi_d,get_alpha(solver),get_opt(solver).s_phi,get_opt(solver).delta,theta,get_opt(solver).s_theta)
-    armijo_condition = false
-    unsuccessful_iterate = false
+    soc = solver._masks.soc
+    while any(L)
 
-    while true
+        foreach_column(copyto!, L, full(get_x_trial(solver)), full(get_x(solver)))
+        foreach_column(axpy!, L, solver.alpha, primal(get_d(solver)), primal(get_x_trial(solver)))
+        eval_f_wrapper!(solver, solver.obj_val_trial, get_x_trial(solver), L)
+        eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver), L)
 
-        copyto!(full(get_x_trial(solver)), full(get_x(solver)))
-        axpy!(get_alpha(solver), primal(get_d(solver)), primal(get_x_trial(solver)))
-        set_obj_val_trial!(solver, eval_f_wrapper(solver, get_x_trial(solver)))
-        eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver))
+        colmaps!(
+            L,
+            (theta_trial, get_theta, get_c_trial(solver)),
+            (varphi_trial, get_varphi, solver.obj_val_trial, get_x_trial_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_trial_ur(solver), solver.mu),
+        )
 
-        theta_trial = get_theta(get_c_trial(solver))
-        varphi_trial= get_varphi(get_obj_val_trial(solver),get_x_trial_lr(solver),get_xl_r(solver),get_xu_r(solver),get_x_trial_ur(solver),get_mu(solver))
-        armijo_condition = is_armijo(varphi_trial,varphi,get_opt(solver).eta_phi,get_alpha(solver),varphi_d)
+        empty!(soc)
+        for b in L
+            cnt = solver.icnt[b]
+            w.armijo[b] = is_armijo(varphi_trial[b], varphi[b], opt.eta_phi, solver.alpha[b], varphi_d[b])
 
-        # A tiny step is accepted and flagged; the barrier update then decreases μ once. During a
-        # watchdog it is not an acceptance relative to the reference.
-        if small_search_norm
-            get_cnt(solver).tiny_step = true
-            watchdog_active(solver) && set_ftype!(solver, "w")
-            break
-        end
-
-        set_ftype!(solver, get_ftype(
-            get_filter(solver),theta,theta_trial,varphi,varphi_trial,switching_condition,armijo_condition,
-            get_theta_min(solver),get_opt(solver).obj_max_inc,get_opt(solver).gamma_theta,get_opt(solver).gamma_phi,
-            has_constraints(solver))
-                   )
-
-        if get_ftype(solver) in ("f","h")
-            @trace(get_logger(solver),"Step accepted with type $(get_ftype(solver))")
-            break
-        end
-
-        # During a watchdog, the full step is taken tentatively (type "w") when it is not accepted.
-        # A full step that cannot be evaluated ends the watchdog: backtracking against the
-        # reference from a tentative point cannot succeed, so _line_search_step! rolls back instead.
-        if watchdog_active(solver) && get_cnt(solver).l == 1
-            if is_valid(get_c_trial(solver)) && isfinite(varphi_trial) && isfinite(theta_trial)
-                set_ftype!(solver, "w")
-                break
-            else
-                return RESTORE
+            # A tiny step is accepted and flagged; the barrier update then decreases μ once. During a
+            # watchdog it is not an acceptance relative to the reference.
+            if w.small_search_norm[b]
+                cnt.tiny_step = true
+                watchdog_active(solver, b) && (solver.ftype[b] = "w")
+                _accept_step!(solver, L, b)
+                continue
             end
-        end
 
-        if get_cnt(solver).l==1 && theta_trial>=theta
-            if second_order_correction(
-                solver,alpha_max,theta,varphi,theta_trial,varphi_d,switching_condition
+            solver.ftype[b] = get_ftype(
+                solver.filter[b], theta[b], theta_trial[b], varphi[b], varphi_trial[b], w.switching[b], w.armijo[b],
+                solver.theta_min[b], opt.obj_max_inc, opt.gamma_theta, opt.gamma_phi,
+                has_constraints(solver)
             )
-                break
-            end
-        end
 
-        unsuccessful_iterate = true
-        set_alpha!(solver, get_alpha(solver)/2)
-        get_cnt(solver).l += 1
-        if get_alpha(solver) < alpha_min
-            @debug(get_logger(solver),
-                    "Cannot find an acceptable step at iteration $(get_cnt(solver).k). Switching to restoration phase.")
-            get_cnt(solver).k+=1
-            return RESTORE
-        else
-            @trace(get_logger(solver),"Step rejected; proceed with the next trial step.")
-            if get_alpha(solver) * norm(primal(get_d(solver))) < eps(T)*10
-                if (get_cnt(solver).restoration_fail_count += 1) >= 4
-                    return get_cnt(solver).acceptable_cnt >0 ?
-                        SOLVED_TO_ACCEPTABLE_LEVEL : SEARCH_DIRECTION_BECOMES_TOO_SMALL
+            if solver.ftype[b] in ("f", "h")
+                @trace(get_logger(solver), "Step accepted with type $(solver.ftype[b])")
+                _accept_step!(solver, L, b)
+                continue
+            end
+
+            # During a watchdog, the full step is taken tentatively (type "w") when it is not accepted.
+            # A full step that cannot be evaluated ends the watchdog: backtracking against the
+            # reference from a tentative point cannot succeed, so _line_search_step! rolls back instead.
+            if watchdog_active(solver, b) && cnt.l == 1
+                if is_valid(column(get_c_trial(solver), b)) && isfinite(varphi_trial[b]) && isfinite(theta_trial[b])
+                    solver.ftype[b] = "w"
+                    _accept_step!(solver, L, b)
                 else
-                    # (experimental) while giving up directly
-                    # we give MadNLP.jl second chance to explore
-                    # some possibility at the current iterate
-
-                    fill!(get_y(solver), zero(T))
-                    fill!(get_zl_r(solver), one(T))
-                    fill!(get_zu_r(solver), one(T))
-                    empty!(get_filter(solver))
-                    push!(get_filter(solver),(get_theta_max(solver),-Inf))
-                    get_cnt(solver).k+=1
-
-                    return REGULAR
+                    _end_line_search!(solver, L, b, RESTORE)
                 end
+                continue
+            end
+
+            cnt.l == 1 && theta_trial[b] >= theta[b] && push!(soc, b)
+        end
+
+        # the second-order correction of the instances whose full step is rejected
+        if any(soc)
+            accepted = second_order_correction(solver, soc, alpha_max, theta, varphi, theta_trial, varphi_d, w.switching)
+            for b in soc
+                accepted[b] && _accept_step!(solver, L, b)
             end
         end
+        _backtrack!(solver, L)
     end
+    return
+end
 
+function _end_line_search!(solver::AbstractMadNLPSolver, L, b, status::Status)
+    solver._work.status[b] = status
+    drop!(L, b)
+    return
+end
+
+function _accept_step!(solver::AbstractMadNLPSolver{T}, L, b) where {T}
+    w = solver._work
+    opt = get_opt(solver)
+    cnt = solver.icnt[b]
     # this implements the heuristics in Section 3.2 of Ipopt paper.
     # Case I is only implemented
-    if unsuccessful_iterate
-        if (get_cnt(solver).unsuccessful_iterate += 1) >= 4
-            if get_theta_max(solver)/10 > theta_trial
+    if w.unsuccessful[b]
+        if (cnt.unsuccessful_iterate += 1) >= 4
+            if solver.theta_max[b] / 10 > w.theta_trial[b]
                 @debug(get_logger(solver), "restarting filter")
-                set_theta_max!(solver, get_theta_max(solver)/10)
-                empty!(get_filter(solver))
-                push!(get_filter(solver),(get_theta_max(solver),-Inf))
+                solver.theta_max[b] = solver.theta_max[b] / 10
+                empty!(solver.filter[b])
+                push!(solver.filter[b], (solver.theta_max[b], -Inf))
             end
-            get_cnt(solver).unsuccessful_iterate = 0
+            cnt.unsuccessful_iterate = 0
         end
     else
-        get_cnt(solver).unsuccessful_iterate = 0
+        cnt.unsuccessful_iterate = 0
     end
 
     # The filter is not augmented by a tentative watchdog step. A step that ends a watchdog
     # augments it as usual, with the switching and Armijo tests taken relative to the reference.
     # (Ipopt's reference-relative Armijo test uses the step length of the first watchdog step;
     # here it uses the current step length.)
-    if (!switching_condition || !armijo_condition) && get_ftype(solver) != "w"
+    if (!w.switching[b] || !w.armijo[b]) && solver.ftype[b] != "w"
         @trace(get_logger(solver),"Augmenting filter.")
-        augment_filter!(get_filter(solver), theta_trial, varphi_trial, get_opt(solver).gamma_theta, get_opt(solver).gamma_phi)
+        augment_filter!(solver.filter[b], w.theta_trial[b], w.varphi_trial[b], opt.gamma_theta, opt.gamma_phi)
     end
+    _end_line_search!(solver, L, b, LINESEARCH_SUCCEEDED)
+    return
+end
 
-    return LINESEARCH_SUCCEEDED
+# The trial steps of the instances of `L` are rejected: half the step, or the end of the line search
+function _backtrack!(solver::AbstractMadNLPSolver{T}, L) where {T}
+    w = solver._work
+    for b in L
+        cnt = solver.icnt[b]
+        w.unsuccessful[b] = true
+        solver.alpha[b] /= 2
+        cnt.l += 1
+        if solver.alpha[b] < w.alpha_min[b]
+            @debug(
+                get_logger(solver),
+                "Cannot find an acceptable step at iteration $(cnt.k). Switching to restoration phase.",
+            )
+            cnt.k += 1
+            _end_line_search!(solver, L, b, RESTORE)
+        end
+    end
+    norm_d = colmap!(w.v1, norm, L, primal(get_d(solver)))
+    for b in L
+        cnt = solver.icnt[b]
+        @trace(get_logger(solver), "Step rejected; proceed with the next trial step.")
+        if solver.alpha[b] * norm_d[b] < eps(T) * 10
+            if (cnt.restoration_fail_count += 1) >= 4
+                _end_line_search!(
+                    solver, L, b, cnt.acceptable_cnt > 0 ? SOLVED_TO_ACCEPTABLE_LEVEL : SEARCH_DIRECTION_BECOMES_TOO_SMALL,
+                )
+            else
+                # (experimental) while giving up directly
+                # we give MadNLP.jl second chance to explore
+                # some possibility at the current iterate
+
+                fill!(column(get_y(solver), b), zero(T))
+                fill!(column(get_zl_r(solver), b), one(T))
+                fill!(column(get_zu_r(solver), b), one(T))
+                empty!(solver.filter[b])
+                push!(solver.filter[b], (solver.theta_max[b], -Inf))
+                cnt.k += 1
+
+                _end_line_search!(solver, L, b, REGULAR)
+            end
+        end
+    end
+    return
 end
 
 #=

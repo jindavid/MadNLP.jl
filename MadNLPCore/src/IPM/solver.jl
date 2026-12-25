@@ -328,7 +328,8 @@ function direction_stage!(solver::AbstractMadNLPSolver)
 end
 
 function step_stage!(solver::AbstractMadNLPSolver)
-    status = @phase_region get_cnt(solver) :line_search_time _line_search_step!(solver)
+    @phase_region get_cnt(solver) :line_search_time _line_search_step!(solver, allcolumns(solver))
+    status = solver._work.status[1]
     status == LINESEARCH_SUCCEEDED || end_regular!(solver, status)
     return
 end
@@ -339,8 +340,8 @@ function update_stage!(solver::AbstractMadNLPSolver)
     eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
 
     # count consecutive shortened steps outside a watchdog
-    if get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && !wd.in_watchdog
-        wd.shortened_iter = get_cnt(solver).l == 1 ? 0 : wd.shortened_iter + 1
+    if get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && !wd.in_watchdog[1]
+        wd.shortened_iter[1] = get_cnt(solver).l == 1 ? 0 : wd.shortened_iter[1] + 1
     end
 
     get_cnt(solver).k += 1
@@ -382,7 +383,7 @@ function _check_convergence!(solver::AbstractMadNLPSolver{T}) where {T}
     # As in Ipopt, the iterates diverge when the primal variables grow past the tolerance.
     # A watchdog trial step may blow up the iterate before the rollback, so the test waits
     # until the watchdog ends.
-    !watchdog_active(solver) &&
+    !watchdog_active(solver, 1) &&
         norm(variable(get_x(solver)), Inf) > get_opt(solver).diverging_iterates_tol && return (DIVERGING_ITERATES, sc)
     get_cnt(solver).k >= get_opt(solver).max_iter && return (MAXIMUM_ITERATIONS_EXCEEDED, sc)
     _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return (MAXIMUM_WALLTIME_EXCEEDED, sc)
@@ -400,59 +401,65 @@ function _update_barrier_parameter!(solver::AbstractMadNLPSolver{T}, sc) where {
     # affine in μ. This deviates from Ipopt, which resets the watchdog here. A later rollback
     # restores the direction computed for the old μ, which need not be a descent direction
     # for the new barrier objective; the filter and θ tests still guard acceptance.
-    if watchdog_active(solver) && get_mu(solver) != mu_prev
-        update_watchdog_reference!(watchdog_state(solver), get_mu(solver))
+    if watchdog_active(solver, 1) && get_mu(solver) != mu_prev
+        update_watchdog_reference!(watchdog_state(solver), 1, get_mu(solver))
     end
     return
 end
 
 # the watchdog, the filter line search and the slack reset; the line search status
-function _line_search_step!(solver::AbstractMadNLPSolver{T}) where {T}
+function _line_search_step!(solver::AbstractMadNLPSolver{T}, R) where {T}
+    opt = get_opt(solver)
+    status = solver._work.status
     # After watchdog_shortened_iter_trigger consecutive shortened steps, the watchdog saves the
     # iterate and takes up to watchdog_trial_iter_max full steps, as in Ipopt.
-    if get_opt(solver).watchdog && hasfield(typeof(solver), :watchdog)
+    if opt.watchdog
         get_watchdog(solver) === nothing && set_watchdog!(solver, WatchdogState(solver))
-        wd = get_watchdog(solver)
-        if !wd.in_watchdog && wd.shortened_iter >= get_opt(solver).watchdog_shortened_iter_trigger
-            save_watchdog_iterate!(solver, wd)
-            wd.in_watchdog = true
-            wd.trial_iter = 0
-            wd.shortened_iter = 0
+        wd::WatchdogState = get_watchdog(solver)
+        W = mask!(solver._masks.watchdog, R) do b
+            !wd.in_watchdog[b] && wd.shortened_iter[b] >= opt.watchdog_shortened_iter_trigger
+        end
+        save_watchdog_iterate!(solver, wd, W)
+        for b in W
+            wd.in_watchdog[b] = true
+            wd.trial_iter[b] = 0
+            wd.shortened_iter[b] = 0
         end
     end
 
     @trace(get_logger(solver), "Backtracking line search initiated.")
-    status = filter_line_search!(solver)
-    if watchdog_active(solver)
-        wd = watchdog_state(solver)
-        if status == LINESEARCH_SUCCEEDED && get_ftype(solver) != "w"
+    filter_line_search!(solver, copy!(solver._masks.line_search, R))
+    # the instances that roll back to the watchdog's reference and take the usual line search there
+    W = empty!(solver._masks.watchdog)
+    for b in R
+        watchdog_active(solver, b) || continue
+        state = watchdog_state(solver)
+        if status[b] == LINESEARCH_SUCCEEDED && solver.ftype[b] != "w"
             # a step accepted relative to the reference ends the watchdog
-            wd.in_watchdog = false
-        elseif status == LINESEARCH_SUCCEEDED
+            state.in_watchdog[b] = false
+        elseif status[b] == LINESEARCH_SUCCEEDED
             # a tentative full step, not acceptable relative to the reference
-            wd.trial_iter += 1
-            if wd.trial_iter > get_opt(solver).watchdog_trial_iter_max
-                # no progress: roll back and take the usual line search from the reference.
-                # A second-order correction there solves with the KKT system factorized at
-                # the tentative point; the filter still vets any step it produces.
-                restore_watchdog_iterate!(solver, wd)
-                wd.in_watchdog = false
-                status = filter_line_search!(solver)
-            end
+            state.trial_iter[b] += 1
+            # no progress: roll back. A second-order correction there solves with the KKT system
+            # factorized at the tentative point; the filter still vets any step it produces.
+            state.trial_iter[b] > opt.watchdog_trial_iter_max && push!(W, b)
         else
-            # the watchdog failed: roll back and take the usual line search from the reference
-            restore_watchdog_iterate!(solver, wd)
-            wd.in_watchdog = false
-            status = filter_line_search!(solver)
+            # the watchdog failed: roll back
+            push!(W, b)
         end
     end
-    if status != LINESEARCH_SUCCEEDED
-        return status
+    if any(W)
+        state = watchdog_state(solver)
+        restore_watchdog_iterate!(solver, state, W)
+        for b in W
+            state.in_watchdog[b] = false
+        end
+        filter_line_search!(solver, copy!(solver._masks.line_search, W))
     end
     # After the line search: the filter holds the trial point before the reset, which only
     # makes it more permissive.
-    get_opt(solver).slack_reset && reset_slacks!(solver)
-    return LINESEARCH_SUCCEEDED
+    opt.slack_reset && reset_slacks!(solver, mask!(b -> status[b] == LINESEARCH_SUCCEEDED, solver._masks.sub, R))
+    return
 end
 
 function _update_iterate!(solver::AbstractMadNLPSolver{T}) where {T}
@@ -648,10 +655,10 @@ function start_robust!(solver::AbstractMadNLPSolver)
     # The watchdog belongs to the regular phase. Restoration entered from a tentative point
     # starts from the reference instead.
     if (wd = watchdog_state(solver)) !== nothing
-        wd.in_watchdog && restore_watchdog_iterate!(solver, wd)
-        wd.in_watchdog = false
-        wd.shortened_iter = 0
-        wd.trial_iter = 0
+        wd.in_watchdog[1] && restore_watchdog_iterate!(solver, wd)
+        wd.in_watchdog[1] = false
+        wd.shortened_iter[1] = 0
+        wd.trial_iter[1] = 0
     end
     initialize_robust_restorer!(solver)
     return
@@ -802,70 +809,96 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     return
 end
 
-function second_order_correction(solver::AbstractMadNLPSolver,alpha_max,theta,varphi,
-                                 theta_trial,varphi_d,switching_condition::Bool)
+# The second-order correction of the instances `S`, whose full step the line search rejected, with the
+# values of the line search. Returns whether the correction gives the step of each instance.
+function second_order_correction(
+        solver::AbstractMadNLPSolver{T}, S, alpha_max, theta, varphi, theta_trial, varphi_d, switching_condition,
+    ) where {T}
     @trace(get_logger(solver),"Second-order correction started.")
+    w = solver._work
+    opt = get_opt(solver)
+    accepted, theta_soc_old = w.soc_accepted, w.v1
+    # the instances whose correction goes on
+    P = copy!(solver._masks.soc_round, S)
 
     # The correction step is solved into _w1; c_soc lives in _w2, which the solve does not overwrite.
     wx = primal(get__w1(solver))
     c_soc = dual(get__w2(solver))
-    copyto!(c_soc, get_c_trial(solver))
-    axpy!(alpha_max, get_c(solver), c_soc)
+    foreach_column(copyto!, P, c_soc, get_c_trial(solver))
+    foreach_column(axpy!, P, alpha_max, get_c(solver), c_soc)
 
-    theta_soc_old = theta_trial
-    for p=1:get_opt(solver).max_soc
+    for b in P
+        accepted[b] = false
+        theta_soc_old[b] = theta_trial[b]
+    end
+    for p in 1:opt.max_soc
+        any(P) || break
         # compute second order correction
-        set_aug_rhs!(solver, get_kkt(solver), c_soc, get_mu(solver))
+        set_aug_rhs!(solver, get_kkt(solver), c_soc, solver.mu, P)
         dual_inf_perturbation!(
             primal(get_p(solver)),
-            get_ind_llb(solver),get_ind_uub(solver),get_mu(solver),get_opt(solver).kappa_d,
+            get_ind_llb(solver), get_ind_uub(solver), solver.mu, opt.kappa_d, P,
         )
         solve_refine_wrapper!(
-            get__w1(solver), solver, get_p(solver), get__w4(solver)
+            get__w1(solver), solver, get_p(solver), get__w4(solver), P
         )
-        alpha_soc = get_alpha_max(
+        alpha_soc = colmap!(
+            w.v2,
+            get_alpha_max,
+            P,
             primal(get_x(solver)),
             primal(get_xl(solver)),
             primal(get_xu(solver)),
-            wx,get_tau(solver)
+            wx, solver.tau
         )
 
-        copyto!(primal(get_x_trial(solver)), primal(get_x(solver)))
-        axpy!(alpha_soc, wx, primal(get_x_trial(solver)))
-        eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver))
-        set_obj_val_trial!(solver, eval_f_wrapper(solver, get_x_trial(solver)))
+        foreach_column(copyto!, P, primal(get_x_trial(solver)), primal(get_x(solver)))
+        foreach_column(axpy!, P, alpha_soc, wx, primal(get_x_trial(solver)))
+        eval_cons_wrapper!(solver, get_c_trial(solver), get_x_trial(solver), P)
+        eval_f_wrapper!(solver, solver.obj_val_trial, get_x_trial(solver), P)
 
-        theta_soc = get_theta(get_c_trial(solver))
-        varphi_soc= get_varphi(get_obj_val_trial(solver),get_x_trial_lr(solver),get_xl_r(solver),get_xu_r(solver),get_x_trial_ur(solver),get_mu(solver))
+        theta_soc, varphi_soc = w.v3, w.v4
+        colmaps!(
+            P,
+            (theta_soc, get_theta, get_c_trial(solver)),
+            (varphi_soc, get_varphi, solver.obj_val_trial, get_x_trial_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_trial_ur(solver), solver.mu),
+        )
 
-        !is_filter_acceptable(get_filter(solver),theta_soc,varphi_soc) && break
-
-        if theta <=get_theta_min(solver) && switching_condition
-            # Case I
-            if is_armijo(varphi_soc,varphi,get_opt(solver).eta_phi,get_alpha(solver),varphi_d)
-                @trace(get_logger(solver),"Step in second order correction accepted by armijo condition.")
-                set_ftype!(solver, "F")
-                set_alpha!(solver, alpha_soc)
-                return true
+        for b in P
+            if !is_filter_acceptable(solver.filter[b], theta_soc[b], varphi_soc[b])
+                drop!(P, b)
+            elseif theta[b] <= solver.theta_min[b] && switching_condition[b]
+                # Case I
+                if is_armijo(varphi_soc[b], varphi[b], opt.eta_phi, solver.alpha[b], varphi_d[b])
+                    @trace(get_logger(solver), "Step in second order correction accepted by armijo condition.")
+                    solver.ftype[b] = "F"
+                    solver.alpha[b] = alpha_soc[b]
+                    accepted[b] = true
+                    drop!(P, b)
+                end
+            else
+                # Case II
+                if is_sufficient_progress(theta_soc[b], theta[b], opt.gamma_theta, varphi_soc[b], varphi[b], opt.gamma_phi, has_constraints(solver))
+                    @trace(get_logger(solver), "Step in second order correction accepted by sufficient progress.")
+                    solver.ftype[b] = "H"
+                    solver.alpha[b] = alpha_soc[b]
+                    accepted[b] = true
+                    drop!(P, b)
+                end
             end
-        else
-            # Case II
-            if is_sufficient_progress(theta_soc,theta,get_opt(solver).gamma_theta,varphi_soc,varphi,get_opt(solver).gamma_phi,has_constraints(solver))
-                @trace(get_logger(solver),"Step in second order correction accepted by sufficient progress.")
-                set_ftype!(solver, "H")
-                set_alpha!(solver, alpha_soc)
-                return true
+            b in P || continue
+            if theta_soc[b] > opt.kappa_soc * theta_soc_old[b]
+                drop!(P, b)
+            else
+                theta_soc_old[b] = theta_soc[b]
             end
         end
-
-        theta_soc>get_opt(solver).kappa_soc*theta_soc_old && break
-        theta_soc_old = theta_soc
         # c_soc <- alpha_soc * c_soc + c(x_soc), as in Ipopt
-        c_soc .= alpha_soc .* c_soc .+ get_c_trial(solver)
+        @masked P c_soc .= alpha_soc .* c_soc .+ get_c_trial(solver)
     end
     @trace(get_logger(solver),"Second-order correction terminated.")
 
-    return false
+    return accepted
 end
 
 
