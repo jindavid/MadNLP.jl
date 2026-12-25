@@ -4,10 +4,11 @@
 KrylovIterator refines the solve of the KKT system of each instance by cycles of GMRES runs,
 right-preconditioned by its factorized KKT system. A run has the operations and the tests of
 Krylov.jl's `gmres!` (Krylov 0.10: modified Gram–Schmidt without reorthogonalization, Givens
-rotations, no restart within a run, `atol = 0`). Krylov.jl itself runs one instance, with a solve
-per step. Here the runs of a batch advance together, so that a step is one solve and one product for
-all instances whose run goes on. Each instance has its own Krylov basis (its columns of `V`),
-coefficients, residual estimate and tests, the scalars on the host (`GmresRun`).
+rotations, no restart within a run, `atol = 0`), or of its `fgmres!` (the option
+`krylov_flexible`). Krylov.jl itself runs one instance, with a solve per step. Here the runs of a
+batch advance together, so that a step is one solve and one product for all instances whose run
+goes on. Each instance has its own Krylov basis (its columns of `V`), coefficients, residual
+estimate and tests, the scalars on the host (`GmresRun`).
 =#
 
 # The tolerances have the type `T` of the solver (any `Real`, e.g. a `ForwardDiff.Dual`).
@@ -15,12 +16,13 @@ coefficients, residual estimate and tests, the scalars on the host (`GmresRun`).
     krylov_memory::Int = 20
     krylov_max_iter::Int = 10
     krylov_max_cycles::Int = 5
+    krylov_flexible::Bool = false
     krylov_tol::T
     krylov_acceptable_tol::T
 end
 
 Base.convert(::Type{KrylovOptions{T}}, opt::KrylovOptions) where {T} = KrylovOptions{T}(
-    opt.krylov_memory, opt.krylov_max_iter, opt.krylov_max_cycles, opt.krylov_tol, opt.krylov_acceptable_tol,
+    opt.krylov_memory, opt.krylov_max_iter, opt.krylov_max_cycles, opt.krylov_flexible, opt.krylov_tol, opt.krylov_acceptable_tol,
 )
 
 # The vector operations of Krylov.jl's GMRES (krylov_utils.jl): BLAS on `Vector`s of BLAS floats,
@@ -131,6 +133,12 @@ The options of the refinement, passed to the solver, with `tol` its tolerance:
 | `krylov_tol` | `tol^(5/4)` | residual ratio at which the refinement stops |
 | `krylov_acceptable_tol` | `tol^(5/8)` | largest residual ratio of a solve that succeeds |
 | `krylov_memory` | `20` | basis vectors allocated in advance; a run allocates more if needed |
+| `krylov_flexible` | `false` | whether the runs are flexible GMRES |
+
+A run of flexible GMRES (Krylov.jl's `fgmres!`) keeps the preconditioned basis vectors and forms
+its solution from them, without the solve that GMRES takes at the end of a run. With one
+factorization for the whole run, both forms have the same iterates in exact arithmetic; the
+flexible one takes one solve less per run and keeps twice the vectors.
 """
 struct KrylovIterator{T, KKT <: AbstractKKTSystem{T}, KV <: AbstractKKTVector{T}, BM <: AbstractMatrix{T}, MK <: Mask} <: AbstractIterator{T}
     kkt::KKT
@@ -143,7 +151,9 @@ struct KrylovIterator{T, KKT <: AbstractKKTSystem{T}, KV <: AbstractKKTVector{T}
     # product `y` of the KKT matrix with `p`. The product multiplies the previous values of some
     # entries of `y` by `beta = 0`, which keeps a value that is not finite: `y` holds products only,
     # and zero after one that is not finite.
+    # The flexible form keeps the preconditioned vector of step `k` in `Z[k]` instead of `p`.
     V::Vector{BM}
+    Z::Vector{KV}
     q::BM
     p::KV
     y::KV
@@ -179,7 +189,7 @@ function KrylovIterator(
     runs = BatchVector([GmresRun{T}(m) for _ in 1:B])
     refining, started, running, retry = Mask(B), Mask(B), Mask(B), Mask(B)
     return KrylovIterator{T, typeof(kkt), typeof(p), typeof(q), typeof(refining)}(
-        kkt, convert(KrylovOptions{T}, opt), cnt, icnt, logger, V, q, p, y, runs,
+        kkt, convert(KrylovOptions{T}, opt), cnt, icnt, logger, V, typeof(p)[], q, p, y, runs,
         BatchVector{T}(B), BatchVector{T}(B), BatchVector{T}(B), BatchVector{T}(B), BatchVector{T}(B), BatchVector{Bool}(B),
         refining, started, running, retry,
     )
@@ -235,10 +245,11 @@ function solve_refine!(x::VT, it::KrylovIterator{T}, b::VT, w::VT, M; max_iter_f
 end
 
 # One GMRES run for each instance of `R`, from its residual in `w` and from zero (Krylov.jl's
-# `gmres!`, with the KKT matrix K as the operator and its factorization N as the right
-# preconditioner), the runs in lockstep; the solution of the run added to `x`.
+# `gmres!`, or `fgmres!`, with the KKT matrix K as the operator and its factorization N as the
+# right preconditioner), the runs in lockstep; the solution of the run added to `x`.
 function _gmres_cycle!(x, it::KrylovIterator{T}, w, R, max_iter_factor) where {T}
     V, q, p, y, runs, h = it.V, it.q, it.p, it.y, it.runs, it.h
+    flexible = it.opt.krylov_flexible
     itmax = it.opt.krylov_max_iter == 0 ? 2 * size(q, 1) : it.opt.krylov_max_iter
     # β = ‖r₀‖ and v₁ = r₀ / β, for the runs that start: not with r₀ = 0, nor with β ≤ ε
     colmap!(h, _knorm, R, full(w))
@@ -255,12 +266,14 @@ function _gmres_cycle!(x, it::KrylovIterator{T}, w, R, max_iter_factor) where {T
     k = 0
     while any(running)
         k += 1
-        # p = N⁻¹vₖ, N the factorized KKT system, and q = Kp: one solve and one product, for the
-        # runs that go on
-        foreach_column(copyto!, running, full(p), V[k])
-        solve_kkt!(it.kkt, p, running)
+        # zₖ = N⁻¹vₖ, N the factorized KKT system, and q = Kzₖ: one solve and one product, for the
+        # runs that go on. zₖ is `p`, or `Z[k]` in the flexible form.
+        flexible && length(it.Z) < k && push!(it.Z, copy(p))
+        z = flexible ? it.Z[k] : p
+        foreach_column(copyto!, running, full(z), V[k])
+        solve_kkt!(it.kkt, z, running)
         _drop_failed!(it, running, running, started, R)
-        mul!(y, it.kkt, p, one(T), zero(T), running)
+        mul!(y, it.kkt, z, one(T), zero(T), running)
         foreach_column(copyto!, running, q, full(y))
         # modified Gram–Schmidt
         for b in running
@@ -276,14 +289,16 @@ function _gmres_cycle!(x, it::KrylovIterator{T}, w, R, max_iter_factor) where {T
         length(V) == k && push!(V, similar_batch(q, size(q, 1)))
         @masked running V[k + 1] .= q ./ h
     end
-    # the solution of each run, N⁻¹(Σᵢ yᵢvᵢ)
+    # the solution of each run, N⁻¹(Σᵢ yᵢvᵢ), or Σᵢ yᵢzᵢ in the flexible form
     foreach_column(fill!, R, full(p), zero(T))
     for b in started
         _coefficients!(runs[b])
     end
-    _add_combination!(full(p), V, runs, started, k, h, it.running)
-    solve_kkt!(it.kkt, p, started)
-    _drop_failed!(it, started, R)
+    _add_combination!(full(p), flexible ? it.Z : V, runs, started, k, h, it.running)
+    if !flexible
+        solve_kkt!(it.kkt, p, started)
+        _drop_failed!(it, started, R)
+    end
     @masked R full(x) .+= full(p)
     for b in R
         it.icnt[b].ir += runs[b].steps
@@ -307,8 +322,9 @@ function _orthogonalize!(h, runs, running, V, q, k)
     return h
 end
 
-# p ← p + Σᵢ yᵢuᵢ for the runs of the mask `started`, the vectors uᵢ of `U[i]` and the coefficients
-# yᵢ of a run in `z[1:steps]` (after `_coefficients!`); `terms` a mask for the runs of each term
+# p ← p + Σᵢ yᵢuᵢ for the runs of the mask `started`, the vectors uᵢ of `U[i]` (vectors or KKT
+# vectors) and the coefficients yᵢ of a run in `z[1:steps]` (after `_coefficients!`); `terms` a
+# mask for the runs of each term
 function _add_combination!(p, U, runs, started, k, h, terms)
     for i in 1:k
         empty!(terms)
@@ -317,10 +333,12 @@ function _add_combination!(p, U, runs, started, k, h, terms)
             h[b] = runs[b].z[i]
             push!(terms, b)
         end
-        foreach_column(_kaxpy!, terms, h, U[i], p)
+        foreach_column(_kaxpy!, terms, h, _values(U[i]), p)
     end
     return p
 end
+_values(u::AbstractKKTVector) = full(u)
+_values(u) = u
 
 # In a batch of several instances, an instance whose solve threw (`member_error`) leaves the
 # masks `masks` of the refinement: its solve failed.

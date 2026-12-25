@@ -95,6 +95,7 @@ end
 # The refinements of a batch whose instances behave differently: each runs as the refinement of its KKT system alone.
 @testset "Refinements of different lengths, $(nameof(Iterator)), $options" for (Iterator, options) in (
         (MadNLP.KrylovIterator, (; krylov_memory = 2)), # runs of more than two steps allocate more vectors
+        (MadNLP.KrylovIterator, (; krylov_memory = 2, krylov_flexible = true)),
     )
     # the preconditioners, by what the linear solver of each instance does to its solutions: exact, inexact,
     # singular, not finite; the right-hand side of instance 6 is zero, instance 7 throws, instance 8 is not in the mask
