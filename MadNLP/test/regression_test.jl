@@ -158,12 +158,13 @@ end
     # Huge barrier_tol_factor forces several decreases of mu in a single update.
     solver = MadNLPSolver(nlp; print_level = MadNLP.ERROR, tau_min = 0.0, barrier_tol_factor = 1e20)
     MadNLP.initialize!(solver)
-    mu_init = solver.mu
+    inst = MadNLP.instance(solver)
+    mu_init = inst.mu
     sc = 1.0
     MadNLP.update_barrier!(solver.opt.barrier, solver, sc)
-    @test solver.mu < mu_init
-    @test solver.tau == MadNLP.get_tau(solver.mu, solver.opt.tau_min)
-    @test solver.inf_compl_mu == MadNLP.get_inf_compl(solver, sc)
+    @test inst.mu < mu_init
+    @test inst.tau == MadNLP.get_tau(inst.mu, solver.opt.tau_min)
+    @test inst.inf_compl_mu == MadNLP.get_inf_compl(inst, sc)
 end
 
 @kwdef struct FilterLengthCallback <: MadNLP.AbstractUserCallback

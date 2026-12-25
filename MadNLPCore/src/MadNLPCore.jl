@@ -19,7 +19,7 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
     set_blas_num_threads, timer_flush!, _now, _reset_regions!, attach_counters!,
     inertia_retry!, get_kkt, input_type, is_inertia, should_regularize_dual, get_iterator
 # batches
-import MadCore: column
+import MadCore: BatchVector, column, nbatch
 import NLPModels: AbstractNLPModel, get_x0, obj
 import Printf: @sprintf
 

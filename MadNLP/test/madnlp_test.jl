@@ -225,7 +225,7 @@ end
     @test hasproperty(a.kkt.linear_solver, :csc) && !hasproperty(a.kkt.linear_solver, :tril)
     @test MadNLP.LinearSolverBarrier(a.kkt.linear_solver) === a.kkt.linear_solver
     @test MadNLP.solve!(a).status == MadNLP.solve!(b).status == MadNLP.SOLVE_SUCCEEDED
-    @test a.obj_val ≈ b.obj_val
+    @test MadNLP.instance(a).obj_val ≈ MadNLP.instance(b).obj_val
 end
 
 @testset "bound_mult_init_val" begin
@@ -296,6 +296,7 @@ function (::FieldCallback)(solver::MadNLP.AbstractMadNLPSolver, mode)
     solver.cnt.k <= 1 || return true
     @test solver.y isa Vector{Float64} && MadNLP.get_y(solver) === solver.y && solver.x.values isa Vector{Float64}
     @test solver.status isa MadNLP.Status && solver.status == MadNLP.get_status(solver)
+    @test_throws ArgumentError solver.y = zeros(2)
     return true
 end
 
@@ -303,7 +304,7 @@ end
     solver = MadNLPSolver(MadNLPTests.HS15Model(); intermediate_callback = FieldCallback(), print_level = MadNLP.ERROR)
     @test MadNLP.solve!(solver).status == MadNLP.SOLVE_SUCCEEDED
     inst = MadNLP.instance(solver)
-    @test MadNLP.get_status(solver) == inst.status == MadNLP.SOLVE_SUCCEEDED
+    @test MadNLP.get_status(solver) == inst.status == only(solver.status) && solver.status == MadNLP.SOLVE_SUCCEEDED
     @test MadNLP.get_mu(solver) === inst.mu && MadNLP.get_obj_val(solver) === inst.obj_val
 end
 

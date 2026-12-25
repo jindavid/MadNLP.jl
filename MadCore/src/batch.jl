@@ -1,7 +1,7 @@
 #=
     Batches
 
-A batch holds B instances of one problem structure.
+A batch holds B instances of one problem structure; the solver of one model holds a batch of one.
 An array with one column per instance is a `BatchMatrix`, a KKT vector of a batch has `BatchMatrix`
 blocks, and a value per instance (a number, a flag, a small object) is an entry of a `BatchVector`.
 Column `b` of an array is a vector of the type that one model has, so that the functions of one
@@ -83,6 +83,9 @@ similar_batch(A::BatchMatrix, n::Integer) = BatchMatrix(similar(A.data, n, nbatc
 
 A value per instance of a batch: numbers, flags, or small objects such as filters and counters.
 The operations of a batch pass each instance its own value, `column(v, b) = v[b]`.
+
+A comparison with one value, `solver.status == SOLVE_SUCCEEDED`, compares that of a batch of one, and
+throws for a batch of several instances.
 """
 struct BatchVector{T} <: AbstractVector{T}
     values::Vector{T}
@@ -94,6 +97,11 @@ Base.IndexStyle(::Type{<:BatchVector}) = IndexLinear()
 Base.@propagate_inbounds Base.getindex(v::BatchVector, b::Int) = v.values[b]
 Base.@propagate_inbounds Base.setindex!(v::BatchVector, x, b::Int) = (v.values[b] = x; v)
 Base.dataids(v::BatchVector) = Base.dataids(v.values)
+function Base.:(==)(v::BatchVector, x::Union{Number, Enum, AbstractString})
+    length(v) == 1 && return v[1] == x
+    throw(ArgumentError("this field has a value for each of the $(length(v)) instances of the batch: compare that of instance `b`, `instance(solver, b)`"))
+end
+Base.:(==)(x::Union{Number, Enum, AbstractString}, v::BatchVector) = v == x
 
 """
     nbatch(x)
