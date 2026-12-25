@@ -179,7 +179,7 @@ Solve the problem formulated inside `solver`. Return the solution
 in `stats` by modifying inplace the values. The options are specified in `kwargs`.
 
 """
-solve!(solver::AbstractMadNLPSolver; kwargs...) = solve!(solver, MadNLPExecutionStats(solver); kwargs...)
+solve!(solver::AbstractMadNLPSolver; kwargs...) = solve!(solver, MadNLPExecutionStats(instance(solver)); kwargs...)
 function solve!(
     solver::AbstractMadNLPSolver,
     stats::MadNLPExecutionStats;
@@ -192,7 +192,7 @@ function solve!(
 
     # If the problem has no free variable, do nothing
     if get_n(solver) == 0
-        update!(stats, solver)
+        update!(stats, instance(solver))
         return stats
     end
 
@@ -200,7 +200,7 @@ function solve!(
     try
         if all(==(INITIAL), solver.status)
             @notice(get_logger(solver),"This is $(introduce()), running with $(introduce(get_kkt(solver).linear_solver))\n")
-            print_init(solver)
+            print_init(instance(solver))
             @phase_region get_cnt(solver) :initialize_time initialize!(solver)
         else # resolving the problem
             fill!(solver.status, REGULAR)
@@ -221,15 +221,16 @@ function solve!(
     finally
         timer_flush!(get_cnt(solver).timer, get_cnt(solver))
         get_cnt(solver).total_time = _now() - get_cnt(solver).start_time
-        if !(get_status(solver) < SOLVE_SUCCEEDED)
-            print_summary(solver)
+        s = instance(solver)
+        if !(get_status(s) < SOLVE_SUCCEEDED)
+            print_summary(s)
         end
-        @notice(get_logger(solver),"$(Base.text_colors[color_status(get_status(solver))])EXIT: $(get_status_output(get_status(solver), get_opt(solver)))$(Base.text_colors[:normal])")
+        @notice(get_logger(solver), "$(Base.text_colors[color_status(get_status(s))])EXIT: $(get_status_output(get_status(s), get_opt(solver)))$(Base.text_colors[:normal])")
         get_opt(solver).disable_garbage_collector &&
             (GC.enable(true); @warn(get_logger(solver),"Julia garbage collector is turned back on"))
         finalize(get_logger(solver))
 
-        update!(stats, solver)
+        update!(stats, instance(solver))
     end
 
 

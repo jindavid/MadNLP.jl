@@ -306,6 +306,33 @@ end
     inst = MadNLP.instance(solver)
     @test MadNLP.get_status(solver) == inst.status == only(solver.status) && solver.status == MadNLP.SOLVE_SUCCEEDED
     @test MadNLP.get_mu(solver) === inst.mu && MadNLP.get_obj_val(solver) === inst.obj_val
+    # the vectors of the solver have a column per instance
+    @test MadNLP.get_y(solver) == reshape(inst.y, :, 1) && MadNLP.get_y(inst) === inst.y
+    # the public functions that take a solver, on the solver and on its instance
+    @test MadNLP.eval_f_wrapper(solver, MadNLP.get_x(solver)) == MadNLP.eval_f_wrapper(inst, inst.x) == inst.obj_val
+    @test MadNLP.get_average_complementarity(solver) == MadNLP.get_average_complementarity(inst)
+    @test MadNLP.get_min_complementarity(solver) == MadNLP.get_min_complementarity(inst)
+    @test MadNLP.get_inf_compl(solver, 1.0) == MadNLP.get_inf_compl(inst, 1.0)
+    @test MadNLP.get_inf_pr(MadNLP.get_c(inst)) == inst.inf_pr
+    for s in (solver, inst)
+        MadNLP.eval_grad_f_wrapper!(s, MadNLP.get_f(s), MadNLP.get_x(s))
+        MadNLP.eval_cons_wrapper!(s, MadNLP.get_c(s), MadNLP.get_x(s))
+        MadNLP.eval_jac_wrapper!(s, MadNLP.get_kkt(s), MadNLP.get_x(s))
+        MadNLP.eval_lag_hess_wrapper!(s, MadNLP.get_kkt(s), MadNLP.get_x(s), MadNLP.get_y(s))
+        MadNLP.set_aug_diagonal!(MadNLP.get_kkt(s), s)
+        MadNLP.set_aug_rhs!(s, MadNLP.get_kkt(s), MadNLP.get_c(s), MadNLP.get_mu(s))
+        MadNLP.factorize_wrapper!(s)
+        @test MadNLP.solve_refine_wrapper!(MadNLP.get_d(s), s, MadNLP.get_p(s), MadNLP.get__w4(s))
+        MadNLP.print_init(s)
+        MadNLP.print_iter(s)
+        MadNLP.print_summary(s)
+        @test occursin("Interior point solver", string(s))
+        stats = MadNLP.MadNLPExecutionStats(s)
+        MadNLP.update!(stats, s)
+        @test stats.status == MadNLP.SOLVE_SUCCEEDED && stats.solution == inst.x.values[1:2]
+    end
+    MadNLP.initialize!(solver)
+    @test MadNLP.get_status(solver) == MadNLP.REGULAR
 end
 
 @testset "A second solve with fixed variables" begin
@@ -335,13 +362,13 @@ end
     kkt = solver.kkt
     x, f, c = solver.x, solver.f, solver.c
     # Precompile
-    MadNLP.eval_f_wrapper(solver, x)
+    MadNLP.eval_f_wrapper!(solver, solver.obj_val, x)
     MadNLP.eval_grad_f_wrapper!(solver, f, x)
     MadNLP.eval_cons_wrapper!(solver, c, x)
     MadNLP.eval_jac_wrapper!(solver, kkt, x)
     MadNLP.eval_lag_hess_wrapper!(solver, kkt, x, solver.y)
 
-    n_allocs = @allocated MadNLP.eval_f_wrapper(solver, x)
+    n_allocs = @allocated MadNLP.eval_f_wrapper!(solver, solver.obj_val, x)
     @test n_allocs == 0
     n_allocs = @allocated MadNLP.eval_grad_f_wrapper!(solver, f, x)
     @test n_allocs == 0
@@ -771,27 +798,28 @@ end
 @testset "Original constraint violation" begin
     solver = MadNLPSolver(MadNLPTests.HS15Model(; x0 = [1.0, 1.0]); print_level = MadNLP.ERROR)
     @test MadNLP.solve!(solver).status == MadNLP.SOLVE_SUCCEEDED
-    c = MadNLP.get_c(solver)
-    cs = view(c, MadNLP.get_ind_ineq(solver))
-    s = MadNLP.slack(MadNLP.get_x(solver))
+    inst = MadNLP.instance(solver)
+    c = MadNLP.get_c(inst)
+    cs = view(c, MadNLP.get_ind_ineq(inst))
+    s = MadNLP.slack(MadNLP.get_x(inst))
 
     # a slack moved away from g(x) inside the bounds on a row with no multiplier: a slack
     # residual, no violation
-    y = view(MadNLP.get_y(solver), MadNLP.get_ind_ineq(solver))
+    y = view(MadNLP.get_y(inst), MadNLP.get_ind_ineq(inst))
     y .= 0
     s .+= 1.0e-3
     cs .-= 1.0e-3
     @test MadNLP.get_inf_pr(c) >= 1.0e-3
-    @test MadNLP.get_inf_pr_orig(solver) < 1.0e-6
+    @test MadNLP.get_inf_pr_orig(inst) < 1.0e-6
 
     # with a multiplier the residual counts, weighted by it
     y .= 2.0
-    @test MadNLP.get_inf_pr_orig(solver) ≈ 2.0e-3
+    @test MadNLP.get_inf_pr_orig(inst) ≈ 2.0e-3
     y .= 0
 
     # g(x) below its lower bound: a violation
     cs .-= 2.0
-    @test MadNLP.get_inf_pr_orig(solver) > 1.0
+    @test MadNLP.get_inf_pr_orig(inst) > 1.0
 end
       
 @testset "Filter margins" begin

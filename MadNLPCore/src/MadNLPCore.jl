@@ -21,7 +21,7 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
     _check_linear_solver!
 # batches
 import MadCore: @masked, BatchVector, Mask,
-    allcolumns, colmap!, colmaps!, column, drop!, eval_f_wrapper!, fail!, foreach_column,
+    allcolumns, batch, colmap!, colmaps!, column, drop!, eval_f_wrapper!, fail!, foreach_column,
     foreach_instance!, mask!, nbatch, prepare_models!, similar_batch
 import NLPModels: AbstractNLPModel, get_x0, obj
 import Printf: @sprintf

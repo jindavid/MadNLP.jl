@@ -91,6 +91,19 @@ watchdog_active(solver::AbstractMadNLPSolver, b) =
 get_theta(solver::AbstractMadNLPSolver) = get_theta(get_c(solver))
 get_varphi(solver::AbstractMadNLPSolver) = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
 
+# The functions of MadCore on the point of one solver, for a solver of one model: those of its instance
+function only_instance(solver::MadNLPSolver)
+    nbatch(solver) == 1 || throw(ArgumentError("the solver holds $(nbatch(solver)) instances: call the function on one of them, `instance(solver, b)`"))
+    return instance(solver)
+end
+eval_f_wrapper(solver::MadNLPSolver{T}, x::PrimalVector{T}) where {T} = eval_f_wrapper(only_instance(solver), column(x, 1))
+get_average_complementarity(solver::MadNLPSolver) = get_average_complementarity(only_instance(solver))
+get_min_complementarity(solver::MadNLPSolver) = get_min_complementarity(only_instance(solver))
+get_inf_compl(solver::MadNLPSolver{T}, sc::T; mu = get_mu(solver)) where {T} = get_inf_compl(only_instance(solver), sc; mu)
+print_iter(solver::MadNLPSolver; is_resto = false) = print_iter(solver, allcolumns(solver); is_resto)
+MadNLPExecutionStats(solver::MadNLPSolver) = MadNLPExecutionStats(only_instance(solver))
+update!(stats::MadNLPExecutionStats, solver::MadNLPSolver) = update!(stats, only_instance(solver))
+
 # The iteration line of each instance of the mask `M`
 function print_iter(solver::MadNLPSolver, M; is_resto = false)
     _logs(get_logger(solver), INFO) || return
