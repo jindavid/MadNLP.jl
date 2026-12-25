@@ -99,7 +99,7 @@ function filter_line_search!(solver::AbstractMadNLPSolver{T}) where T
 
         # During a watchdog, the full step is taken tentatively (type "w") when it is not accepted.
         # A full step that cannot be evaluated ends the watchdog: backtracking against the
-        # reference from a tentative point cannot succeed, so regular! rolls back instead.
+        # reference from a tentative point cannot succeed, so _line_search_step! rolls back instead.
         if watchdog_active(solver) && get_cnt(solver).l == 1
             if is_valid(get_c_trial(solver)) && isfinite(varphi_trial) && isfinite(theta_trial)
                 set_ftype!(solver, "w")

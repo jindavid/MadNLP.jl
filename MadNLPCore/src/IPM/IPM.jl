@@ -100,6 +100,10 @@ mutable struct MadNLPSolver{
     intermediate_callback::ICB
     status::Status
     output::Dict
+
+    # The state of the phases between their iterations (solver.jl)
+    sc::T # the scaling of the termination tests, which the barrier update takes over
+    resto_error::T # the error of the soft restoration phase at its iterate (get_F)
 end
 
 # Fields of `MadNLPSolver` beyond `MadCore.SOLVER_FIELDS`, with their getters and setters.
@@ -109,6 +113,9 @@ const NLP_SOLVER_FIELDS = (
     :barrier_state,
     :intermediate_callback, :output,
 )
+
+# Fields that only the solver reads, without getters and setters
+const INTERNAL_FIELDS = (:sc, :resto_error)
 
 define_solver_accessors(@__MODULE__, MadNLPSolver, NLP_SOLVER_FIELDS)
 
@@ -251,6 +258,7 @@ function build_solver(nlp::AbstractNLPModel{T,VT}, options::NamedTuple) where {T
         inertia_corrector, nothing, nothing, AdaptiveBarrierState(),
         options.intermediate_callback,
         INITIAL, Dict(),
+        zero(T), zero(T),
     )
 
 end

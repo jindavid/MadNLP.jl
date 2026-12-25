@@ -251,50 +251,73 @@ color_status(status::Status) =
     status <= SOLVED_TO_ACCEPTABLE_LEVEL ? :blue : :red
 
 
-function regular!(solver::AbstractMadNLPSolver{T}) where T
+function regular!(solver::AbstractMadNLPSolver)
     while true
-        if (get_cnt(solver).k!=0 && !get_opt(solver).jacobian_constant)
-            eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
-        end
-
-        cnt = get_cnt(solver)
-        status, sc = @phase_region cnt :convergence_time _check_convergence!(solver)
+        status = evaluate_stage!(solver)
+        status === nothing && (status = direction_stage!(solver))
+        status === nothing && (status = step_stage!(solver))
+        status === nothing && (status = update_stage!(solver))
         status === nothing || return status
-
-        # evaluate Hessian
-        if (get_cnt(solver).k!=0 && !get_opt(solver).hessian_constant)
-            eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
-        end
-
-        @phase_region cnt :barrier_time _update_barrier_parameter!(solver, sc)
-
-        # factorize the KKT system and solve Newton step
-        @trace(get_logger(solver),"Computing the Newton step.")
-        @phase_region cnt :step_setup_time begin
-            set_aug_diagonal!(get_kkt(solver), solver)
-            set_aug_rhs!(solver, get_kkt(solver), get_c(solver), get_mu(solver))
-            dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), get_mu(solver), get_opt(solver).kappa_d)
-        end
-        (@phase_region cnt :inertia_time inertia_correction!(get_inertia_corrector(solver), solver)) || return ROBUST
-
-        status = @phase_region cnt :line_search_time _line_search_step!(solver)
-        status != LINESEARCH_SUCCEEDED && return status
-
-        @phase_region cnt :update_time _update_iterate!(solver)
-
-        eval_grad_f_wrapper!(solver, get_f(solver),get_x(solver))
-
-        # count consecutive shortened steps outside a watchdog
-        if get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && !wd.in_watchdog
-            wd.shortened_iter = get_cnt(solver).l == 1 ? 0 : wd.shortened_iter + 1
-        end
-
-        get_cnt(solver).k+=1
-        @trace(get_logger(solver),"Proceeding to the next interior point iteration.")
     end
+    return
 end
 
-# The phases of an iteration of regular!, each timed in its own field of the counters.
+# The stages of an iteration of the regular phase. Each returns the status that ends the iteration, or
+# `nothing` if it goes on.
+
+function evaluate_stage!(solver::AbstractMadNLPSolver)
+    if (get_cnt(solver).k != 0 && !get_opt(solver).jacobian_constant)
+        eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
+    end
+
+    status, solver.sc = @phase_region get_cnt(solver) :convergence_time _check_convergence!(solver)
+    status === nothing || return status
+
+    # evaluate Hessian
+    if (get_cnt(solver).k != 0 && !get_opt(solver).hessian_constant)
+        eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
+    end
+    return nothing
+end
+
+# The barrier parameter and the Newton direction: the KKT system factorized with the inertia
+# correction, and solved.
+function direction_stage!(solver::AbstractMadNLPSolver)
+    cnt = get_cnt(solver)
+    @phase_region cnt :barrier_time _update_barrier_parameter!(solver, solver.sc)
+
+    # factorize the KKT system and solve Newton step
+    @trace(get_logger(solver), "Computing the Newton step.")
+    @phase_region cnt :step_setup_time begin
+        set_aug_diagonal!(get_kkt(solver), solver)
+        set_aug_rhs!(solver, get_kkt(solver), get_c(solver), get_mu(solver))
+        dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), get_mu(solver), get_opt(solver).kappa_d)
+    end
+    (@phase_region cnt :inertia_time inertia_correction!(get_inertia_corrector(solver), solver)) || return ROBUST
+    return nothing
+end
+
+function step_stage!(solver::AbstractMadNLPSolver)
+    status = @phase_region get_cnt(solver) :line_search_time _line_search_step!(solver)
+    return status == LINESEARCH_SUCCEEDED ? nothing : status
+end
+
+function update_stage!(solver::AbstractMadNLPSolver)
+    @phase_region get_cnt(solver) :update_time _update_iterate!(solver)
+
+    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
+
+    # count consecutive shortened steps outside a watchdog
+    if get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && !wd.in_watchdog
+        wd.shortened_iter = get_cnt(solver).l == 1 ? 0 : wd.shortened_iter + 1
+    end
+
+    get_cnt(solver).k += 1
+    @trace(get_logger(solver), "Proceeding to the next interior point iteration.")
+    return nothing
+end
+
+# The parts of the stages, each timed in its own field of the counters.
 
 # residuals, printing and termination tests; a status to stop with (or nothing) and sc
 function _check_convergence!(solver::AbstractMadNLPSolver{T}) where {T}
@@ -427,14 +450,24 @@ function _update_iterate!(solver::AbstractMadNLPSolver{T}) where {T}
     return
 end
 
-function restore!(solver::AbstractMadNLPSolver{T}) where T
+function restore!(solver::AbstractMadNLPSolver)
+    start_restore!(solver)
+    while true
+        status = restore_iteration!(solver)
+        status === nothing || return status
+    end
+    return
+end
+
+# The start of the soft restoration phase: the backup of the iterate, and the error there.
+function start_restore!(solver::AbstractMadNLPSolver{T}) where {T}
     set_del_w!(solver, zero(T))
     # Backup the previous primal iterate
     copyto!(primal(get__w1(solver)), full(get_x(solver)))
     copyto!(dual(get__w1(solver)), get_y(solver))
     copyto!(dual(get__w2(solver)), get_c(solver))
 
-    F = get_F(
+    solver.resto_error = get_F(
         get_c(solver),
         primal(get_f(solver)),
         primal(get_zl(solver)),
@@ -450,97 +483,107 @@ function restore!(solver::AbstractMadNLPSolver{T}) where T
     )
     set_alpha_z!(solver, zero(T))
     set_ftype!(solver, "R")
-    while true
-        alpha_max = get_alpha_max(
-            primal(get_x(solver)),
-            primal(get_xl(solver)),
-            primal(get_xu(solver)),
-            primal(get_d(solver)),
-            get_tau(solver),
-        )
-        set_alpha!(solver,min(
+    return
+end
+
+# One iteration of the soft restoration phase: the step along the last direction, the tests at the
+# new iterate, and the next direction. The error of the phase at the iterate is in `resto_error`.
+# Returns the status that ends the phase, or `nothing`.
+function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
+    alpha_max = get_alpha_max(
+        primal(get_x(solver)),
+        primal(get_xl(solver)),
+        primal(get_xu(solver)),
+        primal(get_d(solver)),
+        get_tau(solver),
+    )
+    set_alpha!(
+        solver, min(
             alpha_max,
-            get_alpha_z(get_zl_r(solver),get_zu_r(solver),dual_lb(get_d(solver)),dual_ub(get_d(solver)),get_tau(solver)),
-        ))
-
-        axpy!(get_alpha(solver), primal(get_d(solver)), full(get_x(solver)))
-        axpy!(get_alpha(solver), dual(get_d(solver)), get_y(solver))
-        get_zl_r(solver) .+= get_alpha(solver) .* dual_lb(get_d(solver))
-        get_zu_r(solver) .+= get_alpha(solver) .* dual_ub(get_d(solver))
-
-        eval_cons_wrapper!(solver,get_c(solver),get_x(solver))
-        eval_grad_f_wrapper!(solver,get_f(solver),get_x(solver))
-        set_obj_val!(solver, eval_f_wrapper(solver,get_x(solver)))
-
-        !get_opt(solver).jacobian_constant && eval_jac_wrapper!(solver,get_kkt(solver),get_x(solver))
-        jtprod!(get_jacl(solver),get_kkt(solver),get_y(solver))
-
-        F_trial = get_F(
-            get_c(solver),
-            primal(get_f(solver)),
-            primal(get_zl(solver)),
-            primal(get_zu(solver)),
-            get_jacl(solver),
-            get_x_lr(solver),
-            get_xl_r(solver),
-            get_zl_r(solver),
-            get_xu_r(solver),
-            get_x_ur(solver),
-            get_zu_r(solver),
-            get_mu(solver),
+            get_alpha_z(get_zl_r(solver), get_zu_r(solver), dual_lb(get_d(solver)), dual_ub(get_d(solver)), get_tau(solver)),
         )
-        # a trial point whose error is not finite (an evaluation at it failed) falls back too
-        if !(F_trial <= get_opt(solver).soft_resto_pderror_reduction_factor * F)
-            copyto!(primal(get_x(solver)), primal(get__w1(solver)))
-            copyto!(get_y(solver), dual(get__w1(solver)))
-            copyto!(get_c(solver), dual(get__w2(solver))) # restore the previous primal iterate
-            return ROBUST
-        end
+    )
 
-        adjust_boundary!(get_x_lr(solver),get_xl_r(solver),get_x_ur(solver),get_xu_r(solver),get_mu(solver))
+    axpy!(get_alpha(solver), primal(get_d(solver)), full(get_x(solver)))
+    axpy!(get_alpha(solver), dual(get_d(solver)), get_y(solver))
+    get_zl_r(solver) .+= get_alpha(solver) .* dual_lb(get_d(solver))
+    get_zu_r(solver) .+= get_alpha(solver) .* dual_ub(get_d(solver))
 
-        F = F_trial
+    eval_cons_wrapper!(solver, get_c(solver), get_x(solver))
+    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
+    set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
 
-        theta = get_theta(get_c(solver))
-        varphi= get_varphi(get_obj_val(solver),get_x_lr(solver),get_xl_r(solver),get_xu_r(solver),get_x_ur(solver),get_mu(solver))
+    !get_opt(solver).jacobian_constant && eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
+    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver))
 
-        get_cnt(solver).k+=1
-        !(get_intermediate_callback(solver)(solver, UserCallbackRestore()) :: Bool) && return USER_REQUESTED_STOP
+    F_trial = get_F(
+        get_c(solver),
+        primal(get_f(solver)),
+        primal(get_zl(solver)),
+        primal(get_zu(solver)),
+        get_jacl(solver),
+        get_x_lr(solver),
+        get_xl_r(solver),
+        get_zl_r(solver),
+        get_xu_r(solver),
+        get_x_ur(solver),
+        get_zu_r(solver),
+        get_mu(solver),
+    )
+    # a trial point whose error is not finite (an evaluation at it failed) falls back too
+    if !(F_trial <= get_opt(solver).soft_resto_pderror_reduction_factor * solver.resto_error)
+        copyto!(primal(get_x(solver)), primal(get__w1(solver)))
+        copyto!(get_y(solver), dual(get__w1(solver)))
+        copyto!(get_c(solver), dual(get__w2(solver))) # restore the previous primal iterate
+        return ROBUST
+    end
 
-        is_filter_acceptable(get_filter(solver),theta,varphi) ? (return REGULAR) : (get_cnt(solver).t+=1)
-        get_cnt(solver).k>=get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
-        _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
+    adjust_boundary!(get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
+
+    solver.resto_error = F_trial
+
+    theta = get_theta(get_c(solver))
+    varphi = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
+
+    get_cnt(solver).k += 1
+    !(get_intermediate_callback(solver)(solver, UserCallbackRestore())::Bool) && return USER_REQUESTED_STOP
+
+    is_filter_acceptable(get_filter(solver), theta, varphi) ? (return REGULAR) : (get_cnt(solver).t += 1)
+    get_cnt(solver).k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
+    _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
 
 
-        sd = get_sd(get_y(solver),get_zl_r(solver),get_zu_r(solver),get_opt(solver).s_max)
-        sc = get_sc(get_zl_r(solver),get_zu_r(solver),get_opt(solver).s_max)
-        set_inf_pr!(solver, get_inf_pr(get_c(solver)))
-        set_inf_du!(solver, get_inf_du(
+    sd = get_sd(get_y(solver), get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    sc = get_sc(get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    set_inf_pr!(solver, get_inf_pr(get_c(solver)))
+    set_inf_du!(
+        solver, get_inf_du(
             primal(get_f(solver)),
             primal(get_zl(solver)),
             primal(get_zu(solver)),
             get_jacl(solver),
             sd,
-        ))
+        )
+    )
 
-        set_inf_compl!(solver, get_inf_compl(get_x_lr(solver),get_xl_r(solver),get_zl_r(solver),get_xu_r(solver),get_x_ur(solver),get_zu_r(solver),zero(T),sc))
-        set_inf_compl_mu!(solver, get_inf_compl(get_x_lr(solver),get_xl_r(solver),get_zl_r(solver),get_xu_r(solver),get_x_ur(solver),get_zu_r(solver),get_mu(solver),sc))
-        print_iter(solver)
+    set_inf_compl!(solver, get_inf_compl(get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), sc))
+    set_inf_compl_mu!(solver, get_inf_compl(get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), get_mu(solver), sc))
+    print_iter(solver)
 
-        !get_opt(solver).hessian_constant && eval_lag_hess_wrapper!(solver,get_kkt(solver),get_x(solver),get_y(solver))
-        set_aug_diagonal!(get_kkt(solver),solver)
-        set_aug_rhs!(solver, get_kkt(solver), get_c(solver), get_mu(solver))
+    !get_opt(solver).hessian_constant && eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
+    set_aug_diagonal!(get_kkt(solver), solver)
+    set_aug_rhs!(solver, get_kkt(solver), get_c(solver), get_mu(solver))
 
-        dual_inf_perturbation!(primal(get_p(solver)),get_ind_llb(solver),get_ind_uub(solver),get_mu(solver),get_opt(solver).kappa_d)
-        factorize_wrapper!(solver)
-        # a failed refinement or a non-finite step (a failed Cholesky factorization of a nonconvex
-        # problem) goes to the robust restoration phase
-        solve_refine_wrapper!(
-            get_d(solver), solver, get_p(solver), get__w4(solver)
-        ) && all(isfinite, full(get_d(solver))) || return ROBUST
+    dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), get_mu(solver), get_opt(solver).kappa_d)
+    factorize_wrapper!(solver)
+    # a failed refinement or a non-finite step (a failed Cholesky factorization of a nonconvex
+    # problem) goes to the robust restoration phase
+    solve_refine_wrapper!(
+        get_d(solver), solver, get_p(solver), get__w4(solver)
+    ) && all(isfinite, full(get_d(solver))) || return ROBUST
 
-        set_ftype!(solver, "f")
-    end
+    set_ftype!(solver, "f")
+    return nothing
 end
 
 # Largest number of times one solve returns from a restoration phase that converged at a
@@ -568,7 +611,20 @@ function return_to_regular!(solver::AbstractMadNLPSolver{T}) where {T}
     return
 end
 
-function robust!(solver::AbstractMadNLPSolver{T}) where T
+function robust!(solver::AbstractMadNLPSolver)
+    start_robust!(solver)
+    status = robust_iteration!(solver)
+    while status === nothing
+        status = robust_iteration!(solver)
+    end
+    get_opt(solver).feasibility_fallback || return status
+    status in (RESTORATION_FAILED, SEARCH_DIRECTION_BECOMES_TOO_SMALL, INFEASIBLE_PROBLEM_DETECTED) || return status
+    RR::RobustRestorer = get_RR(solver)
+    status == INFEASIBLE_PROBLEM_DETECTED && (RR.infeasible_seen = true)
+    return restoration_verdict(RR, feasibility_rescue!(solver, status; from_entry = true))
+end
+
+function start_robust!(solver::AbstractMadNLPSolver)
     # The watchdog belongs to the regular phase. Restoration entered from a tentative point
     # starts from the reference instead.
     if (wd = watchdog_state(solver)) !== nothing
@@ -577,143 +633,141 @@ function robust!(solver::AbstractMadNLPSolver{T}) where T
         wd.shortened_iter = 0
         wd.trial_iter = 0
     end
-    status = robust_phase!(solver)
-    get_opt(solver).feasibility_fallback || return status
-    status in (RESTORATION_FAILED, SEARCH_DIRECTION_BECOMES_TOO_SMALL, INFEASIBLE_PROBLEM_DETECTED) || return status
-    RR::RobustRestorer = get_RR(solver)
-    status == INFEASIBLE_PROBLEM_DETECTED && (RR.infeasible_seen = true)
-    return restoration_verdict(RR, feasibility_rescue!(solver, status; from_entry = true))
+    initialize_robust_restorer!(solver)
+    return
 end
 
-function robust_phase!(solver::AbstractMadNLPSolver{T}) where {T}
-    initialize_robust_restorer!(solver)
+# One iteration of the robust restoration phase. Returns the status that ends the phase, or `nothing`.
+function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     RR = get_RR(solver)
-    while true
-        if !get_opt(solver).jacobian_constant
-            eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
-        end
-        jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver))
+    if !get_opt(solver).jacobian_constant
+        eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
+    end
+    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver))
 
-        # evaluate termination criteria
-        @trace(get_logger(solver),"Evaluating restoration phase termination criteria.")
-        sd = get_sd(get_y(solver),get_zl_r(solver),get_zu_r(solver),get_opt(solver).s_max)
-        sc = get_sc(get_zl_r(solver),get_zu_r(solver),get_opt(solver).s_max)
-        set_inf_pr!(solver, get_inf_pr(get_c(solver)))
-        set_inf_du!(solver, get_inf_du(
+    # evaluate termination criteria
+    @trace(get_logger(solver), "Evaluating restoration phase termination criteria.")
+    sd = get_sd(get_y(solver), get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    sc = get_sc(get_zl_r(solver), get_zu_r(solver), get_opt(solver).s_max)
+    set_inf_pr!(solver, get_inf_pr(get_c(solver)))
+    set_inf_du!(
+        solver, get_inf_du(
             primal(get_f(solver)),
             primal(get_zl(solver)),
             primal(get_zu(solver)),
             get_jacl(solver),
             sd,
-        ))
-        set_inf_compl!(solver, get_inf_compl(get_x_lr(solver),get_xl_r(solver),get_zl_r(solver),get_xu_r(solver),get_x_ur(solver),get_zu_r(solver),zero(T),sc))
-
-        # Robust restoration phase error
-        RR.inf_pr_R = get_inf_pr_R(get_c(solver),RR.pp,RR.nn)
-        RR.inf_du_R = get_inf_du_R(RR.f_R,get_y(solver),primal(get_zl(solver)),primal(get_zu(solver)),get_jacl(solver),RR.zp,RR.zn,get_opt(solver).rho,sd)
-        RR.inf_compl_R = get_inf_compl_R(
-            get_x_lr(solver),get_xl_r(solver),get_zl_r(solver),get_xu_r(solver),get_x_ur(solver),get_zu_r(solver),RR.pp,RR.zp,RR.nn,RR.zn,zero(T),sc)
-
-        print_iter(solver;is_resto=true)
-        !(get_intermediate_callback(solver)(solver, UserCallbackRobust()) :: Bool) && return USER_REQUESTED_STOP
-
-        if max(RR.inf_pr_R, RR.inf_du_R, RR.inf_compl_R) <= get_opt(solver).tol
-            # A feasible point is not evidence of infeasibility: the regular phase takes over,
-            # with a filter that no longer blocks the point.
-            if get_inf_pr(get_c(solver)) <= get_opt(solver).tol && RR.n_feasible_returns < MAX_FEASIBLE_RETURNS
-                RR.n_feasible_returns += 1
-                empty!(get_filter(solver))
-                push!(get_filter(solver), (get_theta_max(solver), -T(Inf)))
-                set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
-                eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
-                return_to_regular!(solver)
-                return REGULAR
-            end
-            return INFEASIBLE_PROBLEM_DETECTED
-        end
-        get_cnt(solver).k>=get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
-        _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
-
-        # update the barrier parameter
-        @trace(get_logger(solver),"Updating restoration phase barrier parameter.")
-        _update_monotone_RR!(get_opt(solver).barrier, solver, sc)
-
-        # compute the Newton step
-        if !get_opt(solver).hessian_constant
-            eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver); is_resto=true)
-        end
-
-        # solve the restoration phase primal-dual system with inertia correction
-        @trace(get_logger(solver),"Solving restoration phase primal-dual system.")
-        set_aug_RR!(get_kkt(solver), solver, RR)
-        set_aug_rhs_RR!(solver, get_kkt(solver), RR, get_opt(solver).rho)
-        inertia_correction!(get_inertia_corrector(solver), solver) || return RESTORATION_FAILED
-        finish_aug_solve_RR!(
-            RR.dpp,RR.dnn,RR.dzp,RR.dzn,get_y(solver),dual(get_d(solver)),
-            RR.pp,RR.nn,RR.zp,RR.zn,RR.mu_R,get_opt(solver).rho
         )
+    )
+    set_inf_compl!(solver, get_inf_compl(get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), sc))
 
-        # filter start
-        @trace(get_logger(solver),"Backtracking line search initiated.")
-        status = filter_line_search_RR!(solver)
-        if status != LINESEARCH_SUCCEEDED
-            return status
-        end
+    # Robust restoration phase error
+    RR.inf_pr_R = get_inf_pr_R(get_c(solver), RR.pp, RR.nn)
+    RR.inf_du_R = get_inf_du_R(RR.f_R, get_y(solver), primal(get_zl(solver)), primal(get_zu(solver)), get_jacl(solver), RR.zp, RR.zn, get_opt(solver).rho, sd)
+    RR.inf_compl_R = get_inf_compl_R(
+        get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), RR.pp, RR.zp, RR.nn, RR.zn, zero(T), sc
+    )
 
-        @trace(get_logger(solver),"Updating primal-dual variables.")
-        copyto!(full(get_x(solver)), full(get_x_trial(solver)))
-        copyto!(get_c(solver), get_c_trial(solver))
-        copyto!(RR.pp, RR.pp_trial)
-        copyto!(RR.nn, RR.nn_trial)
+    print_iter(solver; is_resto = true)
+    !(get_intermediate_callback(solver)(solver, UserCallbackRobust())::Bool) && return USER_REQUESTED_STOP
 
-        RR.obj_val_R=RR.obj_val_R_trial
-        set_f_RR!(solver,RR)
-
-        axpy!(get_alpha(solver), dual(get_d(solver)), get_y(solver))
-        axpy!(get_alpha_z(solver), RR.dzp,RR.zp)
-        axpy!(get_alpha_z(solver), RR.dzn,RR.zn)
-
-        get_zl_r(solver) .+= get_alpha_z(solver) .* dual_lb(get_d(solver))
-        get_zu_r(solver) .+= get_alpha_z(solver) .* dual_ub(get_d(solver))
-
-        reset_bound_dual!(
-            primal(get_zl(solver)),
-            primal(get_x(solver)),
-            primal(get_xl(solver)),
-            RR.mu_R, get_opt(solver).kappa_sigma,
-        )
-        reset_bound_dual!(
-            primal(get_zu(solver)),
-            primal(get_xu(solver)),
-            primal(get_x(solver)),
-            RR.mu_R, get_opt(solver).kappa_sigma,
-        )
-        reset_bound_dual!(RR.zp,RR.pp,RR.mu_R,get_opt(solver).kappa_sigma)
-        reset_bound_dual!(RR.zn,RR.nn,RR.mu_R,get_opt(solver).kappa_sigma)
-
-        adjust_boundary!(get_x_lr(solver),get_xl_r(solver),get_x_ur(solver),get_xu_r(solver),get_mu(solver))
-
-        # check if going back to regular phase
-        @trace(get_logger(solver),"Checking if going back to regular phase.")
-        set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
-        eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
-        theta = get_theta(get_c(solver))
-        varphi= get_varphi(get_obj_val(solver),get_x_lr(solver),get_xl_r(solver),get_xu_r(solver),get_x_ur(solver),get_mu(solver))
-
-        if is_filter_acceptable(get_filter(solver),theta,varphi) &&
-            theta <= get_opt(solver).required_infeasibility_reduction * RR.theta_ref
-
+    if max(RR.inf_pr_R, RR.inf_du_R, RR.inf_compl_R) <= get_opt(solver).tol
+        # A feasible point is not evidence of infeasibility: the regular phase takes over,
+        # with a filter that no longer blocks the point.
+        if get_inf_pr(get_c(solver)) <= get_opt(solver).tol && RR.n_feasible_returns < MAX_FEASIBLE_RETURNS
+            RR.n_feasible_returns += 1
+            empty!(get_filter(solver))
+            push!(get_filter(solver), (get_theta_max(solver), -T(Inf)))
+            set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
+            eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
             return_to_regular!(solver)
             return REGULAR
         end
-
-        get_cnt(solver).k>=get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
-        _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
-
-        @trace(get_logger(solver),"Proceeding to the next restoration phase iteration.")
-        get_cnt(solver).k+=1
-        get_cnt(solver).t+=1
+        return INFEASIBLE_PROBLEM_DETECTED
     end
+    get_cnt(solver).k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
+    _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
+
+    # update the barrier parameter
+    @trace(get_logger(solver), "Updating restoration phase barrier parameter.")
+    _update_monotone_RR!(get_opt(solver).barrier, solver, sc)
+
+    # compute the Newton step
+    if !get_opt(solver).hessian_constant
+        eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver); is_resto = true)
+    end
+
+    # solve the restoration phase primal-dual system with inertia correction
+    @trace(get_logger(solver), "Solving restoration phase primal-dual system.")
+    set_aug_RR!(get_kkt(solver), solver, RR)
+    set_aug_rhs_RR!(solver, get_kkt(solver), RR, get_opt(solver).rho)
+    inertia_correction!(get_inertia_corrector(solver), solver) || return RESTORATION_FAILED
+    finish_aug_solve_RR!(
+        RR.dpp, RR.dnn, RR.dzp, RR.dzn, get_y(solver), dual(get_d(solver)),
+        RR.pp, RR.nn, RR.zp, RR.zn, RR.mu_R, get_opt(solver).rho
+    )
+
+    # filter start
+    @trace(get_logger(solver), "Backtracking line search initiated.")
+    status = filter_line_search_RR!(solver)
+    if status != LINESEARCH_SUCCEEDED
+        return status
+    end
+
+    @trace(get_logger(solver), "Updating primal-dual variables.")
+    copyto!(full(get_x(solver)), full(get_x_trial(solver)))
+    copyto!(get_c(solver), get_c_trial(solver))
+    copyto!(RR.pp, RR.pp_trial)
+    copyto!(RR.nn, RR.nn_trial)
+
+    RR.obj_val_R = RR.obj_val_R_trial
+    set_f_RR!(solver, RR)
+
+    axpy!(get_alpha(solver), dual(get_d(solver)), get_y(solver))
+    axpy!(get_alpha_z(solver), RR.dzp, RR.zp)
+    axpy!(get_alpha_z(solver), RR.dzn, RR.zn)
+
+    get_zl_r(solver) .+= get_alpha_z(solver) .* dual_lb(get_d(solver))
+    get_zu_r(solver) .+= get_alpha_z(solver) .* dual_ub(get_d(solver))
+
+    reset_bound_dual!(
+        primal(get_zl(solver)),
+        primal(get_x(solver)),
+        primal(get_xl(solver)),
+        RR.mu_R, get_opt(solver).kappa_sigma,
+    )
+    reset_bound_dual!(
+        primal(get_zu(solver)),
+        primal(get_xu(solver)),
+        primal(get_x(solver)),
+        RR.mu_R, get_opt(solver).kappa_sigma,
+    )
+    reset_bound_dual!(RR.zp, RR.pp, RR.mu_R, get_opt(solver).kappa_sigma)
+    reset_bound_dual!(RR.zn, RR.nn, RR.mu_R, get_opt(solver).kappa_sigma)
+
+    adjust_boundary!(get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
+
+    # check if going back to regular phase
+    @trace(get_logger(solver), "Checking if going back to regular phase.")
+    set_obj_val!(solver, eval_f_wrapper(solver, get_x(solver)))
+    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
+    theta = get_theta(get_c(solver))
+    varphi = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
+
+    if is_filter_acceptable(get_filter(solver), theta, varphi) &&
+            theta <= get_opt(solver).required_infeasibility_reduction * RR.theta_ref
+
+        return_to_regular!(solver)
+        return REGULAR
+    end
+
+    get_cnt(solver).k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
+    _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
+
+    @trace(get_logger(solver), "Proceeding to the next restoration phase iteration.")
+    get_cnt(solver).k += 1
+    get_cnt(solver).t += 1
+    return nothing
 end
 
 function second_order_correction(solver::AbstractMadNLPSolver,alpha_max,theta,varphi,
