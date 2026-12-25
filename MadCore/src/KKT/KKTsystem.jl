@@ -336,6 +336,14 @@ function kkt_linear_solver(linear_solver, A::BatchCSC, n_primal; options...)
     return BatchLinearSolver([LinearSolverBarrier(solver(column(A, b))) for b in 1:nbatch(A)])
 end
 
+"""
+    kernel_rows(like, ind_lb, ind_ub, hess, jac)
+
+The maps that the kernels of a GPU over the rows of a KKT system need, for the arrays of the type of
+`like`: `nothing` on the CPU.
+"""
+kernel_rows(like, ind_lb, ind_ub, hess, jac) = nothing
+
 # The operations of the KKT systems of the instances. (The solve of a batch of one, which is known
 # from the type of `w`, throws its exceptions.)
 function solve_kkt!(kkt::AbstractKKTSystem, w::AbstractKKTVector, M)

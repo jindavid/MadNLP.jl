@@ -28,7 +28,7 @@ end
 Implement the [`AbstractCondensedKKTSystem`](@ref) in sparse COO format.
 
 """
-struct SparseCondensedKKTSystem{T, VT, MT, QN, LS, VI, VI32, VTu1, VTu2, ES, EXT, C} <: AbstractCondensedKKTSystem{T, VT, MT, QN}
+struct SparseCondensedKKTSystem{T, VT, MT, QN, LS, VI, VI32, VTu1, VTu2, ES, EXT, R, C} <: AbstractCondensedKKTSystem{T, VT, MT, QN}
     # Hessian
     hess::VT
     hess_raw::SparseMatrixCOO{T, Int32, VT, VI32}
@@ -77,6 +77,7 @@ struct SparseCondensedKKTSystem{T, VT, MT, QN, LS, VI, VI32, VTu1, VTu2, ES, EXT
 
     # extra
     ext::EXT
+    rows::R # the maps of the GPU kernels to the rows of the bounds and of the sparse matrices (kernel_rows)
     cols::C # the KKT systems of the instances of a batch; `nothing` for one instance
 end
 
@@ -187,6 +188,7 @@ function create_kkt_system(
         batch_size === nothing ? eq_shift() : BatchVector([eq_shift() for _ in 1:batch_size]),
         cb.ind_lb, cb.ind_ub,
         ext,
+        kernel_rows(reg, cb.ind_lb, cb.ind_ub, hess_com, jt_csc),
     )
 end
 
