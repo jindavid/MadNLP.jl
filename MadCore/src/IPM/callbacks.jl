@@ -66,16 +66,25 @@ end
     end
     return
 end
+# A batch model evaluates its instances in one call: an exception ends those of the mask.
+function _eval_columns!(solver::AbstractMadNLPSolver, out, f!::F, M, cb::TogetherCallback, args::Vararg{Any, N}) where {F, N}
+    or_fail!(solver, M) do
+        out === nothing ? foreach_column(f!, M, cb, args...) : colmap!(out, f!, M, cb, args...)
+        return
+    end
+    return
+end
 
 """
     prepare_models!(f!, solver, M, args...)
 
 Prepare the models of the instances of the mask `M` for a solve: `f!(cb, args...)` for each instance,
-with its callback and its columns of `args`. `f!` is [`set_scaling!`](@ref) or the `initialize!` of a
-callback, which evaluate the model.
+with its callback and its columns of `args`, or `f!(cb, args..., M)` for a batch model. `f!` is
+[`set_scaling!`](@ref) or the `initialize!` of a callback, which evaluate the model.
 """
 function prepare_models!(f!::F, solver::AbstractMadNLPSolver, M, args::Vararg{Any, N}) where {F, N}
     cb = get_cb(solver)
+    cb isa TogetherCallback && return isempty(M) || or_fail!(() -> f!(cb, args..., M), solver, M)
     return foreach_instance!(b -> f!(column(cb, b), map(a -> column(a, b), args)...), solver, M)
 end
 

@@ -276,3 +276,32 @@ NLPModels.jac_dense!(m::ModelBarrier, x::AbstractVector, J::AbstractMatrix) =
 NLPModels.hess_dense!(m::ModelBarrier{T}, x::AbstractVector, y::AbstractVector, H::AbstractMatrix;
                       obj_weight = one(T)) where {T} =
     (Base.invokelatest(NLPModels.hess_dense!, m.inner, x, y, H; obj_weight = obj_weight); H)
+
+"""
+    BatchModelBarrier(nlp)
+
+The [`ModelBarrier`](@ref) of a batch model: the solver is compiled once for all batch models of one
+element and array type. `madnlp(nlp)` wraps a batch model so unless `specialize_model = true`.
+"""
+struct BatchModelBarrier{T, MT} <: NLPModels.AbstractBatchNLPModel{T, MT}
+    inner::NLPModels.AbstractBatchNLPModel{T, MT}
+    meta::NLPModels.BatchNLPModelMeta{T, MT}
+    BatchModelBarrier{T, MT}(@nospecialize(inner), meta) where {T, MT} = new{T, MT}(inner, meta)
+end
+BatchModelBarrier(@nospecialize(nlp::NLPModels.AbstractBatchNLPModel)) =
+    _batch_model_barrier(nlp, Base.invokelatest(getproperty, nlp, :meta)::NLPModels.BatchNLPModelMeta)
+_batch_model_barrier(@nospecialize(nlp), meta::NLPModels.BatchNLPModelMeta{T, MT}) where {T, MT} = BatchModelBarrier{T, MT}(nlp, meta)
+BatchModelBarrier(nlp::BatchModelBarrier) = nlp
+
+NLPModels.obj!(m::BatchModelBarrier, X::AbstractMatrix, F::AbstractVector) = (Base.invokelatest(NLPModels.obj!, m.inner, X, F); F)
+NLPModels.grad!(m::BatchModelBarrier, X::AbstractMatrix, G::AbstractMatrix) = (Base.invokelatest(NLPModels.grad!, m.inner, X, G); G)
+NLPModels.cons!(m::BatchModelBarrier, X::AbstractMatrix, C::AbstractMatrix) = (Base.invokelatest(NLPModels.cons!, m.inner, X, C); C)
+NLPModels.jac_coord!(m::BatchModelBarrier, X::AbstractMatrix, J::AbstractMatrix) = (Base.invokelatest(NLPModels.jac_coord!, m.inner, X, J); J)
+NLPModels.hess_coord!(m::BatchModelBarrier, X::AbstractMatrix, Y::AbstractMatrix, w::AbstractVector, H::AbstractMatrix) =
+    (Base.invokelatest(NLPModels.hess_coord!, m.inner, X, Y, w, H); H)
+NLPModels.jtprod!(m::BatchModelBarrier, X::AbstractMatrix, V::AbstractMatrix, JTV::AbstractMatrix) =
+    (Base.invokelatest(NLPModels.jtprod!, m.inner, X, V, JTV); JTV)
+NLPModels.jac_structure!(m::BatchModelBarrier, rows::AbstractVector, cols::AbstractVector) =
+    (Base.invokelatest(NLPModels.jac_structure!, m.inner, rows, cols); (rows, cols))
+NLPModels.hess_structure!(m::BatchModelBarrier, rows::AbstractVector, cols::AbstractVector) =
+    (Base.invokelatest(NLPModels.hess_structure!, m.inner, rows, cols); (rows, cols))
