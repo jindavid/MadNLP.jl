@@ -76,19 +76,19 @@ end
 
 abstract type AbstractInertiaCorrector end
 struct InertiaAuto <: AbstractInertiaCorrector end
-# After the dual block has needed regularization in 3 consecutive iterations, the Jacobian is
-# taken as degenerate and δ_c is applied from the first factorization, as in Ipopt.
-mutable struct InertiaBased <: AbstractInertiaCorrector
-    degen_iters::Int
-    jac_degenerate::Bool
+# After the dual block of an instance has needed regularization in 3 consecutive iterations, its
+# Jacobian is taken as degenerate and δ_c is applied from the first factorization, as in Ipopt.
+struct InertiaBased <: AbstractInertiaCorrector
+    degen_iters::BatchVector{Int}
+    jac_degenerate::BatchVector{Bool}
 end
-InertiaBased() = InertiaBased(0, false)
+InertiaBased(B::Integer = 1) = InertiaBased(BatchVector(zeros(Int, B)), BatchVector(fill(false, B)))
 struct InertiaIgnore <: AbstractInertiaCorrector end
 struct InertiaFree{
-    T,
-    VT <: AbstractVector{T},
-    KKTVec <: AbstractKKTVector{T, VT}
-} <: AbstractInertiaCorrector
+        T,
+        VT <: AbstractVecOrMat{T},
+        KKTVec <: AbstractKKTVector{T},
+    } <: AbstractInertiaCorrector
     p0::KKTVec
     d0::KKTVec
     t::VT
