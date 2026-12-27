@@ -42,6 +42,9 @@ import SparseArrays: sparse
         include("regression_test.jl")
         include("unscaled_termination_test.jl")
     end
+    @testset "Batches of several instances" begin
+        include("batch_test.jl")
+    end
 
     @testset "Schur complement" begin
         include("schur_test.jl")

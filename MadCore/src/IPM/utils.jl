@@ -47,6 +47,14 @@ function MadNLPExecutionStats(solver::AbstractMadNLPSolver{T}) where {T}
     )
 end
 
+# The results of `solver` without values, which `update!` sets, for `n` variables and `m` constraints
+function MadNLPExecutionStats(::UndefInitializer, solver::AbstractMadNLPSolver{T}, n, m) where {T}
+    vector(n) = similar(get_x0(get_nlp(solver)), n)
+    return MadNLPExecutionStats(
+        get_opt(solver), get_status(solver), vector(n), zero(T), vector(m), zero(T), zero(T), vector(m), vector(n), vector(n), 0, get_cnt(solver),
+    )
+end
+
 function update!(stats::MadNLPExecutionStats, solver::AbstractMadNLPSolver)
     unpack_solution!(_vectors(stats)..., solver)
     return update_values!(stats, solver)

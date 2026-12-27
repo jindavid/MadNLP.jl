@@ -457,6 +457,7 @@ function jump_array_type(optimizer_constructor::Function; Arr = Array)
 end
 
 include("wrapped_solver.jl")
+include("Instances/batch_models.jl")
 include("Instances/dummy_qp.jl")
 include("Instances/hs15.jl")
 include("Instances/hs15nohessian.jl")

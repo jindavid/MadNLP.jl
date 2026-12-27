@@ -24,10 +24,10 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
     get_convergence_values, get_line_search_values, get_trial_values, get_quality_steps, get_quality_compl,
     get_unscaled_values
 # batches
-import MadCore: @masked, BatchVector, Mask,
+import MadCore: @masked, BatchedModels, BatchMatrix, BatchVector, Mask,
     allcolumns, batch, colmap!, colmaps!, column, con_scales, drop!, eval_f_wrapper!, fail!, foreach_column,
     foreach_instance!, mask!, nbatch, prepare_models!, similar_batch
-import NLPModels: AbstractNLPModel, get_x0, obj
+import NLPModels: AbstractNLPModel, get_ncon, get_nvar, get_x0, obj
 import Printf: @sprintf
 
 export MadNLPSolver, MadNLPOptions, madnlp, AbstractPreset, ShiftedPreset, AugmentedPreset, CondensedPreset
@@ -49,7 +49,7 @@ const NLPCORE_PUBLIC_NAMES = (
     :AbstractBarrierUpdate, :AbstractAdaptiveUpdate, :MonotoneUpdate, :LOQOUpdate,
     :QualityFunctionUpdate, :AbstractInertiaCorrector, :InertiaAuto, :InertiaBased,
     :InertiaFree, :InertiaIgnore, :DualInitializeOptions, :DualInitializeLeastSquares,
-    :DualInitializeSetZero, :preset_perturbation, :instance,
+    :DualInitializeSetZero, :preset_perturbation, :instance, :instance_index,
     # the getters of the fields of MadNLPSolver beyond MadCore.SOLVER_FIELDS, but its scratch buffers
     (Symbol("get_", f) for f in NLP_SOLVER_FIELDS if !startswith(string(f), "_"))...,
 )
