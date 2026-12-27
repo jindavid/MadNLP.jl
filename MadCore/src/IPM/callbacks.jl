@@ -25,9 +25,13 @@ end
 """
     fail!(solver::AbstractMadNLPSolver, b, e::Exception)
 
-Instance `b` of `solver` fails with the exception `e`: an invalid number at its first point
-(`InvalidNumberException`), or, in a batch of several instances, an exception of its model or of its
-linear solver. The solver of a batch ends the instance; the default throws `e`.
+Instance `b` of `solver` fails with the exception `e`. The solver of a batch ends the instance; the
+default throws `e`.
+
+In a batch of several instances, an exception of a model or of a linear solver ends the instances of the
+call that throws it, and the others go on. An interrupt, or an exception of any other code such as the
+intermediate callback, ends the solve. With one instance, each exception ends the solve. An invalid number
+at the first point (`InvalidNumberException`) ends the instance in both cases.
 """
 fail!(::AbstractMadNLPSolver, b, e::Exception) = throw(e)
 
