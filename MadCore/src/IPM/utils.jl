@@ -48,19 +48,32 @@ function MadNLPExecutionStats(solver::AbstractMadNLPSolver{T}) where {T}
 end
 
 function update!(stats::MadNLPExecutionStats, solver::AbstractMadNLPSolver)
-    stats.status = get_status(solver)
-    unpack_x!(stats.solution, get_cb(solver), variable(get_x(solver)))
-    unpack_y!(stats.multipliers, get_cb(solver), get_y(solver))
-    unpack_z!(stats.multipliers_L, get_cb(solver), variable(get_zl(solver)))
-    unpack_z!(stats.multipliers_U, get_cb(solver), variable(get_zu(solver)))
-    stats.objective = unpack_obj(get_cb(solver), get_obj_val(solver))
+    unpack_solution!(_vectors(stats)..., solver)
+    return update_values!(stats, solver)
+end
+_vectors(stats) = (stats.solution, stats.multipliers, stats.multipliers_L, stats.multipliers_U, stats.constraints)
+
+# The vectors of the results of one instance
+function unpack_solution!(x, y, zl, zu, c, solver::AbstractMadNLPSolver)
+    cb = get_cb(solver)
+    unpack_x!(x, cb, variable(get_x(solver)))
+    unpack_y!(y, cb, get_y(solver))
+    unpack_z!(zl, cb, variable(get_zl(solver)))
+    unpack_z!(zu, cb, variable(get_zu(solver)))
     # rhs and slacks are stored in the scaled space: add them before unscaling
-    stats.constraints .= get_c(solver) .+ get_rhs(solver)
-    stats.constraints[get_ind_ineq(solver)] .+= slack(get_x(solver))
-    unpack_cons!(stats.constraints, get_cb(solver), stats.constraints)
+    c .= get_c(solver) .+ get_rhs(solver)
+    _rows(c, get_ind_ineq(solver)) .+= slack(get_x(solver))
+    unpack_cons!(c, cb, c)
+    update_z!(cb, x, y, zl, zu, get_jacl(solver))
+    return
+end
+
+# The values of the results of one instance
+function update_values!(stats::MadNLPExecutionStats, solver::AbstractMadNLPSolver)
+    stats.status = get_status(solver)
+    stats.objective = unpack_obj(get_cb(solver), get_obj_val(solver))
     stats.dual_feas = get_inf_du(solver)
     stats.primal_feas = get_inf_pr(solver)
-    update_z!(get_cb(solver), stats.solution, stats.multipliers, stats.multipliers_L, stats.multipliers_U, get_jacl(solver))
     stats.iter = get_cnt(solver).k
     return stats
 end
