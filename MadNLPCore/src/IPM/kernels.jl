@@ -55,8 +55,9 @@ still has to close the gap for the solve to stop.
 get_inf_pr_orig(solver::AbstractMadNLPSolver) = norm(inf_pr_orig_entries!(solver), Inf)
 # The entries of the measure
 function inf_pr_orig_entries!(solver::AbstractMadNLPSolver, M = allcolumns(solver))
-    # _w4 is scratch outside a linear solve; _w1 holds a backup during restore!
-    buf = dual(get__w4(solver))
+    # _w3 is scratch between the steps of an iteration; _w1 holds a backup during restore!, and _w4
+    # the residual of the refinement of an instance that waits (`held`)
+    buf = dual(get__w3(solver))
     ind_ineq = get_ind_ineq(solver)
     c = _rows(get_c(solver), ind_ineq)
     y = _rows(get_y(solver), ind_ineq)
