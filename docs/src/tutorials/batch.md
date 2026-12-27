@@ -52,10 +52,13 @@ its scaled KKT error is below `tol` and the measures of its own unscaled problem
 
 Batches are made for GPUs. Load the package of the GPU, such as `using CuMadNLP`, and give models on the
 GPU, such as the models of ExaModels on `CUDABackend()` (see the [GPU tutorial](gpu.md)). One kernel
-then runs each operation for all instances. This holds for the KKT systems of
-the presets, `SparseKKTSystem` and `SparseCondensedKKTSystem`. With `SparseUnreducedKKTSystem` and
-`ScaledSparseKKTSystem`, the operations on the KKT systems run one instance after the other. Each
-instance has a linear solver of its own.
+then runs each operation for all instances, and one call of cuDSS factorizes or solves their KKT systems,
+in its uniform batch mode. This holds for the KKT systems of the presets, `SparseKKTSystem` and
+`SparseCondensedKKTSystem`. With `SparseUnreducedKKTSystem` and `ScaledSparseKKTSystem`, the operations on
+the KKT systems and their linear solves run one instance after the other. The option
+`cudss_uniform_batch = false` gives each instance a cuDSS solver of its own, and so do the options that the
+uniform batch does not have: `cudss_deterministic`, `cudss_ir`, `cudss_analysis_each_factorization` and
+`cudss_reanalyze_on_improve`.
 
 GMRES refines the solves of `ShiftedPreset`. A batch of several instances on a GPU uses its flexible
 form, which takes fewer solves and more memory; `krylov_flexible = false` selects the form of a
