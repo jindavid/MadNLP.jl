@@ -48,6 +48,15 @@ The tolerances of the termination test are shared too, but each instance has its
 its scaled KKT error is below `tol` and the measures of its own unscaled problem are below `dual_inf_tol`,
 `constr_viol_tol` and `compl_inf_tol`.
 
+## Solving a batch on a GPU
+
+Batches are made for GPUs. Load the package of the GPU, such as `using CuMadNLP`, and give models on the
+GPU, such as the models of ExaModels on `CUDABackend()` (see the [GPU tutorial](gpu.md)). One kernel
+then runs each operation for all instances. This holds for the KKT systems of
+the presets, `SparseKKTSystem` and `SparseCondensedKKTSystem`. With `SparseUnreducedKKTSystem` and
+`ScaledSparseKKTSystem`, the operations on the KKT systems run one instance after the other. Each
+instance has a linear solver of its own.
+
 ## How a batch runs
 
 The instances run their iterations together. Each sweep of the solve takes every instance one
