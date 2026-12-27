@@ -15,6 +15,10 @@ const PUBLIC_NAMES = (
     # KKT vectors
     :AbstractKKTVector, :dual, :dual_lb, :dual_ub, :full, :primal, :primal_dual,
     :PrimalVector, :slack, :UnreducedKKTVector, :variable,
+    # Batches
+    :BatchCSC, :factorizes_batches, :var"@masked", :nbatch, :solve_scaled!,
+    # the methods of a linear solver, of one matrix or of a batch
+    :create_linear_solver, :improve!, :input_type, :is_async, :is_factorized, :is_inertia,
     # Callbacks
     :AbstractCallback, :AbstractEqualityTreatment, :AbstractFixedVariableTreatment,
     :AbstractUserCallback, :create_array, :create_callback, :create_sparse_fixed_handler,
