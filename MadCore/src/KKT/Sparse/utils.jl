@@ -56,16 +56,21 @@ function compress_hessian!(kkt::AbstractSparseKKTSystem)
 end
 
 initialize!(kkt::AbstractSparseKKTSystem) = _initialize_sparse!(kkt)
+initialize!(kkt::Union{SparseKKTSystem, SparseCondensedKKTSystem}, M) = _initialize_sparse!(kkt, M)
+regularize_diagonal!(kkt::Union{SparseKKTSystem, SparseCondensedKKTSystem}, primal, dual, M) = _regularize_diagonal!(kkt, primal, dual, M)
 
-function _initialize_sparse!(kkt::AbstractKKTSystem{T}) where T
-    fill!(kkt.reg, one(T))
-    fill!(kkt.pr_diag, one(T))
-    fill!(kkt.du_diag, zero(T))
-    fill!(kkt.hess, zero(T))
-    fill!(kkt.l_lower, zero(T))
-    fill!(kkt.u_lower, zero(T))
-    fill!(kkt.l_diag, one(T))
-    fill!(kkt.u_diag, one(T))
-    fill!(nonzeros(kkt.hess_com), zero(T)) # so that mul! in the initial primal-dual solve has no effect
+function _initialize_sparse!(kkt::AbstractKKTSystem{T}, M = allcolumns(kkt)) where {T}
+    @masked M begin
+        kkt.reg .= one(T)
+        kkt.pr_diag .= one(T)
+        kkt.du_diag .= zero(T)
+        kkt.hess .= zero(T)
+        kkt.l_lower .= zero(T)
+        kkt.u_lower .= zero(T)
+        kkt.l_diag .= one(T)
+        kkt.u_diag .= one(T)
+        nonzeros(kkt.hess_com) .= zero(T) # so that mul! in the initial primal-dual solve has no effect
+    end
+    return
 end
 
