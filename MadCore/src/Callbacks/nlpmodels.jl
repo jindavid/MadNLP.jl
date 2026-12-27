@@ -115,6 +115,9 @@ reformulations of the equality constraints and fixed variables.
 """
 abstract type AbstractCallback{T, VT, FH} end
 
+# The scaling of the constraints, for a batch with a column per instance
+con_scales(cb::AbstractCallback) = cb.con_scale
+
 """
     create_callback(
         ::Type{Callback},

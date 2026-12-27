@@ -24,7 +24,7 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
     get_unscaled_values
 # batches
 import MadCore: @masked, BatchVector, Mask,
-    allcolumns, colmap!, colmaps!, column, drop!, eval_f_wrapper!, foreach_column,
+    allcolumns, colmap!, colmaps!, column, con_scales, drop!, eval_f_wrapper!, foreach_column,
     foreach_instance!, mask!, nbatch, similar_batch
 import NLPModels: AbstractNLPModel, get_x0, obj
 import Printf: @sprintf

@@ -146,7 +146,7 @@ function reinitialize!(solver::AbstractMadNLPSolver{T}) where T
     end
     get_cnt(solver).tiny_step = false
     # an earlier solve may have stopped inside a restoration phase or a rescue
-    solver.resto_phase = solver.rescue = REGULAR
+    solver.resto_phase[1] = solver.rescue[1] = REGULAR
     push!(get_filter(solver), (get_theta_max(solver),-T(Inf)))
 
     return
@@ -196,16 +196,16 @@ function solve!(
 
     _reset_regions!(get_cnt(solver))
     try
-        if get_status(solver) == INITIAL
+        if all(==(INITIAL), solver.status)
             @notice(get_logger(solver),"This is $(introduce()), running with $(introduce(get_kkt(solver).linear_solver))\n")
             print_init(solver)
             @phase_region get_cnt(solver) :initialize_time initialize!(solver)
         else # resolving the problem
-            set_status!(solver, REGULAR)
+            fill!(solver.status, REGULAR)
             reinitialize!(solver)
         end
 
-        while get_status(solver) >= REGULAR
+        while any(b -> is_running(solver, b), allcolumns(solver))
             sweep!(solver)
         end
     catch e
@@ -253,147 +253,208 @@ function solve!(
     return stats
 end
 
+# Instance `b` leaves the iteration of the sweep: the masks of the later steps drop it.
+function leave!(solver::AbstractMadNLPSolver, b)
+    solver.ended[b] = true
+    masks = values(solver._masks)
+    ntuple(i -> drop!(masks[i], b), Val(length(masks)))
+    return
+end
+
+is_running(solver::AbstractMadNLPSolver, b) = solver.status[b] >= REGULAR || solver.rescue[b] != REGULAR
+
 color_status(status::Status) =
     status <= SOLVE_SUCCEEDED ? :green :
     status <= SOLVED_TO_ACCEPTABLE_LEVEL ? :blue : :red
 
 
-# One sweep of the solve loop takes the solver one iteration further: an iteration of the regular
-# phase, in four stages, or of the soft or of the robust restoration phase. If this phase failed, its
-# feasibility rescue follows and runs to its end. A step that ends the phase (`ended`) ends the sweep,
-# so that a phase entered in a sweep starts in the next one.
+# One sweep of the solve loop takes each instance one iteration further: an iteration of the regular
+# phase, in five stages, of the soft or of the robust restoration phase, or a step of the
+# feasibility rescue of a phase that failed. An instance that ends its iteration (`ended`) skips the
+# later steps of the sweep, so that a phase entered in a sweep starts in the next one.
 function sweep!(solver::AbstractMadNLPSolver)
-    solver.ended = false
-    # the stages of an iteration of the regular phase, as long as the iteration goes on
-    if get_status(solver) == REGULAR
-        evaluate_stage!(solver)
-        solver.ended || direction_stage!(solver)
-        solver.ended || step_stage!(solver)
-        solver.ended || update_stage!(solver)
-    end
+    fill!(solver.ended, false)
+    # the stages of an iteration of the regular phase, for the instances `R` whose iteration goes on
+    R = mask!(b -> solver.status[b] == REGULAR, solver._masks.regular, allcolumns(solver))
+    any(R) && evaluate_stage!(solver, R)
+    any(R) && setup_stage!(solver, R)
+    any(R) && direction_stage!(solver, R)
+    any(R) && step_stage!(solver, R)
+    any(R) && update_stage!(solver, R)
     restoration_step!(solver, RESTORE, start_restore!, restore_iteration!)
     restoration_step!(solver, ROBUST, start_robust!, robust_iteration!)
     rescue_step!(solver)
     return
 end
 
-# A stage of the regular phase ends the iteration with a status: that of the next phase or of the end
-# of the solve, or REGULAR (the second chance of the line search). The stages after it do not run. A
-# failure gets a rescue.
-function end_regular!(solver::AbstractMadNLPSolver, status::Status)
-    solver.ended = true
-    set_status!(solver, status)
+# A stage of the regular phase ends the iteration of an instance with a status: that of its next phase
+# or of the end of its solve, or REGULAR (the second chance of the line search). A failure gets a rescue.
+function end_regular!(solver::AbstractMadNLPSolver, b, status::Status)
+    leave!(solver, b)
+    solver.status[b] = status
     if status in (SEARCH_DIRECTION_BECOMES_TOO_SMALL, DIVERGING_ITERATES) && get_opt(solver).feasibility_fallback
-        solver.rescue = status
+        solver.rescue[b] = status
     end
     return
 end
 
-# An iteration of the restoration phase `phase`, RESTORE (soft) or ROBUST, if the solver is in it, after
+# An iteration of the restoration phase `phase`, RESTORE (soft) or ROBUST, of the instances in it, after
 # the start of the phase in its first one
 function restoration_step!(solver::AbstractMadNLPSolver, phase::Status, start!::F1, iteration!::F2) where {F1, F2}
-    get_status(solver) == phase && !solver.ended || return
+    S = empty!(solver._masks.restoration)
+    for b in allcolumns(solver)
+        solver.status[b] == phase && solver.rescue[b] == REGULAR && !solver.ended[b] && push!(S, b)
+    end
+    any(S) || return
     @phase_region get_cnt(solver) :restoration_time begin
-        if solver.resto_phase != phase
-            get_cnt(solver).restoration_cnt += 1
-            start!(solver)
-            solver.resto_phase = phase
+        start = empty!(solver._masks.start)
+        for b in S
+            solver.ended[b] = true
+            if solver.resto_phase[b] != phase
+                solver.icnt[b].restoration_cnt += 1
+                push!(start, b)
+            end
         end
-        iteration!(solver)
+        start!(solver, start)
+        for b in start
+            solver.resto_phase[b] = phase
+        end
+        iteration!(solver, S)
     end
     return
 end
 
-function end_phase!(solver::AbstractMadNLPSolver, status::Status)
-    solver.ended = true
-    solver.resto_phase = REGULAR
-    set_status!(solver, status)
+function end_phase!(solver::AbstractMadNLPSolver, b, status::Status)
+    leave!(solver, b)
+    solver.resto_phase[b] = REGULAR
+    solver.status[b] = status
     return
+end
+
+function reached_limit(solver::AbstractMadNLPSolver, b)
+    solver.icnt[b].k >= get_opt(solver).max_iter && return MAXIMUM_ITERATIONS_EXCEEDED
+    _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return MAXIMUM_WALLTIME_EXCEEDED
+    return nothing
 end
 
 # The stages of an iteration of the regular phase
 
-function evaluate_stage!(solver::AbstractMadNLPSolver)
-    if (get_cnt(solver).k != 0 && !get_opt(solver).jacobian_constant)
-        eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver))
+function evaluate_stage!(solver::AbstractMadNLPSolver, R)
+    sub = solver._masks.sub
+    if !get_opt(solver).jacobian_constant
+        eval_jac_wrapper!(solver, get_kkt(solver), get_x(solver), mask!(b -> solver.icnt[b].k != 0, sub, R))
     end
 
-    status, solver.sc = @phase_region get_cnt(solver) :convergence_time _check_convergence!(solver)
-    status === nothing || return end_regular!(solver, status)
+    @phase_region get_cnt(solver) :convergence_time _check_convergence!(solver, R)
 
     # evaluate Hessian
-    if (get_cnt(solver).k != 0 && !get_opt(solver).hessian_constant)
-        eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
+    if !get_opt(solver).hessian_constant
+        eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver), mask!(b -> solver.icnt[b].k != 0, sub, R))
     end
     return
 end
 
-# The barrier parameter and the Newton direction: the KKT system factorized with the inertia
-# correction, and solved.
-function direction_stage!(solver::AbstractMadNLPSolver)
+# The barrier parameter and the KKT system of the Newton step
+function setup_stage!(solver::AbstractMadNLPSolver, R)
     cnt = get_cnt(solver)
-    @phase_region cnt :barrier_time _update_barrier_parameter!(solver, solver.sc)
+    # the scaling of the termination tests, which evaluate_stage! computed at the same multipliers
+    @phase_region cnt :barrier_time _update_barrier_parameter!(solver, solver._work.sc, R)
 
-    # factorize the KKT system and solve Newton step
-    @trace(get_logger(solver), "Computing the Newton step.")
     @phase_region cnt :step_setup_time begin
-        set_aug_diagonal!(get_kkt(solver), solver)
-        set_aug_rhs!(solver, get_kkt(solver), get_c(solver), get_mu(solver))
-        dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), get_mu(solver), get_opt(solver).kappa_d)
+        set_aug_diagonal!(get_kkt(solver), solver, R)
+        set_aug_rhs!(solver, get_kkt(solver), get_c(solver), solver.mu, R)
+        dual_inf_perturbation!(primal(get_p(solver)), get_ind_llb(solver), get_ind_uub(solver), solver.mu, get_opt(solver).kappa_d, R)
     end
-    corrected = any(@phase_region cnt :inertia_time inertia_correction!(get_inertia_corrector(solver), solver, allcolumns(solver)))
-    corrected || end_regular!(solver, ROBUST)
     return
 end
 
-function step_stage!(solver::AbstractMadNLPSolver)
-    @phase_region get_cnt(solver) :line_search_time _line_search_step!(solver, allcolumns(solver))
-    status = solver._work.status[1]
-    status == LINESEARCH_SUCCEEDED || end_regular!(solver, status)
+# The Newton step: the KKT system factorized with the inertia correction, and solved
+function direction_stage!(solver::AbstractMadNLPSolver, R)
+    @trace(get_logger(solver), "Computing the Newton step.")
+    corrected = @phase_region get_cnt(solver) :inertia_time inertia_correction!(get_inertia_corrector(solver), solver, R)
+    for b in R
+        b in corrected || end_regular!(solver, b, ROBUST)
+    end
     return
 end
 
-function update_stage!(solver::AbstractMadNLPSolver)
-    @phase_region get_cnt(solver) :update_time _update_iterate!(solver)
-
-    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver))
-
-    # count consecutive shortened steps outside a watchdog
-    if get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && !wd.in_watchdog[1]
-        wd.shortened_iter[1] = get_cnt(solver).l == 1 ? 0 : wd.shortened_iter[1] + 1
+function step_stage!(solver::AbstractMadNLPSolver, R)
+    @phase_region get_cnt(solver) :line_search_time _line_search_step!(solver, R)
+    status = solver._work.status
+    for b in R
+        status[b] == LINESEARCH_SUCCEEDED || end_regular!(solver, b, status[b])
     end
+    return
+end
 
-    get_cnt(solver).k += 1
+function update_stage!(solver::AbstractMadNLPSolver, R)
+    @phase_region get_cnt(solver) :update_time _update_iterate!(solver, R)
+
+    eval_grad_f_wrapper!(solver, get_f(solver), get_x(solver), R)
+
+    wd = watchdog_state(solver)
+    for b in R
+        cnt = solver.icnt[b]
+        # count consecutive shortened steps outside a watchdog
+        if get_opt(solver).watchdog && wd !== nothing && !wd.in_watchdog[b]
+            wd.shortened_iter[b] = cnt.l == 1 ? 0 : wd.shortened_iter[b] + 1
+        end
+        cnt.k += 1
+    end
     @trace(get_logger(solver), "Proceeding to the next interior point iteration.")
     return
 end
 
 """
-    check_convergence!(solver, inf_total, compl)
+    check_convergence!(solver, R)
 
-Termination test of the regular phase, as in Ipopt. The solve succeeds when the scaled KKT error
-`inf_total` is below `tol` and the dual infeasibility, constraint violation and complementarity of
-the unscaled problem are below `dual_inf_tol`, `constr_viol_tol` and `compl_inf_tol`. An iterate
-is acceptable under the `acceptable_*` counterparts of the same four tolerances. `compl` is the
-complementarity at `mu = 0` that the convergence check has already computed (before the division
-by `sc`). Returns the termination status, or `nothing` to continue.
+Termination test of the regular phase, as in Ipopt, for the instances of the mask `R`. The solve
+succeeds when the scaled KKT error is below `tol` and the dual infeasibility, constraint violation and
+complementarity of the unscaled problem are below `dual_inf_tol`, `constr_viol_tol` and
+`compl_inf_tol`. An iterate is acceptable under the `acceptable_*` counterparts of the same four
+tolerances. The scaled measures are those that the convergence check has already computed; the
+scaling is that of the callback of each instance. An instance that meets the test ends its iteration
+with its status.
 """
-function check_convergence!(solver::AbstractMadNLPSolver, inf_total, compl)
+function check_convergence!(solver::AbstractMadNLPSolver, R)
     opt = get_opt(solver)
-    cnt = get_cnt(solver)
+    cb = get_cb(solver)
+    w = solver._work
+    inf_total, inf_du, constr_viol = w.v2, w.v3, w.v4
     # The unscaled measures cost one more reduction, so only an iterate that already meets a
     # scaled tolerance computes them.
-    if inf_total > max(opt.tol, opt.acceptable_tol)
-        cnt.acceptable_cnt = 0
-        return nothing
+    N = empty!(solver._masks.sub)
+    for b in R
+        # The test uses the measure inf_pr_orig in place of the slack residual; the filter and the
+        # barrier sub-problem keep the slack residual.
+        inf_total[b] = max(w.inf_pr_orig[b], solver.inf_du[b], solver.inf_compl[b])
+        if inf_total[b] > max(opt.tol, opt.acceptable_tol)
+            solver.icnt[b].acceptable_cnt = 0
+        else
+            push!(N, b)
+        end
     end
-    cb = get_cb(solver)
-    obj_scale = cb.obj_scale[]
-    (; inf_du, constr_viol) = get_unscaled_values(
+    any(N) || return
+    colmap!(
+        (; inf_du, constr_viol), get_unscaled_values, N,
         full(get_f(solver)), full(get_zl(solver)), full(get_zu(solver)), get_jacl(solver), get_c(solver),
         full(get_x(solver)), full(get_xl(solver)), full(get_xu(solver)),
-        cb.ind_eq, get_ind_ineq(solver), cb.con_scale, length(variable(get_x(solver))),
+        cb.ind_eq, get_ind_ineq(solver), con_scales(cb), n_variables(cb),
     )
+    for b in N
+        status = convergence_status!(solver, b, inf_total[b], solver.inf_compl[b] * w.sc[b], inf_du[b], constr_viol[b])
+        status === nothing || end_regular!(solver, b, status)
+    end
+    return
+end
+
+# The test of instance `b`, from the scaled KKT error `inf_total`, the complementarity `compl` at
+# `mu = 0` (before the division by `sc`), and `inf_du` and `constr_viol` of get_unscaled_values.
+# Returns the termination status, or `nothing` to continue.
+function convergence_status!(solver::AbstractMadNLPSolver, b, inf_total, compl, inf_du, constr_viol)
+    opt = get_opt(solver)
+    cnt = solver.icnt[b]
+    obj_scale = column(get_cb(solver), b).obj_scale[]
     inf_du /= obj_scale
     inf_compl = compl / obj_scale
     if inf_total <= opt.tol && inf_du <= opt.dual_inf_tol &&
@@ -412,49 +473,62 @@ end
 
 # The parts of the stages, each timed in its own field of the counters.
 
-# residuals, printing and termination tests; a status to stop with (or nothing) and sc
-function _check_convergence!(solver::AbstractMadNLPSolver{T}) where {T}
-    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver))
-    # one reduction on a GPU, so the host waits for the device once here
-    (; sd, sc, inf_pr, inf_du, inf_compl) = get_convergence_values(
-        get_y(solver), get_c(solver),
-        get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver),
-        full(get_f(solver)), full(get_zl(solver)), full(get_zu(solver)), get_jacl(solver), T(get_opt(solver).s_max),
-    )
-    set_inf_pr!(solver, inf_pr)
-    set_inf_du!(solver, inf_du)
-    set_inf_compl!(solver, inf_compl)
+# The scaling and the termination measures, in one reduction on a GPU, as a map of `colmaps!`
+residual_map(solver::AbstractMadNLPSolver{T}) where {T} = (
+    (; solver._work.sd, solver._work.sc, solver.inf_pr, solver.inf_du, solver.inf_compl), get_convergence_values,
+    get_y(solver), get_c(solver), complementarity_args(solver)...,
+    full(get_f(solver)), full(get_zl(solver)), full(get_zu(solver)), get_jacl(solver), T(get_opt(solver).s_max),
+)
 
-    print_iter(solver)
+# residuals, printing and termination tests, which end the solve of an instance or not
+function _check_convergence!(solver::AbstractMadNLPSolver{T}, R) where {T}
+    opt = get_opt(solver)
+    inf_pr_orig, norm_x = solver._work.inf_pr_orig, solver._work.v1
+    jtprod!(get_jacl(solver), get_kkt(solver), get_y(solver), R)
+    colmaps!(
+        R,
+        residual_map(solver),
+        # the measure of the convergence test, and the norm of the divergence test
+        (inf_pr_orig, norm, inf_pr_orig_entries!(solver, R), Inf),
+        (norm_x, norm, variable(get_x(solver)), Inf),
+    )
+
+    print_iter(solver, R)
 
     # evaluate termination criteria
     @trace(get_logger(solver), "Evaluating termination criteria.")
-    !(get_intermediate_callback(solver)(instance(solver), UserCallbackRegular())::Bool) && return (USER_REQUESTED_STOP, sc)
-    status = check_convergence!(solver, get_inf_total(solver), inf_compl * sc)
-    status === nothing || return (status, sc)
+    for b in R
+        !(get_intermediate_callback(solver)(instance(solver, b), UserCallbackRegular())::Bool) && end_regular!(solver, b, USER_REQUESTED_STOP)
+    end
+    check_convergence!(solver, R)
     # As in Ipopt, the iterates diverge when the primal variables grow past the tolerance.
     # A watchdog trial step may blow up the iterate before the rollback, so the test waits
     # until the watchdog ends.
-    !watchdog_active(solver, 1) &&
-        norm(variable(get_x(solver)), Inf) > get_opt(solver).diverging_iterates_tol && return (DIVERGING_ITERATES, sc)
-    get_cnt(solver).k >= get_opt(solver).max_iter && return (MAXIMUM_ITERATIONS_EXCEEDED, sc)
-    _now() - get_cnt(solver).start_time >= get_opt(solver).max_wall_time && return (MAXIMUM_WALLTIME_EXCEEDED, sc)
-    return (nothing, sc)
+    for b in R
+        !watchdog_active(solver, b) && norm_x[b] > opt.diverging_iterates_tol && end_regular!(solver, b, DIVERGING_ITERATES)
+    end
+    for b in R
+        limit = reached_limit(solver, b)
+        limit === nothing || end_regular!(solver, b, limit)
+    end
+    return
 end
 
-function _update_barrier_parameter!(solver::AbstractMadNLPSolver{T}, sc) where {T}
+function _update_barrier_parameter!(solver::AbstractMadNLPSolver{T}, sc, R) where {T}
     @trace(get_logger(solver), "Updating the barrier parameter.")
-    mu_prev = get_mu(solver)
-    update_barrier!(get_barrier(solver), solver, sc)
-    # The tiny-step flag is about the last step only: clear it whichever barrier rule ran.
-    get_cnt(solver).tiny_step = false
-    # A change of the barrier parameter keeps a watchdog going, with the reference values
-    # re-evaluated at the new μ: the barrier objective and its directional derivative are
-    # affine in μ. This deviates from Ipopt, which resets the watchdog here. A later rollback
-    # restores the direction computed for the old μ, which need not be a descent direction
-    # for the new barrier objective; the filter and θ tests still guard acceptance.
-    if watchdog_active(solver, 1) && get_mu(solver) != mu_prev
-        update_watchdog_reference!(watchdog_state(solver), 1, get_mu(solver))
+    mu_prev = copyto!(solver._work.mu_prev, solver.mu)
+    update_barrier!(get_barrier(solver), solver, sc, R)
+    for b in R
+        # The tiny-step flag is about the last step only: clear it whichever barrier rule ran.
+        solver.icnt[b].tiny_step = false
+        # A change of the barrier parameter keeps a watchdog going, with the reference values
+        # re-evaluated at the new μ: the barrier objective and its directional derivative are
+        # affine in μ. This deviates from Ipopt, which resets the watchdog here. A later rollback
+        # restores the direction computed for the old μ, which need not be a descent direction
+        # for the new barrier objective; the filter and θ tests still guard acceptance.
+        if watchdog_active(solver, b) && solver.mu[b] != mu_prev[b]
+            update_watchdog_reference!(watchdog_state(solver), b, solver.mu[b])
+        end
     end
     return
 end
@@ -514,42 +588,47 @@ function _line_search_step!(solver::AbstractMadNLPSolver{T}, R) where {T}
     return
 end
 
-function _update_iterate!(solver::AbstractMadNLPSolver{T}) where {T}
+function _update_iterate!(solver::AbstractMadNLPSolver{T}, M) where {T}
     @trace(get_logger(solver), "Updating primal-dual variables.")
-    copyto!(full(get_x(solver)), full(get_x_trial(solver)))
-    copyto!(get_c(solver), get_c_trial(solver))
-    set_obj_val!(solver, get_obj_val_trial(solver))
-    adjust_boundary!(get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
+    foreach_column(copyto!, M, full(get_x(solver)), full(get_x_trial(solver)))
+    foreach_column(copyto!, M, get_c(solver), get_c_trial(solver))
+    for b in M
+        solver.obj_val[b] = solver.obj_val_trial[b]
+    end
+    adjust_boundary!(get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), solver.mu, M)
 
-    axpy!(get_alpha(solver), dual(get_d(solver)), get_y(solver))
+    foreach_column(axpy!, M, solver.alpha, dual(get_d(solver)), get_y(solver))
 
-    get_zl_r(solver) .+= get_alpha_z(solver) .* dual_lb(get_d(solver))
-    get_zu_r(solver) .+= get_alpha_z(solver) .* dual_ub(get_d(solver))
+    @masked M begin
+        get_zl_r(solver) .+= solver.alpha_z .* dual_lb(get_d(solver))
+        get_zu_r(solver) .+= solver.alpha_z .* dual_ub(get_d(solver))
+    end
     reset_bound_dual!(
         primal(get_zl(solver)),
         primal(get_x(solver)),
         primal(get_xl(solver)),
-        get_mu(solver), get_opt(solver).kappa_sigma,
+        solver.mu, get_opt(solver).kappa_sigma, M,
     )
     reset_bound_dual!(
         primal(get_zu(solver)),
         primal(get_xu(solver)),
         primal(get_x(solver)),
-        get_mu(solver), get_opt(solver).kappa_sigma,
+        solver.mu, get_opt(solver).kappa_sigma, M,
     )
     return
 end
 
-# A restoration phase from the current point, in sweeps as in a solve: the soft phase, or the robust
-# phase with the feasibility rescue after a failure. Returns the status after it.
+# A restoration phase of the instances of a solver from their current points, in sweeps as in a
+# solve: the soft phase, or the robust phase with the feasibility rescue after a failure. Returns
+# the status after it: that of the one instance, or of each instance of a batch.
 restore!(solver::AbstractMadNLPSolver) = run_phase!(solver, RESTORE)
 robust!(solver::AbstractMadNLPSolver) = run_phase!(solver, ROBUST)
 function run_phase!(solver::AbstractMadNLPSolver, phase::Status)
-    set_status!(solver, phase)
-    while get_status(solver) == phase
+    fill!(solver.status, phase)
+    while any(==(phase), solver.status)
         sweep!(solver)
     end
-    return get_status(solver)
+    return nbatch(solver) == 1 ? get_status(solver) : solver.status
 end
 
 # The start of the soft restoration phase: the backup of the iterate, and the error there.
@@ -560,7 +639,7 @@ function start_restore!(solver::AbstractMadNLPSolver{T}) where {T}
     copyto!(dual(get__w1(solver)), get_y(solver))
     copyto!(dual(get__w2(solver)), get_c(solver))
 
-    solver.resto_error = get_F(
+    solver.resto_error[1] = get_F(
         get_c(solver),
         primal(get_f(solver)),
         primal(get_zl(solver)),
@@ -623,7 +702,7 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
         get_mu(solver),
     )
     # a trial point whose error is not finite (an evaluation at it failed) falls back too
-    if !(F_trial <= get_opt(solver).soft_resto_pderror_reduction_factor * solver.resto_error)
+    if !(F_trial <= get_opt(solver).soft_resto_pderror_reduction_factor * solver.resto_error[1])
         copyto!(primal(get_x(solver)), primal(get__w1(solver)))
         copyto!(get_y(solver), dual(get__w1(solver)))
         copyto!(get_c(solver), dual(get__w2(solver))) # restore the previous primal iterate
@@ -632,7 +711,7 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
 
     adjust_boundary!(get_x_lr(solver), get_xl_r(solver), get_x_ur(solver), get_xu_r(solver), get_mu(solver))
 
-    solver.resto_error = F_trial
+    solver.resto_error[1] = F_trial
 
     theta = get_theta(get_c(solver))
     varphi = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
@@ -660,7 +739,7 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
 
     set_inf_compl!(solver, get_inf_compl(get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), zero(T), sc))
     set_inf_compl_mu!(solver, get_inf_compl(get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), get_mu(solver), sc))
-    print_iter(solver)
+    print_iter(solver, allcolumns(solver))
 
     !get_opt(solver).hessian_constant && eval_lag_hess_wrapper!(solver, get_kkt(solver), get_x(solver), get_y(solver))
     set_aug_diagonal!(get_kkt(solver), solver)
@@ -677,6 +756,11 @@ function restore_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     set_ftype!(solver, "f")
     return
 end
+
+# (so far of a solver of one instance)
+restore_iteration!(solver::AbstractMadNLPSolver, S) = restore_iteration!(solver)
+start_restore!(solver::AbstractMadNLPSolver, M) = any(M) && start_restore!(solver)
+end_phase!(solver::AbstractMadNLPSolver, status::Status) = end_phase!(solver, 1, status)
 
 # Largest number of times one solve returns from a restoration phase that converged at a
 # feasible point; after that, such a phase ends the solve as infeasible.
@@ -717,15 +801,16 @@ function start_robust!(solver::AbstractMadNLPSolver)
 end
 
 # After a failure of the robust phase, a feasibility rescue follows, from the point where the phase
-# started, and the verdict on the phase comes after it: until then, the status is ROBUST.
-function end_robust!(solver::AbstractMadNLPSolver, status::Status)
+# started, and the verdict on the phase comes after it: until then, the status is ROBUST. (Called in
+# many places, and run once per phase: not inlined.)
+@noinline function end_robust!(solver::AbstractMadNLPSolver, b, status::Status)
     if get_opt(solver).feasibility_fallback && status in (RESTORATION_FAILED, SEARCH_DIRECTION_BECOMES_TOO_SMALL, INFEASIBLE_PROBLEM_DETECTED)
         RR::RobustRestorer = get_RR(solver)
         status == INFEASIBLE_PROBLEM_DETECTED && (RR.infeasible_seen = true)
-        solver.rescue = status
+        solver.rescue[b] = status
         status = ROBUST
     end
-    return end_phase!(solver, status)
+    return end_phase!(solver, b, status)
 end
 
 # One iteration of the robust restoration phase
@@ -759,7 +844,7 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
         get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver), RR.pp, RR.zp, RR.nn, RR.zn, zero(T), sc
     )
 
-    print_iter(solver; is_resto = true)
+    print_iter(solver, allcolumns(solver); is_resto = true)
     !(get_intermediate_callback(solver)(instance(solver), UserCallbackRobust())::Bool) && return end_robust!(solver, USER_REQUESTED_STOP)
 
     if max(RR.inf_pr_R, RR.inf_du_R, RR.inf_compl_R) <= get_opt(solver).tol
@@ -860,6 +945,11 @@ function robust_iteration!(solver::AbstractMadNLPSolver{T}) where {T}
     get_cnt(solver).t += 1
     return
 end
+
+# (so far of a solver of one instance)
+robust_iteration!(solver::AbstractMadNLPSolver, S) = robust_iteration!(solver)
+start_robust!(solver::AbstractMadNLPSolver, M) = any(M) && start_robust!(solver)
+end_robust!(solver::AbstractMadNLPSolver, status::Status) = end_robust!(solver, 1, status)
 
 # The second-order correction of the instances `S`, whose full step the line search rejected, with the
 # values of the line search. Returns whether the correction gives the step of each instance.
