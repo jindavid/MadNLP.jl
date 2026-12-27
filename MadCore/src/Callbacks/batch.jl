@@ -9,19 +9,23 @@ call (`BatchEvaluation`), also if there is only one.
 =#
 
 """
-    BatchedModels(models)
+    BatchedModels(models, all_models = nothing)
 
 The models `models` as the instances of a batch: `column(batch, b)` is `models[b]`. They must have
 the same numbers of variables and constraints, sparsity patterns of the Jacobian and of the
 Hessian, sense of optimization, and classes of bounds.
+
+With `all_models`, the instances are these models, which may be more than there are columns, and `models`
+stand in the columns at first: [`load_instances!`](@ref) reads one of the instances and puts it into a column.
 """
 struct BatchedModels{T, VT, M <: AbstractNLPModel{T}} <: NLPModels.AbstractBatchNLPModel{T, VT}
     models::Vector{M}
+    all_models::Union{Nothing, AbstractVector}
     # (no `meta`: the sizes, the starting points and the bounds are those of the models)
-    function BatchedModels(models::AbstractVector{M}) where {T, M <: AbstractNLPModel{T}}
+    function BatchedModels(models::AbstractVector{M}, @nospecialize(all_models = nothing)) where {T, M <: AbstractNLPModel{T}}
         isempty(models) && throw(ArgumentError("a batch needs at least one model"))
         foreach(m -> _check_sizes(m, first(models)), models)
-        return new{T, typeof(get_x0(first(models))), M}(collect(models))
+        return new{T, typeof(get_x0(first(models))), M}(collect(models), all_models)
     end
 end
 
@@ -36,6 +40,42 @@ column(nlp::BatchedModels, b) = nlp.models[b]
 get_minimize(nlp::BatchedModels) = get_minimize(first(nlp.models))
 
 BatchModelBarrier(nlp::BatchedModels) = nlp
+
+"""
+    ninstances(nlp)
+
+The number of instances of the model `nlp`. A batch model holds `nbatch(nlp)` of them at a time, a
+column each: by default all, otherwise those that [`load_instances!`](@ref) has put into its columns.
+"""
+ninstances(nlp) = nbatch(nlp)
+ninstances(nlp::BatchedModels) = (nlp.all_models === nothing ? nbatch(nlp) : length(nlp.all_models))::Int
+
+"""
+    load_instances!(nlp::NLPModels.AbstractBatchNLPModel, slots, instances)
+
+Put instance `instances[j]` of the batch model `nlp` into its column `slots[j]`, for each `j`: the data of its
+functions, and the columns of `x0`, `lvar`, `uvar`, `y0`, `lcon` and `ucon` of `nlp.meta`, in place. All
+instances have one structure, with bounds of the same classes. A model with more instances than
+columns ([`ninstances`](@ref)) has this method.
+
+The solver calls it when instances start, the first ones too, while all running instances wait: it should copy
+data that are ready. A model with this method can be used by one solver at a time.
+After an exception, the solver calls it again for each instance alone, and an instance that cannot be loaded, or
+whose bounds have other classes, ends alone with the status `INTERNAL_ERROR`. The evaluations still compute its
+column, with whatever data are in it, so they should return `NaN` rather than throw.
+"""
+function load_instances! end
+
+function load_instances!(nlp::BatchedModels, slots, instances)
+    for (b, k) in zip(slots, instances)
+        m = _like(nlp.models, nlp.all_models[k])
+        _check_sizes(m, first(nlp.models))
+        nlp.models[b] = m
+    end
+    return nlp
+end
+_like(models, m) = m
+_like(::Vector{<:ModelBarrier}, m) = ModelBarrier(m)
 
 """
     BatchColumnModel(nlp, b)
@@ -88,7 +128,7 @@ arrays are the arrays of the callbacks of the instances: the buffers (`con_buffe
 variables (`x_full`, `g_full`). `obj_scale` is a row, the scaling of the objectives; `free` holds
 the free variables, and the rows of their gradient and nonzeros.
 """
-struct BatchEvaluation{BM, MB, VT, V, F}
+struct BatchEvaluation{BM, MB, VT, V, F, C}
     nlp::BM
     con_buffer::MB
     jac_buffer::MB
@@ -100,6 +140,7 @@ struct BatchEvaluation{BM, MB, VT, V, F}
     x_full::Union{Nothing, MB}
     g_full::Union{Nothing, MB}
     free::F
+    bound_classes::C # those of the bounds of instance 1 (`_bound_classes`)
     obj::VT # the objectives of the instances, on the device of the batch
     obj_host::Vector{V}
     weights::VT # the weights of the objective in the Hessian
@@ -155,7 +196,9 @@ function create_callback(
     B = nbatch(nlp)
     cb1 = create_callback(CB, column(nlp, 1), FVT, EQT)
     cb1 isa SparseCallback || throw(ArgumentError("a batch model needs a SparseCallback"))
-    _check_bound_classes(nlp, _bound_classes(nlp, 1:1), 1:B)
+    bound_classes = _bound_classes(nlp, 1:1)
+    # (instances that will be loaded are checked then, by renew_callback)
+    ninstances(nlp) > B || _check_bound_classes(nlp, bound_classes, 1:B)
     # the arrays of values of the instances, a column per instance
     con_buffer, jac_buffer, grad_buffer, hess_buffer, con_scale, jac_scale =
         map(a -> batch(a, B), (cb1.con_buffer, cb1.jac_buffer, cb1.grad_buffer, cb1.hess_buffer, cb1.con_scale, cb1.jac_scale))
@@ -183,7 +226,7 @@ function create_callback(
         ) : nothing
     evaluation = BatchEvaluation(
         nlp, con_buffer, jac_buffer, grad_buffer, hess_buffer, con_scale, jac_scale, batch(fill!(similar(obj, 1), one(T)), B),
-        x_full, g_full, free, obj, Vector{T}(undef, B), similar(obj), Vector{T}(undef, B),
+        x_full, g_full, free, bound_classes, obj, Vector{T}(undef, B), similar(obj), Vector{T}(undef, B),
     )
     return BatchCallback(cols, evaluation)
 end
@@ -200,6 +243,34 @@ function _check_bound_classes(nlp, classes, cols)
         all(new .== old) || throw(ArgumentError("the instances of a batch must have bounds of the same classes, equal or finite for the same $name"))
     end
     return
+end
+
+"""
+    renew_callback(cb, nlp, M)
+
+The callback `cb` of the batch `nlp` for the instances that [`load_instances!`](@ref) has put into the columns of
+the mask `M`: without a scaling, and with their fixed variables.
+"""
+function renew_callback(cb::AbstractCallback, nlp, M)
+    cols = cb isa BatchCallback ? cb.cols : [cb]
+    # (the treatment has no effect without fixed variables, which a new instance must not have either)
+    fixed_variable_treatment = cb.fixed_handler isa RelaxBound ? RelaxBound : MakeParameter
+    for b in M
+        new = create_callback(SparseCallback, column(nlp, b), fixed_variable_treatment, typeof(cb.equality_handler))
+        cols[b] = _check_structure(new, cols[b])
+    end
+    return cb isa BatchCallback ? cb : only(cols)
+end
+function renew_callback(cb::TogetherCallback{T}, nlp, M) where {T}
+    _check_bound_classes(nlp, cb.bound_classes, collect(M))
+    @masked M begin
+        cb.con_scale .= one(T)
+        cb.jac_scale .= one(T)
+    end
+    foreach(b -> column(cb, b).obj_scale[] = one(T), M)
+    _copy_obj_scale!(cb)
+    cb.x_full === nothing || @masked M cb.x_full .= get_lvar(nlp)
+    return cb
 end
 
 # The data of a batch as the batch API takes them: a matrix, also for one instance
@@ -282,9 +353,10 @@ function set_obj_scale!(cb::TogetherCallback{T}, max_gradient::Real, M) where {T
     for b in M
         column(cb, b).obj_scale[] = min(one(T), max_gradient / norms[b])
     end
-    copyto!(cb.obj_scale.data, [column(cb, b).obj_scale[] for b in 1:nbatch(cb)])
+    _copy_obj_scale!(cb)
     return
 end
+_copy_obj_scale!(cb::TogetherCallback) = copyto!(cb.obj_scale.data, [column(cb, b).obj_scale[] for b in 1:nbatch(cb)])
 
 # and its results, matrices with a column per instance
 unpack_x!(x_full, cb::TogetherCallback{T, VT, <:MakeParameter}, x) where {T, VT} = copyto!(x_full, _full_point(cb.evaluation, x))
