@@ -74,30 +74,39 @@ function NLPModels.hess_coord!(m::PrecompileChainModel{T}, x::AbstractVector, y:
 end
 
 """
-    _precompile_solves(like; sizes = (100, 20000), presets = (ShiftedPreset, AugmentedPreset, CondensedPreset), options...)
+    _precompile_solves(like; sizes = (100, 20000), presets = (ShiftedPreset, AugmentedPreset, CondensedPreset), batches = (), options...)
 
 Solve `PrecompileChainModel`s stored in arrays like `like` (a `Vector`, `CuVector`, ...)
 with and without a fixed variable at each of `sizes`, since large problems use different
 reduction and scan kernels on a GPU, and run the restoration phases on a solved
 instance, which these problems never enter on their own. The first of `presets` (the
 caller's default) runs at every size, the others, whose barrier rules and iterative
-refinement differ, at the first size. `options` are passed to the solver (e.g.
-`linear_solver`). Models are built here so that, when this runs inside
+refinement differ, at the first size. Batches of two instances run at the first size under
+the presets `batches`, since their solver has a type of its own. `options` are passed to the
+solver (e.g. `linear_solver`). Models are built here so that, when this runs inside
 `@compile_workload`, the code compiled while building them is kept too.
 """
 function _precompile_solves(
-        like::AbstractVector; sizes = (100, 20000), presets = (ShiftedPreset, AugmentedPreset, CondensedPreset), options...,
+        like::AbstractVector; sizes = (100, 20000), presets = (ShiftedPreset, AugmentedPreset, CondensedPreset),
+        batches = (), options...,
     )
-    runs = [(preset, n) for (k, preset) in enumerate(presets) for n in (k == 1 ? sizes : sizes[1:1])]
-    for (preset, n) in runs, fixed in (false, true)
-        madnlp(PrecompileChainModel(n, like; fixed); print_level = ERROR, preset, options...)
+    runs = vcat(
+        [(preset, n, 1) for (k, preset) in enumerate(presets) for n in (k == 1 ? sizes : sizes[1:1])],
+        [(preset, first(sizes), 2) for preset in batches],
+    )
+    for (preset, n, B) in runs, fixed in (false, true)
+        nlp = PrecompileChainModel(n, like; fixed)
+        madnlp(B == 1 ? nlp : [nlp, nlp]; print_level = ERROR, preset, options...)
     end
-    for (preset, n) in runs
-        solver = MadNLPSolver(ModelBarrier(PrecompileChainModel(n, like));
-                              print_level = ERROR, max_iter = 30, preset, options...)
+    for (preset, n, B) in runs
+        nlp = ModelBarrier(PrecompileChainModel(n, like))
+        solver = MadNLPSolver(
+            B == 1 ? nlp : [nlp, nlp];
+            print_level = ERROR, max_iter = 30, preset, options...,
+        )
         solve!(solver)
         # restoration stops at the iteration limit, which a slower barrier rule may have reached
-        get_opt(solver).max_iter = get_cnt(solver).k + 30
+        get_opt(solver).max_iter = maximum(cnt -> cnt.k, solver.icnt) + 30
         restore!(solver)
         robust!(solver)
     end
@@ -232,31 +241,37 @@ function NLPModels.hess_dense!(nlp::HS15Model{T}, x, y, H::AbstractMatrix; obj_w
 end
 
 """
-    _precompile_gpu(VT, T, pkg; sizes = (100, 20000), presets = (ShiftedPreset, AugmentedPreset, CondensedPreset), linear_solvers = ())
+    _precompile_gpu(VT, T, pkg; sizes = (100, 20000), presets = (ShiftedPreset, AugmentedPreset, CondensedPreset), batches = presets[1:1], linear_solvers = ())
 
 The precompile workload of a GPU bundle (`pkg`, a name for the warnings): solve HS15 and the
 problems of [`_precompile_solves`](@ref) on arrays of type `VT{T}` (the first of `presets`
-at every one of `sizes`, the others at the first), and run [`_precompile_linear_solver`](@ref)
-for each of `linear_solvers`. A bundle calls this inside `@compile_workload` when its GPU
-is usable, so the GPU code compiled here is cached in the bundle's package image. Each
-step that fails (an unsupported routine, device busy, out of memory) is reported as a
-warning and the remaining steps still run; GPU code of a failed step compiles on first use.
+at every one of `sizes`, the others at the first, and batches at the first under `batches`), and
+run [`_precompile_linear_solver`](@ref) for each of `linear_solvers`. A bundle calls this
+inside `@compile_workload` when its GPU is usable, so the GPU code compiled here is cached
+in the bundle's package image. Each step that fails (an unsupported routine, device busy,
+out of memory) is reported as a warning and the remaining steps still run; GPU code of a
+failed step compiles on first use.
 """
 function _precompile_gpu(
         ::Type{VT}, ::Type{T}, pkg::String; sizes = (100, 20000),
-        presets = (ShiftedPreset, AugmentedPreset, CondensedPreset), linear_solvers = (),
+        presets = (ShiftedPreset, AugmentedPreset, CondensedPreset), batches = presets[1:1], linear_solvers = (),
     ) where {VT, T}
     like = VT{T}(undef, 0)
-    _precompile_step(pkg, "HS15") do
-        madnlp(MadCore.SparseWrapperModel(VT, HS15Model(; T)); print_level = ERROR)
+    hs15() = MadCore.SparseWrapperModel(VT, HS15Model(; T))
+    _precompile_step(() -> madnlp(hs15(); print_level = ERROR), pkg, "HS15")
+    # The entry points a script's calls `madnlp(model; print_level)` and `madnlp(models; print_level)`
+    # compile (`model` is `@nospecialize`). A call from this function does not keep them in the package image.
+    for M in (AbstractNLPModel, AbstractVector{<:AbstractNLPModel})
+        precompile(Core.kwcall, (@NamedTuple{print_level::MadCore.LogLevels}, typeof(madnlp), M))
     end
-    # The entry point a script's `madnlp(model; print_level)` call compiles (`model` is
-    # `@nospecialize`). A call from this function does not keep it in the package image.
-    precompile(Core.kwcall, (@NamedTuple{print_level::MadCore.LogLevels}, typeof(madnlp), AbstractNLPModel))
     for (k, preset) in enumerate(presets)
         _precompile_step(pkg, string(preset)) do
             _precompile_solves(like; sizes = k == 1 ? sizes : sizes[1:1], presets = (preset,))
         end
+    end
+    isempty(batches) || _precompile_step(pkg, "batches") do
+        madnlp([hs15(), hs15()]; print_level = ERROR)
+        _precompile_solves(like; sizes = sizes[1:1], presets = (), batches)
     end
     for linear_solver in linear_solvers
         _precompile_step(() -> _precompile_linear_solver(like, linear_solver), pkg, string(linear_solver))
