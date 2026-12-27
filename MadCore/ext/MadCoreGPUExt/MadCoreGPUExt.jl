@@ -11,7 +11,6 @@ import KernelAbstractions
 import GPUArraysCore: AbstractGPUVector, AbstractGPUMatrix, AbstractGPUArray, @allowscalar
 import GPUArrays: AbstractGPUSparseMatrixCSC
 # Kernels
-import AcceleratedKernels   # the merged reductions of IPM/kernels.jl
 import KernelAbstractions: @kernel, @index, synchronize, @Const, get_backend, @localmem, @synchronize
 
 import MadCore: NLPModels
@@ -26,8 +25,11 @@ import MadCore:
     factorize_cholesky!, factorize_lu!, factorize_qr!, factorize_evd!, factorize_bunchkaufman!,
     solve_cholesky!, solve_lu!, solve_qr!, solve_evd!, solve_bunchkaufman!
 import MadCore:
-    get_barrier_term, get_varphi, get_inf_du, get_inf_compl, get_min_complementarity, get_average_complementarity,
-    get_varphi_d, get_alpha_max, get_alpha_z, get_rel_search_norm, SubVector, count_lu_bounds, foreach_column, @masked
+    get_inf_du, get_inf_compl, get_min_complementarity, get_average_complementarity,
+    get_alpha_max, get_alpha_z, get_sd, get_sc, get_theta, get_barrier_term, get_varphi, get_varphi_d, get_rel_search_norm,
+    get_convergence_values, get_line_search_values, get_trial_values, get_quality_steps, get_quality_compl,
+    get_unscaled_values, _norms_inf, SubVector, count_lu_bounds,
+    _rows, column, colmap, column_reductions, ColumnReductions, foreach_column, @masked
 
 const AbstractGPUVectorOrSubVector{T, VT <: AbstractGPUVector{T}} = Union{AbstractGPUVector{T}, SubVector{T, VT}}
 

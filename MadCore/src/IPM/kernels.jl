@@ -452,7 +452,7 @@ function get_unscaled_values(f, zl, zu, jacl, c, x, xl, xu, ind_eq, ind_ineq, co
     n, ne, ns = length(f), length(ind_eq), length(ind_ineq)
     o = zero(T)
     # one reduction over the entries of f, the equality rows and the slacks, laid end to end
-    inf_du, constr_viol = _index_mapreduce(
+    inf_du, constr_viol = mapreduce(
         function (i)
             return @inbounds if i <= n
                 d = abs(f[i] - zl[i] + zu[i] + jacl[i])
@@ -468,15 +468,11 @@ function get_unscaled_values(f, zl, zu, jacl, c, x, xl, xu, ind_eq, ind_ineq, co
             end
         end,
         (a, b) -> (max(a[1], b[1]), max(a[2], b[2])),
-        1:(n + ne + ns), f;
+        1:(n + ne + ns);
         init = (o, o),
     )
     return (; inf_du, constr_viol)
 end
-
-# `mapreduce(f, op, itr; init)` over an index range `itr` whose mapped function reads arrays like
-# `x`; MadCoreGPUExt runs it on the device of a GPU array `x`.
-_index_mapreduce(f, op, itr, x; init) = mapreduce(f, op, itr; init)
 
 """
     get_quality_steps(x, xl, xu, dx, zl_r, zu_r, dzl, dzu, tau)
