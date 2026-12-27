@@ -9,6 +9,8 @@ inner products and of ‖q‖² of the step in one copy, and adds them in the sa
 column_reductions(::typeof(MadCore._kdot), x::GPUColumns, y) = column_reductions(dot, x, y)
 column_reductions(::typeof(MadCore._knorm), x::GPUColumns) = column_reductions(norm, x, 2)
 
+MadCore._flexible_by_default(::GPUBatch) = true
+
 const MGS_GROUP = 256
 const MGS_CHUNKS = 8
 
