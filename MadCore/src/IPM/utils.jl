@@ -60,6 +60,10 @@ function update!(stats::MadNLPExecutionStats, solver::AbstractMadNLPSolver)
     return update_values!(stats, solver)
 end
 _vectors(stats) = (stats.solution, stats.multipliers, stats.multipliers_L, stats.multipliers_U, stats.constraints)
+function _set_vectors!(stats, x, y, zl, zu, c)
+    stats.solution, stats.multipliers, stats.multipliers_L, stats.multipliers_U, stats.constraints = x, y, zl, zu, c
+    return
+end
 
 # The vectors of the results, of one instance or, with a column per instance, of a batch model
 function unpack_solution!(x, y, zl, zu, c, solver::AbstractMadNLPSolver)

@@ -42,6 +42,21 @@ function madnlp(@nospecialize(models::AbstractVector{<:AbstractNLPModel}); speci
     return Base.invokelatest(_madnlp, batch; kwargs...)
 end
 
+"""
+    madnlp(nlp::NLPModels.AbstractBatchNLPModel; options...)
+
+Solve the instances of the model `nlp` of the batch API of NLPModels as `madnlp(models)` does, with
+evaluations of all instances in one call. The model is wrapped in a `MadNLP.BatchModelBarrier`,
+unless `specialize_model = true`.
+
+With fixed variables, the results can differ from those of the models, at times also the status: the
+callback of one model takes a new point for the last one if their 2-norms are equal, and does not
+evaluate it. That of a batch model evaluates each new point.
+"""
+function madnlp(@nospecialize(nlp::NLPModels.AbstractBatchNLPModel); specialize_model::Bool = false, kwargs...)
+    return Base.invokelatest(_madnlp, specialize_model ? nlp : BatchModelBarrier(nlp); kwargs...)
+end
+
 function _madnlp(nlp::Union{AbstractNLPModel, NLPModels.AbstractBatchNLPModel}; kwargs...)
     solver = MadNLPSolver(nlp; kwargs...)
     # The solver type depends on runtime options, so it is not inferred here. A direct
@@ -210,6 +225,8 @@ barrier update; otherwise it is ignored with a warning.
 A second `solve!` starts from the starting point of the model, with the multipliers of the first one.
 
 The solver of a batch of models returns, and takes as `stats`, a vector of `MadNLPExecutionStats`.
+Those of a model of the batch API get new vectors in each solve, which on a GPU are the columns of one
+array for all instances: `copy` a vector to keep it without the others.
 """
 solve!(solver::AbstractMadNLPSolver; kwargs...) = solve!(solver, execution_stats(solver, get_nlp(solver)); kwargs...)
 function solve!(solver::AbstractMadNLPSolver, stats::Union{MadNLPExecutionStats, AbstractVector{<:MadNLPExecutionStats}}; kwargs...)
@@ -288,12 +305,23 @@ end
 # The results of the solver of one model, or of a batch of models
 execution_stats(solver, nlp) = MadNLPExecutionStats(instance(solver))
 function execution_stats(solver, nlp::NLPModels.AbstractBatchNLPModel)
+    # (`update_stats!` sets the vectors for a model evaluated in one call)
     nlp1 = get_nlp(instance(solver, 1))
-    return [MadNLPExecutionStats(undef, instance(solver, b), get_nvar(nlp1), get_ncon(nlp1)) for b in allcolumns(solver)]
+    sizes = get_cb(solver) isa MadCore.TogetherCallback ? (0, 0) : (get_nvar(nlp1), get_ncon(nlp1))
+    return [MadNLPExecutionStats(undef, instance(solver, b), sizes...) for b in allcolumns(solver)]
 end
 update_stats!(stats::MadNLPExecutionStats, solver) = update!(stats, instance(solver))
 function update_stats!(stats::AbstractVector{<:MadNLPExecutionStats}, solver)
-    foreach(b -> _unpack_solution!(MadCore._vectors(stats[b]), instance(solver, b)), allcolumns(solver))
+    if get_cb(solver) isa MadCore.TogetherCallback
+        # the vectors of all instances of a batch model together: those of an instance are their columns
+        nlp1 = get_nlp(instance(solver, 1))
+        n, m = get_nvar(nlp1), get_ncon(nlp1)
+        vectors = map(len -> similar_batch(get_y(solver), len), (n, m, n, n, m))
+        _unpack_solution!(vectors, solver)
+        foreach(b -> MadCore._set_vectors!(stats[b], map(A -> owned_column(A, b), vectors)...), allcolumns(solver))
+    else
+        foreach(b -> _unpack_solution!(MadCore._vectors(stats[b]), instance(solver, b)), allcolumns(solver))
+    end
     foreach(b -> MadCore.update_values!(stats[b], instance(solver, b)), allcolumns(solver))
     return stats
 end

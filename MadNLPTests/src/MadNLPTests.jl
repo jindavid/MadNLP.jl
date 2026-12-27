@@ -462,6 +462,7 @@ include("Instances/dummy_qp.jl")
 include("Instances/hs15.jl")
 include("Instances/hs15nohessian.jl")
 include("Instances/nls.jl")
+include("Instances/stacked_models.jl")
 include("Instances/twostage_qp.jl")
 
 end # module

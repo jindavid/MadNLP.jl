@@ -24,9 +24,9 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
     get_convergence_values, get_line_search_values, get_trial_values, get_quality_steps, get_quality_compl,
     get_unscaled_values
 # batches
-import MadCore: @masked, BatchedModels, BatchMatrix, BatchVector, Mask,
+import MadCore: @masked, BatchCallback, BatchedModels, BatchMatrix, BatchModelBarrier, BatchVector, Mask,
     allcolumns, batch, colmap!, colmaps!, column, con_scales, drop!, eval_f_wrapper!, fail!, foreach_column,
-    foreach_instance!, mask!, nbatch, prepare_models!, similar_batch
+    foreach_instance!, mask!, nbatch, owned_column, prepare_models!, similar_batch
 import NLPModels: AbstractNLPModel, get_ncon, get_nvar, get_x0, obj
 import Printf: @sprintf
 

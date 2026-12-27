@@ -439,6 +439,7 @@ end
         singles = [second_solve(model; options...) for model in models]
         @test all(r -> r.status in (MadNLP.SOLVE_SUCCEEDED, MadNLP.INFEASIBLE_PROBLEM_DETECTED), singles)
         @test all(same_stats.(second_solve(models; options...), singles))
+        @test all(same_stats.(second_solve(MadNLPTests.StackedModels(models); options...), singles))
     end
     # HS15 from a point outside its bounds, where a second solve starts and these KKT systems take
     # the square root of a negative number
@@ -552,9 +553,52 @@ MadNLP.introduce(::TogetherSolver) = "LDL, all instances together"
         @test last.(ls.calls[solves]) == last.(ls.calls[starts])
     end
 
+    # a model of the batch API, evaluated in one call: the solves of its instances, bit for bit
+    # (`jtprod!` gives the multipliers of fixed variables only)
+    @testset "$n instances of a model of the batch API" for n in (3, 1)
+        fixed = MadNLPTests.fixed_max_models()
+        for options in ((;), (; preset = MadNLP.CondensedPreset)), (family, jtprod_available) in ((models, true), (fixed, true), (fixed, false))
+            results = madnlp(MadNLPTests.StackedModels(family[1:n]; jtprod_available); print_level = MadNLP.ERROR, options...)
+            @test all(same_stats.(results, [madnlp(model; print_level = MadNLP.ERROR, options...) for model in family[1:n]]))
+        end
+    end
+    # the starting multipliers get the scaling and the sign of the objective of each instance, and the
+    # unscaled tolerances read the scaling of its constraints
+    @testset "scaling of a model of the batch API" begin
+        family = MadNLPTests.fixed_max_models()
+        options = (; nlp_scaling_max_gradient = 0.1, print_level = MadNLP.ERROR)
+        foreach(model -> model.meta.y0 .= madnlp(model; options...).multipliers, family)
+        singles = [madnlp(model; dual_initialized = true, options...) for model in family]
+        @test all(same_stats.(madnlp(MadNLPTests.StackedModels(family); dual_initialized = true, options...), singles))
+        family = MadNLPTests.restoration_models([1.0, 1.0e6, 1.0e6, 1.0e6])
+        singles = [madnlp(model; tol = 1.0e-2, print_level = MadNLP.ERROR) for model in family]
+        @test all(same_stats.(madnlp(MadNLPTests.StackedModels(family); tol = 1.0e-2, print_level = MadNLP.ERROR), singles))
+    end
+    # A value that is not finite concerns its instance: at the first point it ends this instance, and in
+    # the line search the step gets shorter.
+    @testset "invalid numbers of an instance of a model of the batch API" begin
+        failing() = [FailingModel(model; nans = b == 2 ? (; obj = 1) : (;)) for (b, model) in enumerate(models)]
+        results = madnlp(MadNLPTests.StackedModels(failing()); print_level = MadNLP.ERROR)
+        @test [r.status for r in results] == [MadNLP.SOLVE_SUCCEEDED, MadNLP.INVALID_NUMBER_OBJECTIVE, MadNLP.SOLVE_SUCCEEDED]
+        @test all(same_stats.(results, madnlp(failing(); print_level = MadNLP.ERROR)))
+        logs = [line_search_model(c, x0) for (c, x0) in LINE_SEARCH_CASES]
+        @test all(same_stats.(madnlp(MadNLPTests.StackedModels(logs); print_level = MadNLP.ERROR), [madnlp(model; print_level = MadNLP.ERROR) for model in logs]))
+    end
+    # An exception ends all instances that are evaluated; those that have finished keep their results.
+    @testset "an exception of a model of the batch API" begin
+        family(; options...) = [FailingModel(MadNLPTests.HS15Model(; x0, dense = false); options...) for x0 in ([1.0, 1.0], [-2.0, 1.0], [0.5, 3.0], [3.0, -1.0])]
+        singles = [madnlp(model; print_level = MadNLP.ERROR) for model in family()]
+        sweeps = minimum(r -> r.iter, singles) # the first instance finishes in the sweep whose Hessian throws
+        results = madnlp(MadNLPTests.StackedModels(family(; throws = (; hess = sweeps + 1))); print_level = MadNLP.ERROR)
+        for (r, s) in zip(results, singles)
+            @test s.iter == sweeps ? same_stats(r, s) : r.status == MadNLP.INTERNAL_ERROR
+        end
+        @test count(r -> r.status == MadNLP.SOLVE_SUCCEEDED, results) in 1:3
+    end
     @testset "options and models that a batch does not take" begin
         @test_throws ArgumentError madnlp(models; kkt_system = MadNLP.DenseKKTSystem, linear_solver = MadNLP.LapackCPUSolver, print_level = MadNLP.ERROR)
         @test_throws ArgumentError madnlp(models; hessian_approximation = MadNLP.CompactLBFGS, print_level = MadNLP.ERROR)
+        @test_throws ArgumentError madnlp(MadNLPTests.StackedModels(models[1:1]); hessian_approximation = MadNLP.CompactLBFGS, print_level = MadNLP.ERROR)
         # dense models: a dense KKT system
         @test_throws ArgumentError madnlp([MadNLPTests.HS15Model(), MadNLPTests.HS15Model()]; print_level = MadNLP.ERROR)
         # models of two structures
