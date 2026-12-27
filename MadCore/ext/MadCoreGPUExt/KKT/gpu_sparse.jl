@@ -273,7 +273,7 @@ function MadCore.get_sparse_condensed_ext(
     hess_com_ptrptr = MadCore.getptr(hess_com_ptr, by = by)
     jt_csc_ptrptr = MadCore.getptr(jt_csc_ptr, by = by)
 
-    diag_map_to, diag_map_fr = get_diagonal_mapping(hess_com.colPtr, hess_com.rowVal)
+    diag_map_to, diag_map_fr = get_diagonal_mapping(getcolptr(hess_com), rowvals(hess_com))
 
     return (
         jptrptr = jptrptr,

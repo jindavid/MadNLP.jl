@@ -48,6 +48,7 @@ REQUIRE_METAL && !Metal.functional() && error("MADNLP_REQUIRE_METAL=1, but Metal
         # include("sparsekkt_cuda.jl")
         include("schur_cuda_test.jl")
         include("zero_compile_cuda.jl")
+        include("batch_cuda.jl")
     end
     if HAS_AMDGPU && AMDGPU.functional()
         test_augmented_transfer(ROCArray, MadCore.LapackROCmSolver)

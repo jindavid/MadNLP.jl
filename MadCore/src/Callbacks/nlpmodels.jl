@@ -1093,7 +1093,7 @@ function update_x!(fixed_handler::MakeParameter, x::AbstractVector)
     fixed_handler.hash_x[] = idx
     # Update x_full
     free = fixed_handler.free
-    fixed_handler.x_full[free] .= x
+    _rows(fixed_handler.x_full, free) .= x
     return
 end
 
