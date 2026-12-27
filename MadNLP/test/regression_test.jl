@@ -120,7 +120,10 @@ end
     # Blocking primal step (alpha_pr < 1), no dual step (alpha_du = 1):
     # only the primal residual contributes to the quality function.
     MadNLP.primal(step_aff)[1] = 1e3
-    q(res_primal, res_dual) = MadNLP._evaluate_quality_function(solver, 1.0, step_aff, step_cen, res_primal, res_dual)
+    phi, sigma = MadNLP.BatchVector([0.0]), MadNLP.BatchVector([1.0])
+    q(res_primal, res_dual) = MadNLP._evaluate_quality_function!(
+        solver, phi, sigma, step_aff, step_cen, [res_primal], [res_dual], MadNLP.allcolumns(solver),
+    )[1]
     q0 = q(0.0, 0.0)
     @test q(1.0, 0.0) > q0
     @test q(0.0, 1.0) ≈ q0
@@ -132,22 +135,27 @@ end
     MadNLP.initialize!(solver)
     MadNLP.set_aug_diagonal!(solver.kkt, solver)
     MadNLP.factorize_wrapper!(solver)
-    # Build the affine and centering steps as in `get_adaptive_mu`
-    step_aff, step_cen = solver._w3, solver._w4
+    # Build the affine and centering steps as in `set_adaptive_mu!`, on the vectors of the instance
+    inst = MadNLP.instance(solver)
+    step_aff, step_cen = inst._w3, inst._w4
     MadNLP.set_aug_rhs!(solver, solver.kkt, solver.c, 0.0)
-    res_primal = norm(MadNLP.dual(solver.p))
-    res_dual = norm(MadNLP.primal(solver.p))
-    copyto!(MadNLP.full(step_aff), MadNLP.full(solver.p))
-    MadNLP.solve_kkt!(solver.kkt, step_aff)
-    mu = MadNLP.get_average_complementarity(solver)
+    res_primal = norm(MadNLP.dual(inst.p))
+    res_dual = norm(MadNLP.primal(inst.p))
+    copyto!(MadNLP.full(step_aff), MadNLP.full(inst.p))
+    MadNLP.solve_kkt!(inst.kkt, step_aff)
+    mu = MadNLP.get_average_complementarity(inst)
     MadNLP.set_centering_aug_rhs!(solver, solver.kkt, mu)
-    copyto!(MadNLP.full(step_cen), MadNLP.full(solver.p))
-    MadNLP.solve_kkt!(solver.kkt, step_cen)
+    copyto!(MadNLP.full(step_cen), MadNLP.full(inst.p))
+    MadNLP.solve_kkt!(inst.kkt, step_cen)
 
-    q(sigma) = MadNLP._evaluate_quality_function(solver, sigma, step_aff, step_cen, res_primal, res_dual)
+    M = MadNLP.allcolumns(solver)
+    q(sigma) = MadNLP._evaluate_quality_function!(
+        solver, MadNLP.BatchVector([0.0]), MadNLP.BatchVector([sigma]), solver._w3, solver._w4, [res_primal], [res_dual], M,
+    )[1]
     barrier = MadNLP.QualityFunctionUpdate(; max_gs_iter = 100, sigma_tol = 1e-10)
     sigma_lb, sigma_ub = 1e-6, 1.0
-    sigma_gs = MadNLP._run_golden_search!(solver, barrier, sigma_lb, sigma_ub, step_aff, step_cen, res_primal, res_dual)
+    solver._work.golden[1].sigma_1, solver._work.golden[1].sigma_2 = sigma_lb, sigma_ub
+    sigma_gs = MadNLP._run_golden_search!(solver, barrier, solver._w3, solver._w4, [res_primal], [res_dual], M)[1]
     grid = range(sigma_lb, sigma_ub; length = 10_001)
     q_grid = minimum(q, grid)
     @test q(sigma_gs) <= q_grid + 1e-8 * abs(q_grid)

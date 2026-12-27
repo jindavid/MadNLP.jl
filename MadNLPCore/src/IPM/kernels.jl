@@ -33,6 +33,9 @@ function set_aug_diagonal!(kkt::ScaledSparseKKTSystem{T}, solver::AbstractMadNLP
 end
 
 # Termination measures and the initial right-hand side of MadNLPSolver
+# The arguments of the complementarity measures get_inf_compl, get_inf_compl_R and get_F
+complementarity_args(solver::AbstractMadNLPSolver) =
+    (get_x_lr(solver), get_xl_r(solver), get_zl_r(solver), get_xu_r(solver), get_x_ur(solver), get_zu_r(solver))
 get_inf_barrier(solver::AbstractMadNLPSolver) = max(get_inf_pr(solver),get_inf_du(solver),get_inf_compl_mu(solver))
 # Violation of the bounds l <= g <= u by g; zero inside them.
 bound_violation(g, l, u) = max(l - g, g - u, zero(g))
