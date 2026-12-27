@@ -61,7 +61,7 @@ function update!(stats::MadNLPExecutionStats, solver::AbstractMadNLPSolver)
 end
 _vectors(stats) = (stats.solution, stats.multipliers, stats.multipliers_L, stats.multipliers_U, stats.constraints)
 
-# The vectors of the results of one instance
+# The vectors of the results, of one instance or, with a column per instance, of a batch model
 function unpack_solution!(x, y, zl, zu, c, solver::AbstractMadNLPSolver)
     cb = get_cb(solver)
     unpack_x!(x, cb, variable(get_x(solver)))
