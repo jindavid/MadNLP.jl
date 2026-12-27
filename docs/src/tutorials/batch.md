@@ -58,7 +58,9 @@ in its uniform batch mode. This holds for the KKT systems of the presets, `Spars
 the KKT systems and their linear solves run one instance after the other. The option
 `cudss_uniform_batch = false` gives each instance a cuDSS solver of its own, and so do the options that the
 uniform batch does not have: `cudss_deterministic`, `cudss_ir`, `cudss_analysis_each_factorization` and
-`cudss_reanalyze_on_improve`.
+`cudss_reanalyze_on_improve`. The uniform batch has two defaults of its own: the Cholesky factorization
+`"algo1"` of cuDSS, which `cudss_factorization_alg` replaces, and nested dissection down to leaves of about
+four rows, which `cudss_reordering_alg` replaces.
 
 GMRES refines the solves of `ShiftedPreset`. A batch of several instances on a GPU uses its flexible
 form, which takes fewer solves and more memory; `krylov_flexible = false` selects the form of a
