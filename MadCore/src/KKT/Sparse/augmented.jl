@@ -4,7 +4,7 @@
 Implement the [`AbstractReducedKKTSystem`](@ref) in sparse COO format.
 
 """
-struct SparseKKTSystem{T, VT, MT, QN, LS, VI, VI32, OPS, C} <: AbstractReducedKKTSystem{T, VT, MT, QN}
+struct SparseKKTSystem{T, VT, MT, QN, LS, VI, VI32, OPS, R, C} <: AbstractReducedKKTSystem{T, VT, MT, QN}
     hess::VT
     jac_callback::VT
     jac::VT
@@ -36,6 +36,7 @@ struct SparseKKTSystem{T, VT, MT, QN, LS, VI, VI32, OPS, C} <: AbstractReducedKK
     ind_ub::VI
     # operators for the products with hess_com and jac_com
     ops::OPS
+    rows::R # the maps of the GPU kernels to the rows of the bounds and of the sparse matrices (kernel_rows)
     cols::C # the KKT systems of the instances of a batch; `nothing` for one instance
 end
 
@@ -175,6 +176,7 @@ function _sparse_kkt_system(cb::SparseCallback, d)
         d.linear_solver,
         d.ind_ineq, cb.ind_lb, cb.ind_ub,
         d.ops,
+        kernel_rows(d.reg, cb.ind_lb, cb.ind_ub, d.hess_com, d.jac_com),
     )
 end
 

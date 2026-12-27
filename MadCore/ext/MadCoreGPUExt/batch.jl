@@ -8,6 +8,8 @@
 # the batch operations slow to infer.)
 const GPUData{T} = Union{AbstractGPUMatrix{T}, SubArray{T, 2, <:AbstractGPUArray{T}}}
 const GPUBatch{T} = MadCore.BatchMatrix{T, <:GPUData{T}}
+# The arrays of the KKT systems: the vectors of one instance, or those of a batch
+const GPUValues{T} = Union{AbstractGPUVector{T}, GPUBatch{T}}
 # The columns that a kernel reduces: those of a batch of any size, and the vector of one instance
 const GPUColumns{T} = Union{GPUBatch{T}, MadCore.BatchMatrix{T, <:AbstractGPUVectorOrSubVector{T}}, AbstractGPUVectorOrSubVector{T}}
 _data_of(A::MadCore.BatchMatrix) = A.data
