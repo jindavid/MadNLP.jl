@@ -91,8 +91,8 @@ end
 # runs without the watchdog.
 watchdog_state(solver::AbstractMadNLPSolver) =
     hasfield(typeof(solver), :watchdog) ? get_watchdog(solver) : nothing
-watchdog_active(solver::AbstractMadNLPSolver) =
-    get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && wd.in_watchdog
+watchdog_active(solver::AbstractMadNLPSolver, b) =
+    get_opt(solver).watchdog && (wd = watchdog_state(solver)) !== nothing && wd.in_watchdog[b]
 
 get_theta(solver::AbstractMadNLPSolver) = get_theta(get_c(solver))
 get_varphi(solver::AbstractMadNLPSolver) = get_varphi(get_obj_val(solver), get_x_lr(solver), get_xl_r(solver), get_xu_r(solver), get_x_ur(solver), get_mu(solver))
