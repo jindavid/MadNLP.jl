@@ -15,6 +15,7 @@ mutable struct MadNLPSolver{
         ICB,
         BU <: AbstractBarrierUpdate{T},
         CNT <: MadNLPCounters,
+        ICNT <: MadNLPCounters,
     } <: AbstractMadNLPSolver{T}
 
     nlp::Model
@@ -23,7 +24,8 @@ mutable struct MadNLPSolver{
 
     opt::MadNLPOptions{T}
     barrier::BU   # opt.barrier with its concrete type, so that the barrier update is dispatched statically
-    cnt::CNT
+    cnt::CNT # the timers of the solver, and the counters of a solver of one instance
+    icnt::BatchVector{ICNT} # the counters of each instance; for one instance, `cnt`
     logger::MadNLPLogger
 
     n::Int # number of variables (after reformulation)
@@ -31,6 +33,8 @@ mutable struct MadNLPSolver{
     nlb::Int
     nub::Int
 
+    # The solver holds a batch of instances; that of one model, a batch of one. Its numbers are
+    # `BatchVector`s: `mu[b]` is that of instance `b`.
     x::PV # primal (after reformulation)
     y::VT # dual
     zl::PV # dual (after reformulation)
@@ -38,7 +42,7 @@ mutable struct MadNLPSolver{
     xl::PV # primal lower bound (after reformulation)
     xu::PV # primal upper bound (after reformulation)
 
-    obj_val::T
+    obj_val::BatchVector{T}
     f::PV
     c::VT
 
@@ -54,7 +58,7 @@ mutable struct MadNLPSolver{
 
     x_trial::PV
     c_trial::VT
-    obj_val_trial::T
+    obj_val_trial::BatchVector{T}
 
     c_slk::SubVector{T,VT,VI}
     rhs::VT
@@ -77,33 +81,33 @@ mutable struct MadNLPSolver{
 
     iterator::Iterator
 
-    inf_pr::T
-    inf_du::T
-    inf_compl::T
-    inf_compl_mu::T
+    inf_pr::BatchVector{T}
+    inf_du::BatchVector{T}
+    inf_compl::BatchVector{T}
+    inf_compl_mu::BatchVector{T}
 
-    theta_min::T
-    theta_max::T
-    mu::T
-    tau::T
+    theta_min::BatchVector{T}
+    theta_max::BatchVector{T}
+    mu::BatchVector{T}
+    tau::BatchVector{T}
 
-    alpha::T
-    alpha_z::T
-    ftype::String
+    alpha::BatchVector{T}
+    alpha_z::BatchVector{T}
+    ftype::BatchVector{String}
 
-    del_w::T
-    del_w_last::T
-    del_c::T
+    del_w::BatchVector{T}
+    del_w_last::BatchVector{T}
+    del_c::BatchVector{T}
 
-    filter::Vector{Tuple{T,T}}
+    filter::BatchVector{Vector{Tuple{T, T}}}
 
     inertia_corrector::IC
     RR::Union{Nothing,RobustRestorer{T,VT}}
     watchdog::Union{Nothing, WatchdogState{T, VT}}
-    barrier_state::AdaptiveBarrierState
+    barrier_state::BatchVector{AdaptiveBarrierState}
     intermediate_callback::ICB
-    status::Status
-    output::Dict
+    status::BatchVector{Status}
+    output::BatchVector{Dict}
 
     # The state of the phases between the sweeps of the solve loop (solver.jl)
     ended::Bool # the iteration of this sweep is over: the later steps of the sweep skip it
@@ -122,7 +126,15 @@ const NLP_SOLVER_FIELDS = (
 )
 
 # Fields that only the solver reads, without getters and setters
-const INTERNAL_FIELDS = (:ended, :rescue, :resto_phase, :sc, :resto_error)
+const INTERNAL_FIELDS = (:icnt, :ended, :rescue, :resto_phase, :sc, :resto_error)
+
+# The fields with a value per instance. Their getters and setters read and write the value of a
+# solver of one instance; the solver itself reads the `BatchVector`s, `solver.mu[b]`.
+const INSTANCE_FIELDS = (
+    :obj_val, :inf_pr, :inf_du, :inf_compl, :mu, :del_w, :del_c, :status, :obj_val_trial,
+    :inf_compl_mu, :tau, :alpha, :alpha_z, :del_w_last, :barrier_state, :output,
+    :theta_min, :theta_max, :ftype, :filter,
+)
 
 """
     instance(solver::MadNLPSolver, b = 1)
@@ -142,16 +154,28 @@ struct InstanceView{T, S <: MadNLPSolver{T}} <: AbstractMadNLPSolver{T}
     b::Int
 end
 
-@inline Base.getproperty(v::InstanceView, name::Symbol) = column(getfield(getfield(v, :solver), name), getfield(v, :b))
+@inline Base.getproperty(v::InstanceView, name::Symbol) =
+    _instance_field(getfield(v, :solver), name, getfield(v, :b))
+@inline _instance_field(solver::MadNLPSolver, name::Symbol, b) =
+    name === :cnt ? solver.icnt[b] : column(getfield(solver, name), b)
 Base.propertynames(v::InstanceView) = fieldnames(typeof(getfield(v, :solver)))
-@inline Base.setproperty!(v::InstanceView, name::Symbol, x) = setproperty!(getfield(v, :solver), name, x)
+@inline function Base.setproperty!(v::InstanceView, name::Symbol, x)
+    values = getfield(getfield(v, :solver), name)
+    values isa BatchVector || throw(ArgumentError("`$name` is not a number of the instance: change its entries, or the field of the solver"))
+    return values[getfield(v, :b)] = x
+end
 
-define_solver_accessors(@__MODULE__, MadNLPSolver, NLP_SOLVER_FIELDS)
+get_cnt(solver::MadNLPSolver, b) = solver.icnt[b]
 
 include("kernels.jl")
-define_solver_accessors(@__MODULE__, MadNLPSolver, FILTER_FIELDS)
+for fields in (NLP_SOLVER_FIELDS, FILTER_FIELDS)
+    define_solver_accessors(@__MODULE__, MadNLPSolver, filter(∉(INSTANCE_FIELDS), fields))
+end
+define_solver_accessors(@__MODULE__, MadNLPSolver, INSTANCE_FIELDS; per_instance = true)
 for field in (MadCore.SOLVER_FIELDS..., NLP_SOLVER_FIELDS..., FILTER_FIELDS...)
     @eval @inline $(Symbol("get_", field))(v::InstanceView) = getproperty(v, $(QuoteNode(field)))
+end
+for field in INSTANCE_FIELDS
     @eval @inline $(Symbol("set_", field, "!"))(v::InstanceView, x) = setproperty!(v, $(QuoteNode(field)), x)
 end
 include("restoration.jl")
@@ -168,6 +192,14 @@ Instantiate a new `MadNLPSolver` associated to the nonlinear program
 
 The constructor allocates all the memory required in the interior-point
 algorithm, so the main algorithm remains allocation free.
+
+The solver holds the state of a batch of instances, here of one: the fields with a number, a status
+or a filter of each instance (`status`, `obj_val`, `mu`, ...) are vectors with an entry per instance.
+The getters, `get_status(solver)`, and the fields of [`instance`](@ref)`(solver)` give the values of
+the one instance.
+
+The functions of MadNLPCore run on this solver only: another interior-point solver takes the functions of
+MadCore, with the getters, and brings its own iterations.
 
 """
 function MadNLPSolver(nlp::AbstractNLPModel; kwargs...)
@@ -240,6 +272,7 @@ function _build_solver(
     set_blas_num_threads(ipm_opt.blas_num_threads; permanent=true)
     @trace(logger,"Initializing variables.")
 
+    B = nbatch(cb)
     ind_lb = cb.ind_lb
     ind_ub = cb.ind_ub
 
@@ -253,7 +286,12 @@ function _build_solver(
     @trace(logger,"Initializing KKT system.")
     kkt = create_kkt_system(KKT, cb, LS, HA, options.linear_solver, ipm_opt.quasi_newton_options; kkt_options...)
 
-    hasproperty(kkt, :linear_solver) && attach_counters!(kkt.linear_solver, cnt)
+    icnt = BatchVector(B == 1 ? [cnt] : [MadNLPCounters(start_time = cnt.start_time) for _ in 1:B])
+    if hasproperty(kkt, :linear_solver)
+        for b in 1:B
+            attach_counters!(column(kkt.linear_solver, b), icnt[b])
+        end
+    end
 
     @trace(logger,"Initializing iterative solver.")
     iterator = IT(kkt; cnt = cnt, logger = logger, opt = options.iterative_refinement)
@@ -305,26 +343,29 @@ function _build_solver(
 
     cnt.init_time = _now() - cnt.start_time
 
+    # the values of the instances
+    each(v) = BatchVector(fill(v, B))
     return MadNLPSolver(
         nlp, cb, kkt,
-        ipm_opt, barrier, cnt, options.logger,
+        ipm_opt, barrier, cnt, icnt, options.logger,
         n, m, nlb, nub,
         x, y, zl, zu, xl, xu,
-        zero(T), f, c,
+        each(zero(T)), f, c,
         jacl,
         d, p,
         _w1, _w2, _w3, _w4,
-        x_trial, c_trial, zero(T), c_slk, rhs,
+        x_trial, c_trial, each(zero(T)), c_slk, rhs,
         cb.ind_ineq, cb.ind_fixed, cb.ind_llb, cb.ind_uub,
         x_lr, x_ur, xl_r, xu_r, zl_r, zu_r, dx_lr, dx_ur, x_trial_lr, x_trial_ur,
         iterator,
-        zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), zero(T),
-        " ",
-        zero(T), zero(T), zero(T),
-        Tuple{T, T}[],
-        inertia_corrector, nothing, nothing, AdaptiveBarrierState(),
+        each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)),
+        each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)), each(zero(T)),
+        each(" "),
+        each(zero(T)), each(zero(T)), each(zero(T)),
+        BatchVector([Tuple{T, T}[] for _ in 1:B]),
+        inertia_corrector, nothing, nothing, BatchVector([AdaptiveBarrierState() for _ in 1:B]),
         options.intermediate_callback,
-        INITIAL, Dict(),
+        each(INITIAL), BatchVector{Dict}([Dict() for _ in 1:B]),
         false, REGULAR, REGULAR, zero(T), zero(T),
     )
 

@@ -23,7 +23,7 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
     get_convergence_values, get_line_search_values, get_trial_values, get_quality_steps, get_quality_compl,
     get_unscaled_values
 # batches
-import MadCore: column
+import MadCore: BatchVector, column, nbatch
 import NLPModels: AbstractNLPModel, get_x0, obj
 import Printf: @sprintf
 
