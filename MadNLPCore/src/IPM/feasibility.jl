@@ -55,7 +55,7 @@ function feasibility_rescue!(solver::AbstractMadNLPSolver{T}, status; from_entry
     if from_entry
         copyto!(full(x), RR.x_ref)
         eval_cons_wrapper!(solver, c, x)
-        theta_ref = RR.theta_ref
+        theta_ref = RR.theta_ref[1]
     else
         theta_ref = get_theta(c)
     end
