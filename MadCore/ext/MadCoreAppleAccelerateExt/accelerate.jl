@@ -114,6 +114,8 @@ function improve!(M::AccelerateState)
     return true
 end
 
+reset!(M::AccelerateState) = (M.pivtol = M.opt.accelerate_pivtol; nothing)
+
 introduce(M::AccelerateState) = "Apple Accelerate ($(M.opt.accelerate_factorization))"
 
 MadCore.default_options(::Type{AccelerateState}) = AccelerateOptions()

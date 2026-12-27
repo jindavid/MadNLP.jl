@@ -19,6 +19,7 @@ const PUBLIC_NAMES = (
     :BatchCSC, :factorizes_batches, :load_instances!, :var"@masked", :nbatch, :ninstances, :solve_scaled!,
     # the methods of a linear solver, of one matrix or of a batch
     :create_linear_solver, :improve!, :input_type, :is_async, :is_factorized, :is_inertia,
+    :reset!,
     # Callbacks
     :AbstractCallback, :AbstractEqualityTreatment, :AbstractFixedVariableTreatment,
     :AbstractUserCallback, :create_array, :create_callback, :create_sparse_fixed_handler,

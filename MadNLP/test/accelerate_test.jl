@@ -96,6 +96,8 @@ const AA = AppleAccelerate
         # up to accelerate_pivtolmax
         while MadNLP.improve!(M) end
         @test M.pivtol == M.opt.accelerate_pivtolmax
+        MadNLP.reset!(M)
+        @test M.pivtol == M.opt.accelerate_pivtol
         # from no threshold, to the default one, then up
         opt = MadNLP.default_options(MadNLP.AccelerateSolver)
         opt.accelerate_pivtol = 0.0

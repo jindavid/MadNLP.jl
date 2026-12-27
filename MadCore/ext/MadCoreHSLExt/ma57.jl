@@ -195,6 +195,7 @@ function improve!(M::Ma57State)
     return true
 end
 
+reset!(M::Ma57State) = (M.cntl[1] = M.opt.ma57_pivtol; nothing)
 introduce(::Ma57State) = "ma57 v$(HSL.MA57_version())"
 input_type(::Type{Ma57State}) = :csc
 default_options(::Type{Ma57State}) = Ma57Options()

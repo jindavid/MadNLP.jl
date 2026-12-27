@@ -76,6 +76,7 @@ mutable struct SDSState{T, K <: SDS.KKTSolver, M} <: MadCore.AbstractLinearSolve
     inner::K
     csc::M
     improved::Bool          # improve! ran since the last factorize!
+    stale::Bool             # the next factorization repeats the analysis (reset!)
     reanalysis_cnt::Int
     opt::SDSSolverOptions
     logger::MadCore.MadNLPLogger
@@ -110,16 +111,16 @@ function SDSState(csc; opt = SDSSolverOptions(), logger = MadCore.MadNLPLogger()
         user_perm = opt.sds_user_perm,
         tuning = opt.sds_tuning,
     )
-    return SDSState{eltype(MadCore.nonzeros(csc)), typeof(inner), typeof(csc)}(inner, csc, false, 0, opt, logger)
+    return SDSState{eltype(MadCore.nonzeros(csc)), typeof(inner), typeof(csc)}(inner, csc, false, false, 0, opt, logger)
 end
 
 function MadCore.factorize!(M::SDSState)
-    if M.opt.sds_analysis_each_factorization
+    if M.opt.sds_analysis_each_factorization || M.stale
         SDS.analyze!(M.inner)
     else
         SDS.factorize!(M.inner)
     end
-    M.improved = false
+    M.improved = M.stale = false
     return M
 end
 
@@ -148,6 +149,9 @@ function MadCore.improve!(M::SDSState)
     SDS.analyze!(M.inner)
     return true
 end
+# A matching and 2×2 pivot pairs that have waited for the values of the first matrix (sds_deferred_analysis) are
+# those of the next one.
+MadCore.reset!(M::SDSState) = (M.stale = M.opt.sds_factorization === :ldl && M.opt.sds_deferred_analysis; nothing)
 function MadCore.introduce(M::SDSState)
     pipeline = SDS.pipeline(M.inner) === :fused ? "fused" : "stock"
     return "SparseDirectSolver.jl ($(M.opt.sds_factorization), $(pipeline) pipeline)"

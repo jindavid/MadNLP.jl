@@ -275,6 +275,8 @@ function improve!(M::MumpsState)
     return true
 end
 
+reset!(M::MumpsState) = (M.mumps_struc.cntl = setindex(M.mumps_struc.cntl, M.opt.mumps_pivtol, 1); nothing)
+
 function finalize(M::MumpsState)
     M.mumps_struc.job = -2
     locked_mumps_c(M.mumps_struc);

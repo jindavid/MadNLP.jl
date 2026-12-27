@@ -223,6 +223,7 @@ function improve!(M::Ma27State)
     return true
 end
 
+reset!(M::Ma27State) = (M.cntl[1] = M.opt.ma27_pivtol; nothing)
 introduce(::Ma27State) = "ma27 v$(HSL.MA27_version())"
 input_type(::Type{Ma27State}) = :csc
 default_options(::Type{Ma27State}) = Ma27Options()

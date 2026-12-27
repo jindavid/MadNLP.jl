@@ -6,7 +6,7 @@ import LinearAlgebra: BLAS
 for name in MadCore.public_names()
     @eval import MadCore: $name
 end
-import MadCore: improve!, input_type, is_factorized, is_inertia
+import MadCore: improve!, input_type, is_factorized, is_inertia, reset!
 import Base: @kwdef, finalize
 import MadCore: FactorizationException, SymbolicException, findIJ
 import SparseArrays: SparseMatrixCSC, nnz
