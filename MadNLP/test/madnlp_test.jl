@@ -314,6 +314,27 @@ end
     @test solver.status == MadNLP.SOLVE_SUCCEEDED
 end
 
+# A callback that reads and sets the fields of the solver
+struct FieldCallback <: MadNLP.AbstractUserCallback end
+function (::FieldCallback)(solver::MadNLP.AbstractMadNLPSolver, mode)
+    solver.mu = solver.mu
+    solver.cnt.k <= 1 || return true
+    @test solver.y isa Vector{Float64} && MadNLP.get_y(solver) === solver.y && solver.x.values isa Vector{Float64}
+    @test solver.status isa MadNLP.Status && solver.status == MadNLP.get_status(solver)
+    return true
+end
+
+@testset "The solver of one model" begin
+    solver = MadNLPSolver(MadNLPTests.HS15Model(); intermediate_callback = FieldCallback(), print_level = MadNLP.ERROR)
+    @test MadNLP.solve!(solver).status == MadNLP.SOLVE_SUCCEEDED
+    inst = MadNLP.instance(solver)
+    @test MadNLP.get_status(solver) == inst.status == MadNLP.SOLVE_SUCCEEDED
+    @test MadNLP.get_mu(solver) === inst.mu && MadNLP.get_obj_val(solver) === inst.obj_val
+    # any function of the instance and the phase is a callback
+    stats = madnlp(MadNLPTests.HS15Model(); intermediate_callback = (solver, mode) -> solver.cnt.k < 3, print_level = MadNLP.ERROR)
+    @test stats.status == MadNLP.USER_REQUESTED_STOP && stats.iter == 3
+end
+
 
 @testset "NLS problem" begin
     nlp = MadNLPTests.NLSModel()
