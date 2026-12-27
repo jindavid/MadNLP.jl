@@ -25,3 +25,7 @@ if VERSION > v"1.11"
         ) / s_max
     end
 end
+
+# A batch of GPU arrays enters a kernel as its data, on the backend of its data.
+Adapt.adapt_structure(to, A::MadCore.BatchMatrix) = Adapt.adapt(to, A.data)
+KernelAbstractions.get_backend(A::MadCore.BatchMatrix) = get_backend(A.data)

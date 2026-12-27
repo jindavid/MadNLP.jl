@@ -107,7 +107,7 @@ end
             b, x, w = solver_qn.p, solver_qn.d, solver_qn._w4
             fill!(b.values, one(T))
             MadNLP.solve_refine_wrapper!(x, solver_qn, b, w)
-            mul!(w, solver_qn.kkt, x)
+            mul!(w, solver_qn.kkt, x, one(T), zero(T), MadNLP.allcolumns(solver_qn))
             if T == Float64
                 @test norm(w.values .- b.values, Inf) <= 1e-6
             end

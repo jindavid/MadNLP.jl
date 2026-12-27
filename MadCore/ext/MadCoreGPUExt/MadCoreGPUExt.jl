@@ -5,7 +5,9 @@ import SparseArrays: SparseMatrixCSC, nonzeros, nnz, getcolptr, rowvals
 import LinearAlgebra: Symmetric, mul!, norm, dot
 
 # GPU abstractions
+import Adapt
 import Adapt: adapt
+import KernelAbstractions
 import GPUArraysCore: AbstractGPUVector, AbstractGPUMatrix, AbstractGPUArray, @allowscalar
 import GPUArrays: AbstractGPUSparseMatrixCSC
 # Kernels

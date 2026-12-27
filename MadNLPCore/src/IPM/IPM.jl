@@ -10,8 +10,10 @@ mutable struct MadNLPSolver{
         CB <: AbstractCallback{T},
         Iterator <: AbstractIterator{T},
         IC <: AbstractInertiaCorrector,
-        KKTVec <: AbstractKKTVector{T, VT},
+        KKTVec <: AbstractKKTVector{T},
         PV <: PrimalVector{T},
+        SV <: AbstractMatrix{T},
+        BM <: AbstractMatrix{T},
         W <: NamedTuple,
         MK <: NamedTuple,
         ICB,
@@ -35,10 +37,11 @@ mutable struct MadNLPSolver{
     nlb::Int
     nub::Int
 
-    # The solver holds a batch of instances; that of one model, a batch of one. Its numbers are
-    # `BatchVector`s: `mu[b]` is that of instance `b`.
+    # The solver holds a batch of instances; that of one model, a batch of one. Its vectors have a
+    # column per instance (`BatchMatrix`), and its numbers are `BatchVector`s: `column(x, b)` and
+    # `mu[b]` are those of instance `b`.
     x::PV # primal (after reformulation)
-    y::VT # dual
+    y::BM # dual
     zl::PV # dual (after reformulation)
     zu::PV # dual (after reformulation)
     xl::PV # primal lower bound (after reformulation)
@@ -46,9 +49,9 @@ mutable struct MadNLPSolver{
 
     obj_val::BatchVector{T}
     f::PV
-    c::VT
+    c::BM
 
-    jacl::VT
+    jacl::BM
 
     d::KKTVec
     p::KKTVec
@@ -59,27 +62,27 @@ mutable struct MadNLPSolver{
     _w4::KKTVec
 
     x_trial::PV
-    c_trial::VT
+    c_trial::BM
     obj_val_trial::BatchVector{T}
 
-    c_slk::SubVector{T,VT,VI}
-    rhs::VT
+    c_slk::SV
+    rhs::BM
 
     ind_ineq::VI
     ind_fixed::VI
     ind_llb::VI
     ind_uub::VI
 
-    x_lr::SubVector{T,VT,VI}
-    x_ur::SubVector{T,VT,VI}
-    xl_r::SubVector{T,VT,VI}
-    xu_r::SubVector{T,VT,VI}
-    zl_r::SubVector{T,VT,VI}
-    zu_r::SubVector{T,VT,VI}
-    dx_lr::SubVector{T,VT,VI}
-    dx_ur::SubVector{T,VT,VI}
-    x_trial_lr::SubVector{T,VT,VI}
-    x_trial_ur::SubVector{T,VT,VI}
+    x_lr::SV
+    x_ur::SV
+    xl_r::SV
+    xu_r::SV
+    zl_r::SV
+    zu_r::SV
+    dx_lr::SV
+    dx_ur::SV
+    x_trial_lr::SV
+    x_trial_ur::SV
 
     iterator::Iterator
 
@@ -104,8 +107,8 @@ mutable struct MadNLPSolver{
     filter::BatchVector{Vector{Tuple{T, T}}}
 
     inertia_corrector::IC
-    RR::Union{Nothing,RobustRestorer{T,VT}}
-    watchdog::Union{Nothing, WatchdogState{T, VT}}
+    RR::Union{Nothing, RobustRestorer{T, BM}}
+    watchdog::Union{Nothing, WatchdogState{T, BM}}
     barrier_state::BatchVector{AdaptiveBarrierState}
     intermediate_callback::ICB
     status::BatchVector{Status}
@@ -239,9 +242,11 @@ The constructor allocates all the memory required in the interior-point
 algorithm, so the main algorithm remains allocation free.
 
 The solver holds the state of a batch of instances, here of one: the fields with a number, a status
-or a filter of each instance (`status`, `obj_val`, `mu`, ...) are vectors with an entry per instance.
-The getters, `get_status(solver)`, and the fields of [`instance`](@ref)`(solver)` give the values of
-the one instance.
+or a filter of each instance (`status`, `obj_val`, `mu`, ...) are vectors with an entry per instance,
+and the fields with a vector (`x.values`, `y`, `c`, ...) are matrices with a column per instance.
+[`instance`](@ref)`(solver)` has the numbers and the vectors of the one instance, as fields and through
+the getters. Of the getters of the solver itself, those of a number (`get_status(solver)`) give that of
+the one instance, and those of a vector (`get_y(solver)`) the matrix.
 
 The functions of MadNLPCore run on this solver only: another interior-point solver takes the functions of
 MadCore, with the getters, and brings its own iterations.
@@ -318,6 +323,7 @@ function _build_solver(
     @trace(logger,"Initializing variables.")
 
     B = nbatch(cb)
+    batch_of_instances(x) = batch(x)
     ind_lb = cb.ind_lb
     ind_ub = cb.ind_ub
 
@@ -341,38 +347,43 @@ function _build_solver(
     @trace(logger,"Initializing iterative solver.")
     iterator = IT(kkt; cnt = cnt, logger = logger, opt = options.iterative_refinement)
 
-    x = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    xl = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    xu = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    zl = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    zu = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    f = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
-    x_trial = PrimalVector(VT, nx, ns, ind_lb, ind_ub)
+    # (not inlined: compiled once for the vectors of a kind)
+    zeros_of_instances(len) = batch_of_instances(fill!(VT(undef, len), zero(T)))
+    @noinline primal_vector() = PrimalVector(zeros_of_instances(n), nx, ns, ind_lb, ind_ub)
+    @noinline kkt_vector() = UnreducedKKTVector(zeros_of_instances(n + m + nlb + nub), n, m, nlb, nub, ind_lb, ind_ub)
+    x = primal_vector()
+    xl = primal_vector()
+    xu = primal_vector()
+    zl = primal_vector()
+    zu = primal_vector()
+    f = primal_vector()
+    x_trial = primal_vector()
 
-    d = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    p = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w1 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w2 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w3 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
-    _w4 = UnreducedKKTVector(VT, n, m, nlb, nub, ind_lb, ind_ub)
+    d = kkt_vector()
+    p = kkt_vector()
+    _w1 = kkt_vector()
+    _w2 = kkt_vector()
+    _w3 = kkt_vector()
+    _w4 = kkt_vector()
 
-    jacl = VT(undef,n)
-    c_trial = VT(undef, m)
-    y = VT(undef, m)
-    c = VT(undef, m)
-    rhs = VT(undef, m)
+    jacl = batch_of_instances(VT(undef, n))
+    c_trial = batch_of_instances(VT(undef, m))
+    y = batch_of_instances(VT(undef, m))
+    # (zero: the results of an instance whose first evaluation throws report them)
+    c = zeros_of_instances(m)
+    rhs = zeros_of_instances(m)
 
-    c_slk = @inbounds(view(c, cb.ind_ineq))
-    x_lr = @inbounds(view(full(x), cb.ind_lb))
-    x_ur = @inbounds(view(full(x), cb.ind_ub))
-    xl_r = @inbounds(view(full(xl), cb.ind_lb))
-    xu_r = @inbounds(view(full(xu), cb.ind_ub))
-    zl_r = @inbounds(view(full(zl), cb.ind_lb))
-    zu_r = @inbounds(view(full(zu), cb.ind_ub))
-    x_trial_lr = @inbounds(view(full(x_trial), cb.ind_lb))
-    x_trial_ur = @inbounds(view(full(x_trial), cb.ind_ub))
-    dx_lr = @inbounds(view(d.xp, cb.ind_lb)) # TODO
-    dx_ur = @inbounds(view(d.xp, cb.ind_ub)) # TODO
+    c_slk = @inbounds(view(c, cb.ind_ineq, :))
+    x_lr = @inbounds(view(full(x), cb.ind_lb, :))
+    x_ur = @inbounds(view(full(x), cb.ind_ub, :))
+    xl_r = @inbounds(view(full(xl), cb.ind_lb, :))
+    xu_r = @inbounds(view(full(xu), cb.ind_ub, :))
+    zl_r = @inbounds(view(full(zl), cb.ind_lb, :))
+    zu_r = @inbounds(view(full(zu), cb.ind_ub, :))
+    x_trial_lr = @inbounds(view(full(x_trial), cb.ind_lb, :))
+    x_trial_ur = @inbounds(view(full(x_trial), cb.ind_ub, :))
+    dx_lr = @inbounds(view(d.xp, cb.ind_lb, :)) # TODO
+    dx_ur = @inbounds(view(d.xp, cb.ind_ub, :)) # TODO
 
     inertia_correction_method = if ICM == InertiaAuto
         is_inertia(kkt.linear_solver)::Bool ? InertiaBased : InertiaFree

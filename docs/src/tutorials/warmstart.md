@@ -142,13 +142,14 @@ nlp.params .= [101.0, 1.1]
 copyto!(NLPModels.get_x0(nlp), results.solution)
 ```
 MadNLP stores in memory the dual solutions computed during the first solve.
-One can access to the (scaled) multipliers as
+One can access to the (scaled) multipliers through the [`instance`](@ref) of the solver:
 ```@example warmstart
-solver.y
+inst = MadNLP.instance(solver)
+inst.y
 ```
 and to the multipliers of the bound constraints with
 ```@example warmstart
-[solver.zl.values solver.zu.values]
+[inst.zl.values inst.zu.values]
 ```
 
 As before, it is advised to decrease the initial barrier parameter:
@@ -170,7 +171,7 @@ Four observations are in order:
     MadNLP will use the following rule:
     - The initial primal solution is copied from `NLPModels.get_x0(nlp)`
     - The initial dual solution is directly taken from the values specified
-      in `solver.y`, `solver.zl` and `solver.zu`.
+      in the fields `y`, `zl` and `zu` of the solver.
       (MadNLP is not using the values stored in `nlp.meta.y0` in the second solve).
 
 

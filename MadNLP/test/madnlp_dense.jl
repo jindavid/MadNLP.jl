@@ -129,7 +129,7 @@ end
         MadNLP.initialize!(dense)
         # at the initial point, the fixed variables' derivatives would set the objective's scale
         g = zeros(10)
-        NLPModels.grad!(nlp, MadNLP.variable(MadNLP.get_x(dense)), g)
+        NLPModels.grad!(nlp, MadNLP.variable(MadNLP.get_x(MadNLP.instance(dense))), g)
         @test maximum(abs, g[1:2]) > 100 > maximum(abs, g[3:end])
         @test MadNLP.get_cb(dense).obj_scale[] == MadNLP.get_cb(sparse).obj_scale[] == 1
         @test MadNLP.get_cb(dense).con_scale ≈ MadNLP.get_cb(sparse).con_scale
