@@ -208,17 +208,17 @@ end
         con_scale,
         @Const(ptr),
         @Const(inds),
-        @Const(jac_I),
-        @Const(jac_buffer)
+        @Const(jac_buffer),
+        @Const(columns)
     )
-    index = @index(Global)
+    index, c = @index(Global, NTuple)
 
-    @inbounds begin
+    @inbounds let b = columns[c]
         rng = ptr[index]:(ptr[index + 1] - 1)
 
         for k in rng
             (row, i) = inds[k]
-            con_scale[row] = max(con_scale[row], abs(jac_buffer[i]))
+            con_scale[row, b] = max(con_scale[row, b], abs(jac_buffer[i, b]))
         end
     end
 end
