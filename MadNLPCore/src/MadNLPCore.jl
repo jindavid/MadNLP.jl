@@ -26,7 +26,7 @@ import MadCore: @phase_region, @timed_region, AbstractDenseKKTSystem, AbstractIt
 # batches
 import MadCore: @masked, BatchCallback, BatchedModels, BatchMatrix, BatchModelBarrier, BatchVector, Mask,
     allcolumns, batch, colmap!, colmaps!, column, con_scales, drop!, eval_f_wrapper!, fail!, foreach_column,
-    foreach_instance!, mask!, nbatch, owned_column, prepare_models!, similar_batch
+    foreach_instance!, has_queue, is_single, mask!, nbatch, owned_column, prepare_models!, renew_callback, similar_batch
 import NLPModels: AbstractNLPModel, get_ncon, get_nvar, get_x0, obj
 import Printf: @sprintf
 

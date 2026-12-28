@@ -84,6 +84,8 @@ function get_status_output(status, opt)
         return "Invalid number in NLP constraint Jacobian detected."
     elseif status == INVALID_NUMBER_HESSIAN_LAGRANGIAN
         return "Invalid number in NLP Hessian Lagrangian detected."
+    elseif status == INITIAL
+        return "Not started."
     else
         error("status code is not valid")
     end

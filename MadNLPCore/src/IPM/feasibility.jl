@@ -36,14 +36,15 @@ intermediate callback are checked at every iteration, and end the rescue with th
 
 # A rescue can take thousands of iterations, so it advances beside the other instances: by a round per
 # sweep, or a few if the instances in a rescue outnumber the others, and until one of them resumes
-# if there are no others. A round is one trial of the line search of a descent, or one CGLS step of
-# its direction. An iteration runs to its end: with the Gauss-Newton method, whose directions take
-# up to 500 steps, the others wait for it.
+# if there are no others. (The instance that takes a free column counts as another one.) A round is one
+# trial of the line search of a descent, or one CGLS step of its direction. An iteration runs to its
+# end: with the Gauss-Newton method, whose directions take up to 500 steps, the others wait for it.
 const RESCUE_SHARE, MAX_RESCUE_ROUNDS = 4, 8
 function rescue_step!(solver::AbstractMadNLPSolver)
     F = mask!(b -> solver.rescue[b] != REGULAR, solver._masks.rescue, allcolumns(solver))
     any(F) || return
-    others() = count(b -> is_running(solver, b), allcolumns(solver)) - length(F)
+    waiting = n_waiting(solver) > 0
+    others() = count(b -> waiting || is_running(solver, b), allcolumns(solver)) - length(F)
     rounds = clamp(RESCUE_SHARE * length(F) ÷ max(1, others()), 1, MAX_RESCUE_ROUNDS)
     @phase_region get_cnt(solver) :restoration_time begin
         # the instances whose phase failed in this sweep
@@ -106,7 +107,7 @@ function rescue_iteration!(solver::AbstractMadNLPSolver, F)
         status[b] = solver.rescue[b]
         if !(s.iter < max_iter && norm_c[b] > s.tol)
             drop!(D, b)
-        elseif _now() - get_cnt(solver).start_time >= opt.max_wall_time
+        elseif _now() - solver.icnt[b].start_time >= opt.max_wall_time
             status[b] = MAXIMUM_WALLTIME_EXCEEDED
             drop!(D, b)
         elseif !(get_intermediate_callback(solver)(instance(solver, b), UserCallbackRobust())::Bool)

@@ -49,6 +49,9 @@ column each: by default all, otherwise those that [`load_instances!`](@ref) has 
 """
 ninstances(nlp) = nbatch(nlp)
 ninstances(nlp::BatchedModels) = (nlp.all_models === nothing ? nbatch(nlp) : length(nlp.all_models))::Int
+# Whether the instances start from a queue (for one model a constant: its solver has no code of the queue)
+has_queue(nlp) = ninstances(nlp) > nbatch(nlp)
+has_queue(nlp::BatchedModels) = nlp.all_models !== nothing
 
 """
     load_instances!(nlp::NLPModels.AbstractBatchNLPModel, slots, instances)

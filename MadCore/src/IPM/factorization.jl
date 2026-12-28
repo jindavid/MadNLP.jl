@@ -17,14 +17,14 @@ function solve_refine_wrapper!(d, solver, p, w, M; max_iter_factor = 1, waiting 
     # solve_refine! resets the refinement counter `ir` of an instance, so its backsolves are
     # added after each attempt
     @timed_region cnt :linear_solver_time @timed_region cnt :solve_time begin
-        solved = solve_refine!(d, iterator, p, w, M; max_iter_factor, waiting)
+        solved = _solve_refine!(solved, solver, d, p, w, M; max_iter_factor, waiting)
         _count_backsolves!(solver, M)
         empty!(retry)
         for b in M
             !solved[b] && !is_unfinished(iterator, b) && member_error(ls, b) === nothing && improve!(ls, b) && push!(retry, b)
         end
         if any(retry)
-            retried = solve_refine!(d, iterator, p, w, retry; max_iter_factor)
+            retried = _solve_refine!(solved, solver, d, p, w, retry; max_iter_factor)
             for b in retry
                 solved[b] = retried[b]
             end
@@ -36,6 +36,18 @@ function solve_refine_wrapper!(d, solver, p, w, M; max_iter_factor = 1, waiting 
 end
 solve_refine_wrapper!(d, solver, p, w; max_iter_factor = 1) =
     only(solve_refine_wrapper!(d, solver, p, w, allcolumns(solver); max_iter_factor))
+
+# The linear solver of several columns keeps its exceptions (_check_linear_solver!), that of one column
+# throws them. With a queue this ends the instance in the column only, and the flags are `solved`.
+function _solve_refine!(solved, solver, d, p, w, M; kwargs...)
+    try
+        return solve_refine!(d, get_iterator(solver), p, w, M; kwargs...)
+    catch e
+        (is_single(solver) || nbatch(solver) > 1 || e isa InterruptException) && rethrow()
+        foreach(b -> fail!(solver, b, e), M)
+        return solved
+    end
+end
 
 function _count_backsolves!(solver, M)
     for b in M
@@ -71,7 +83,7 @@ function factorize_wrapper!(solver::AbstractMadNLPSolver, M = allcolumns(solver)
         @timed_region cnt :symbolic_time for b in M
             get_cnt(solver, b).symbolic_cnt += analyze!(column(ls, b))
         end
-        @timed_region cnt :factorization_time factorize!(ls, M)
+        @timed_region cnt :factorization_time or_fail!(() -> factorize!(ls, M), solver, M)
     end
     _check_linear_solver!(solver, M)
     for b in M
