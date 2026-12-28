@@ -6,6 +6,10 @@ CurrentModule = MadNLP
 MadNLPOptions
 ```
 
+The options of a batch hold for all its instances. For a vector of models, `madnlp` and `MadNLPSolver` also take the
+keyword `max_running`, the number of instances that run at a time (see
+[Solving a batch of models](tutorials/batch.md)).
+
 ## Presets
 
 The option `preset` chooses a set of options together for a sparse model: by default
